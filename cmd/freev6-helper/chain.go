@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yourname/freev6/internal/fsutil"
 	"github.com/yourname/freev6/internal/mihomo"
 )
 
@@ -147,7 +148,7 @@ func (h *helper) chainImport(writer http.ResponseWriter, request *http.Request) 
 		return
 	}
 	// 原子写：崩溃留下的半个 YAML 会让下次启动报"解析失败"，而这里完全能避免。
-	if err := writeFileAtomic(h.chainPath(), content, 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(h.chainPath(), content, 0o600); err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

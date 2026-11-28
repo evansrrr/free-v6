@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yourname/freev6/internal/fsutil"
 	"github.com/yourname/freev6/internal/lifecycle"
 	"github.com/yourname/freev6/internal/mihomo"
 	"github.com/yourname/freev6/internal/network"
@@ -289,14 +290,14 @@ func writeJSON(path string, value any) error {
 	if path == "" {
 		return errors.New("state path is empty")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o600)
+	// warp.json 含 WARP 私钥：写坏半截的文件会让下次启动报"missing private
+	// key"。改走与 helper 相同的原子写（fsutil，R4-3），崩溃/断电不再留下
+	// 半截凭据。
+	return fsutil.WriteFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 func splitCommaList(value string) []string {

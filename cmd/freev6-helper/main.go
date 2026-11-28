@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yourname/freev6/internal/backgroundjob"
+	"github.com/yourname/freev6/internal/fsutil"
 	"github.com/yourname/freev6/internal/mihomo"
 	"github.com/yourname/freev6/internal/network"
 	"github.com/yourname/freev6/internal/warp"
@@ -359,23 +361,20 @@ func (h *helper) runtimeCheck(writer http.ResponseWriter, request *http.Request)
 }
 
 // runtimeDownloadRun 由后台下载 goroutine 写入、GET /runtime/download/progress
-// 读取。done/total 是字节计数器，切换镜像时归零重算（进度条可能回跳，与
-// 更新下载同约定）。state/path/version/sha256/err/busy 受 mu 保护。
+// 读取。骨架（state/busy/err/字节计数器）在 backgroundjob.Job（R4-3），
+// 载荷字段（path/version/previous/warning/sha256）由本结构持有、经 WithLock
+// 保护。done/total 是字节计数器，切换镜像时归零重算（进度条可能回跳，与
+// 更新下载同约定）。
 type runtimeDownloadRunState struct {
-	mu       sync.Mutex
-	state    string // idle | downloading | done | error
+	job      backgroundjob.Job
 	path     string
 	version  string
 	previous string
 	warning  string
 	sha256   string
-	err      string
-	busy     bool
-	done     atomic.Int64
-	total    atomic.Int64
 }
 
-var runtimeDownloadRun = runtimeDownloadRunState{state: "idle"}
+var runtimeDownloadRun = runtimeDownloadRunState{}
 
 // downloadRuntime 触发后台下载并立即返回；进度由前端轮询
 // GET /api/v1/runtime/download/progress 获取（与更新下载同一套模式）。
@@ -414,40 +413,25 @@ func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Reque
 		}
 	}
 
-	runtimeDownloadRun.mu.Lock()
-	if runtimeDownloadRun.busy {
-		runtimeDownloadRun.mu.Unlock()
+	if !runtimeDownloadRun.job.Begin() {
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "内核下载已在进行"})
 		return
 	}
-	runtimeDownloadRun.busy = true
-	runtimeDownloadRun.state = "downloading"
-	runtimeDownloadRun.path = ""
-	runtimeDownloadRun.version = ""
-	runtimeDownloadRun.previous = ""
-	runtimeDownloadRun.warning = ""
-	runtimeDownloadRun.sha256 = ""
-	runtimeDownloadRun.err = ""
-	runtimeDownloadRun.done.Store(0)
-	runtimeDownloadRun.total.Store(-1)
-	runtimeDownloadRun.mu.Unlock()
+	runtimeDownloadRun.job.WithLock(func() {
+		runtimeDownloadRun.path = ""
+		runtimeDownloadRun.version = ""
+		runtimeDownloadRun.previous = ""
+		runtimeDownloadRun.warning = ""
+		runtimeDownloadRun.sha256 = ""
+	})
 
 	go func() {
-		finish := func(state string, apply func()) {
-			runtimeDownloadRun.mu.Lock()
-			runtimeDownloadRun.state = state
-			runtimeDownloadRun.busy = false
-			if apply != nil {
-				apply()
-			}
-			runtimeDownloadRun.mu.Unlock()
-		}
 		// 请求体立即返回，下载生命周期与请求解耦：用独立 context 而非
 		// request.Context()。清单 + 内核包共用这份总预算，每条镜像另外
 		// 有自己的停滞/吞吐预算。
 		manifest, manifestErr := mihomo.FetchCoreManifest(h.root, true)
 		if manifestErr != nil {
-			finish("error", func() { runtimeDownloadRun.err = manifestErr.Error() })
+			runtimeDownloadRun.job.Finish("error", manifestErr.Error())
 			return
 		}
 		// R3-4：总预算按清单包大小与最低吞吐动态计算（校园网 250KB/s 下
@@ -460,12 +444,9 @@ func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Reque
 		// 阻塞启动/停止；指针切换 + 清理（commit）在 h.mu 内完成，与
 		// startProxy 的关键段互斥，启动中途不再出现"active 被换、回滚位
 		// 指错版本"的交错。
-		staged, err := store.PrepareUpdate(ctx, manifest, force, func(received, total int64) {
-			runtimeDownloadRun.done.Store(received)
-			runtimeDownloadRun.total.Store(total)
-		})
+		staged, err := store.PrepareUpdate(ctx, manifest, force, runtimeDownloadRun.job.SetProgress)
 		if err != nil {
-			finish("error", func() { runtimeDownloadRun.err = err.Error() })
+			runtimeDownloadRun.job.Finish("error", err.Error())
 			return
 		}
 		h.mu.Lock()
@@ -473,16 +454,17 @@ func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Reque
 		h.mu.Unlock()
 		if commitErr != nil {
 			staged.Cancel()
-			finish("error", func() { runtimeDownloadRun.err = commitErr.Error() })
+			runtimeDownloadRun.job.Finish("error", commitErr.Error())
 			return
 		}
-		finish("done", func() {
+		runtimeDownloadRun.job.WithLock(func() {
 			runtimeDownloadRun.path = result.Path
 			runtimeDownloadRun.version = result.Version
 			runtimeDownloadRun.previous = result.Previous
 			runtimeDownloadRun.warning = result.Warning
 			runtimeDownloadRun.sha256 = result.SHA256
 		})
+		runtimeDownloadRun.job.Finish("done", "")
 	}()
 
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true})
@@ -516,21 +498,23 @@ func (h *helper) runtimeDownloadProgress(writer http.ResponseWriter, request *ht
 		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
-	runtimeDownloadRun.mu.Lock()
-	state, path, version, previous, warning := runtimeDownloadRun.state, runtimeDownloadRun.path, runtimeDownloadRun.version, runtimeDownloadRun.previous, runtimeDownloadRun.warning
-	sha256Hex, errMsg := runtimeDownloadRun.sha256, runtimeDownloadRun.err
-	runtimeDownloadRun.mu.Unlock()
+	var path, version, previous, warning, sha256Hex string
+	runtimeDownloadRun.job.WithLock(func() {
+		path, version, previous, warning = runtimeDownloadRun.path, runtimeDownloadRun.version, runtimeDownloadRun.previous, runtimeDownloadRun.warning
+		sha256Hex = runtimeDownloadRun.sha256
+	})
+	snap := runtimeDownloadRun.job.Snapshot()
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok":       true,
-		"state":    state,
-		"done":     runtimeDownloadRun.done.Load(),
-		"total":    runtimeDownloadRun.total.Load(),
+		"state":    snap.State,
+		"done":     snap.Done,
+		"total":    snap.Total,
 		"path":     path,
 		"version":  version,
 		"previous": previous,
 		"warning":  warning,
 		"sha256":   sha256Hex,
-		"error":    errMsg,
+		"error":    snap.Err,
 	})
 }
 
@@ -915,7 +899,7 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := writeFileAtomic(configPath, []byte(config), 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(configPath, []byte(config), 0o600); err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("write mihomo config: %v", err)})
 		return
 	}
@@ -1394,7 +1378,7 @@ func (h *helper) saveSettings(current settings) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, append(data, '\n'), 0o600)
+	return fsutil.WriteFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 // overwriteSettings 无条件写入一份设置，不读旧文件。
@@ -1485,50 +1469,7 @@ func writePrivateJSON(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, append(data, '\n'), 0o600)
-}
-
-// writeFileAtomic writes data to path through a unique temp file, fsync and an
-// atomic rename, so a crash or a concurrent reader never observes a truncated
-// settings/state file. The rename is retried briefly for Windows sharing
-// violations (AV/backup software holding a transient handle).
-//
-// 失败时包一层人话（磁盘满/被占用最常见），原始错误用 %w 保留给日志。
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("写入 %s 失败（无法创建目录）: %w", filepath.Base(path), err)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return fmt.Errorf("写入 %s 失败（无法创建临时文件，磁盘可能已满）: %w", filepath.Base(path), err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("写入 %s 失败（磁盘已满或被占用）: %w", filepath.Base(path), err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("写入 %s 失败（刷盘出错，磁盘可能已满）: %w", filepath.Base(path), err)
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("写入 %s 失败（设置权限出错）: %w", filepath.Base(path), err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("写入 %s 失败（关闭临时文件出错）: %w", filepath.Base(path), err)
-	}
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if err := os.Rename(tmpName, path); err == nil {
-			return nil
-		} else {
-			lastErr = err
-			time.Sleep(20 * time.Millisecond)
-		}
-	}
-	return fmt.Errorf("写入 %s 失败（文件被占用，可能是杀毒软件正在扫描）: %w", filepath.Base(path), lastErr)
+	return fsutil.WriteFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 func executableRoot() string {

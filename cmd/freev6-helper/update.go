@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/yourname/freev6/internal/appupdate"
+	"github.com/yourname/freev6/internal/backgroundjob"
 	"github.com/yourname/freev6/internal/mirrors"
 	"github.com/yourname/freev6/internal/stallhttp"
 )
@@ -67,21 +68,15 @@ const updateMaxBytes = 300 << 20
 
 // updateProgress is written by the download goroutine and read by the
 // progress endpoint; state/path/err/busy live behind updateRun.mu.
-type updateProgress struct {
-	done  atomic.Int64
-	total atomic.Int64 // -1 while Content-Length is unknown
-}
-
+// updateRunState 由后台下载 goroutine 写入、updateProgress 端点轮询。
+// 骨架（state/busy/err/字节计数器）在 backgroundjob.Job（R4-3）；载荷
+// path 经 WithLock 保护。
 type updateRunState struct {
-	mu    sync.Mutex
-	state string // idle | downloading | done | error
-	path  string
-	err   string
-	busy  bool
-	prog  updateProgress
+	job  backgroundjob.Job
+	path string
 }
 
-var updateRun = updateRunState{state: "idle"}
+var updateRun updateRunState
 
 func hostAllowed(host string, allowed []string) bool {
 	host = strings.ToLower(host)
@@ -174,7 +169,7 @@ func updateHostOf(rawURL string) string {
 // bar for minutes. A SHA256 mismatch also advances to the next mirror (a
 // hostile or broken edge must not block the honest one). Progress counters
 // restart on each attempt — the frontend bar may jump back, by design.
-func downloadUpdateFile(client *http.Client, rawURL, sha256Hex, dest string, allowed []string, prog *updateProgress) (int64, error) {
+func downloadUpdateFile(client *http.Client, rawURL, sha256Hex, dest string, allowed []string, job *backgroundjob.Job) (int64, error) {
 	if strings.TrimSpace(sha256Hex) == "" {
 		return 0, fmt.Errorf("missing sha256")
 	}
@@ -185,7 +180,7 @@ func downloadUpdateFile(client *http.Client, rawURL, sha256Hex, dest string, all
 			failures = append(failures, err.Error())
 			continue
 		}
-		written, attemptErr := downloadUpdateFileOnce(client, candidate, sha256Hex, dest, prog)
+		written, attemptErr := downloadUpdateFileOnce(client, candidate, sha256Hex, dest, job)
 		if attemptErr == nil {
 			return written, nil
 		}
@@ -199,15 +194,14 @@ func downloadUpdateFile(client *http.Client, rawURL, sha256Hex, dest string, all
 // Redirects are followed by the client (github.com release assets redirect
 // to GitHub's own CDN — trusted once github.com was validated; the gh-proxy
 // mirrors redirect to their upstream CDN likewise).
-func downloadUpdateFileOnce(client *http.Client, rawURL, sha256Hex, dest string, prog *updateProgress) (int64, error) {
+func downloadUpdateFileOnce(client *http.Client, rawURL, sha256Hex, dest string, job *backgroundjob.Job) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), updateMirrorHardTimeout)
 	defer cancel()
 
 	// watchdog 在 Do 之前启动：连接挂死会把 Do 本身阻塞住；计数器复用
 	// 进度 done——停滞与进度条看到的是同一份字节数。
-	prog.done.Store(0)
-	prog.total.Store(-1)
-	stopWatchdog := stallhttp.StartWatchdog(ctx, cancel, &prog.done, updateStallTimeout, updateStallCheckInterval)
+	job.SetProgress(0, -1)
+	stopWatchdog := stallhttp.StartWatchdog(ctx, cancel, job.StallCounter(), updateStallTimeout, updateStallCheckInterval)
 	defer stopWatchdog()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -223,7 +217,7 @@ func downloadUpdateFileOnce(client *http.Client, rawURL, sha256Hex, dest string,
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("unexpected status: %d", resp.StatusCode)
 	}
-	prog.total.Store(resp.ContentLength) // -1 for chunked responses
+	job.SetTotal(resp.ContentLength) // -1 for chunked responses
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return 0, err
 	}
@@ -232,7 +226,7 @@ func downloadUpdateFileOnce(client *http.Client, rawURL, sha256Hex, dest string,
 		return 0, err
 	}
 	hasher := sha256.New()
-	counter := &progressWriter{w: io.MultiWriter(file, hasher), n: &prog.done}
+	counter := &progressWriter{w: io.MultiWriter(file, hasher), n: job.StallCounter()}
 	written, copyErr := io.Copy(counter, io.LimitReader(resp.Body, updateMaxBytes+1))
 	closeErr := file.Close()
 	if copyErr != nil {
@@ -284,19 +278,11 @@ func (h *helper) updateDownload(writer http.ResponseWriter, request *http.Reques
 	}
 	dest := updateSetupDest()
 
-	updateRun.mu.Lock()
-	if updateRun.busy {
-		updateRun.mu.Unlock()
+	if !updateRun.job.Begin() {
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "a download is already running"})
 		return
 	}
-	updateRun.busy = true
-	updateRun.state = "downloading"
-	updateRun.path = ""
-	updateRun.err = ""
-	updateRun.prog.done.Store(0)
-	updateRun.prog.total.Store(-1)
-	updateRun.mu.Unlock()
+	updateRun.job.WithLock(func() { updateRun.path = "" })
 
 	_ = os.Remove(dest) // stale file from a previous attempt
 
@@ -306,11 +292,7 @@ func (h *helper) updateDownload(writer http.ResponseWriter, request *http.Reques
 		// match what the official release channel actually published. The host
 		// allowlist alone only pins the host, not the artifact.
 		if err := verifyUpdateSource(input.URL, input.SHA256); err != nil {
-			updateRun.mu.Lock()
-			updateRun.state = "error"
-			updateRun.err = err.Error()
-			updateRun.busy = false
-			updateRun.mu.Unlock()
+			updateRun.job.Finish("error", err.Error())
 			return
 		}
 		// 无全局 client 超时：每次线路尝试有自己的硬限/停滞预算
@@ -320,17 +302,13 @@ func (h *helper) updateDownload(writer http.ResponseWriter, request *http.Reques
 		client := &http.Client{
 			CheckRedirect: redirectGuard(updateAllowedHosts),
 		}
-		_, err := downloadUpdateFile(client, input.URL, input.SHA256, dest, updateAllowedHosts, &updateRun.prog)
-		updateRun.mu.Lock()
+		_, err := downloadUpdateFile(client, input.URL, input.SHA256, dest, updateAllowedHosts, &updateRun.job)
 		if err != nil {
-			updateRun.state = "error"
-			updateRun.err = err.Error()
-		} else {
-			updateRun.state = "done"
-			updateRun.path = dest
+			updateRun.job.Finish("error", err.Error())
+			return
 		}
-		updateRun.busy = false
-		updateRun.mu.Unlock()
+		updateRun.job.WithLock(func() { updateRun.path = dest })
+		updateRun.job.Finish("done", "")
 	}()
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true})
 }
@@ -341,16 +319,16 @@ func (h *helper) updateProgress(writer http.ResponseWriter, request *http.Reques
 		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
-	updateRun.mu.Lock()
-	state, path, errMsg := updateRun.state, updateRun.path, updateRun.err
-	updateRun.mu.Unlock()
+	var path string
+	updateRun.job.WithLock(func() { path = updateRun.path })
+	snap := updateRun.job.Snapshot()
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok":    true,
-		"state": state,
-		"done":  updateRun.prog.done.Load(),
-		"total": updateRun.prog.total.Load(),
+		"state": snap.State,
+		"done":  snap.Done,
+		"total": snap.Total,
 		"path":  path,
-		"error": errMsg,
+		"error": snap.Err,
 	})
 }
 

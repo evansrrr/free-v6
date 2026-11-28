@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/yourname/freev6/internal/appupdate"
+	"github.com/yourname/freev6/internal/backgroundjob"
 )
 
 func TestHostAllowed(t *testing.T) {
@@ -67,7 +68,7 @@ func TestDownloadUpdateFile(t *testing.T) {
 	defer server.Close()
 
 	dest := filepath.Join(t.TempDir(), "setup.exe")
-	prog := &updateProgress{}
+	prog := &backgroundjob.Job{}
 	n, err := downloadUpdateFile(server.Client(), server.URL, sha256Hex(payload), dest, []string{"127.0.0.1"}, prog)
 	if err != nil {
 		t.Fatalf("downloadUpdateFile: %v", err)
@@ -79,8 +80,8 @@ func TestDownloadUpdateFile(t *testing.T) {
 	if err != nil || len(got) != len(payload) {
 		t.Fatalf("dest file wrong: %v (len=%d)", err, len(got))
 	}
-	if prog.done.Load() != int64(len(payload)) || prog.total.Load() != int64(len(payload)) {
-		t.Fatalf("progress done=%d total=%d, want %d", prog.done.Load(), prog.total.Load(), len(payload))
+	if snap := prog.Snapshot(); snap.Done != int64(len(payload)) || snap.Total != int64(len(payload)) {
+		t.Fatalf("progress done=%d total=%d, want %d", snap.Done, snap.Total, len(payload))
 	}
 }
 
@@ -91,7 +92,7 @@ func TestDownloadSha256MismatchRemovesFile(t *testing.T) {
 	defer server.Close()
 
 	dest := filepath.Join(t.TempDir(), "setup.exe")
-	_, err := downloadUpdateFile(server.Client(), server.URL, sha256Hex([]byte("expected")), dest, []string{"127.0.0.1"}, &updateProgress{})
+	_, err := downloadUpdateFile(server.Client(), server.URL, sha256Hex([]byte("expected")), dest, []string{"127.0.0.1"}, &backgroundjob.Job{})
 	if err == nil {
 		t.Fatal("expected sha256 mismatch error")
 	}
@@ -107,7 +108,7 @@ func TestDownloadRejectsBadTargets(t *testing.T) {
 		{"invalid url", "://nope"},
 	}
 	for _, tc := range cases {
-		if _, err := downloadUpdateFile(http.DefaultClient, tc.url, "00", filepath.Join(t.TempDir(), "x.exe"), []string{"github.com"}, &updateProgress{}); err == nil {
+		if _, err := downloadUpdateFile(http.DefaultClient, tc.url, "00", filepath.Join(t.TempDir(), "x.exe"), []string{"github.com"}, &backgroundjob.Job{}); err == nil {
 			t.Errorf("%s: expected error", tc.name)
 		}
 	}
@@ -177,17 +178,11 @@ func TestUpdateDownloadHandlerFlow(t *testing.T) {
 	}
 }
 
-// resetUpdateRun restarts the package-level tracker without copying its
-// atomics (assignment would trip copylocks).
+// resetUpdateRun restarts the package-level tracker: a fresh zero-value Job
+// is idle; the payload path clears under the same lock.
 func resetUpdateRun() {
-	updateRun.mu.Lock()
-	defer updateRun.mu.Unlock()
-	updateRun.state = "idle"
-	updateRun.path = ""
-	updateRun.err = ""
-	updateRun.busy = false
-	updateRun.prog.done.Store(0)
-	updateRun.prog.total.Store(0)
+	updateRun.job = backgroundjob.Job{}
+	updateRun.job.WithLock(func() { updateRun.path = "" })
 }
 
 func TestParseVersionJSON(t *testing.T) {
@@ -349,7 +344,7 @@ func TestDownloadUpdateFileFallsBackToNextMirror(t *testing.T) {
 
 	githubURL := "https://github.com/evansrrr/free-v6/releases/download/v9.9.9/setup.exe"
 	dest := filepath.Join(t.TempDir(), "setup.exe")
-	_, err := downloadUpdateFile(http.DefaultClient, githubURL, sha256Hex(payload), dest, []string{"127.0.0.1"}, &updateProgress{})
+	_, err := downloadUpdateFile(http.DefaultClient, githubURL, sha256Hex(payload), dest, []string{"127.0.0.1"}, &backgroundjob.Job{})
 	if err != nil {
 		t.Fatalf("fallback must succeed: %v", err)
 	}
@@ -373,7 +368,7 @@ func TestDownloadUpdateFileDigestMismatchFallsBack(t *testing.T) {
 
 	githubURL := "https://github.com/evansrrr/free-v6/releases/download/v9.9.9/setup.exe"
 	dest := filepath.Join(t.TempDir(), "setup.exe")
-	if _, err := downloadUpdateFile(http.DefaultClient, githubURL, sha256Hex(payload), dest, []string{"127.0.0.1"}, &updateProgress{}); err != nil {
+	if _, err := downloadUpdateFile(http.DefaultClient, githubURL, sha256Hex(payload), dest, []string{"127.0.0.1"}, &backgroundjob.Job{}); err != nil {
 		t.Fatalf("mismatch must fall back: %v", err)
 	}
 	if _, statErr := os.Stat(dest); statErr != nil {
@@ -399,7 +394,7 @@ func TestDownloadUpdateFileStallFailover(t *testing.T) {
 	githubURL := "https://github.com/evansrrr/free-v6/releases/download/v9.9.9/setup.exe"
 	dest := filepath.Join(t.TempDir(), "setup.exe")
 	start := time.Now()
-	if _, err := downloadUpdateFile(http.DefaultClient, githubURL, sha256Hex(payload), dest, []string{"127.0.0.1"}, &updateProgress{}); err != nil {
+	if _, err := downloadUpdateFile(http.DefaultClient, githubURL, sha256Hex(payload), dest, []string{"127.0.0.1"}, &backgroundjob.Job{}); err != nil {
 		t.Fatalf("fallback must win: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
@@ -750,8 +745,8 @@ func TestUpdateDownloadRejectsMissingSHA(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("missing sha must be rejected synchronously, got HTTP %d %s", rec.Code, rec.Body.String())
 	}
-	if updateRun.state != "idle" {
-		t.Fatalf("no download may start, state=%s", updateRun.state)
+	if snap := updateRun.job.Snapshot(); snap.State != "idle" {
+		t.Fatalf("no download may start, state=%s", snap.State)
 	}
 
 	// 短摘要同样同步拒绝。

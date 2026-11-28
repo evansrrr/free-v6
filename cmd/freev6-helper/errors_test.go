@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yourname/freev6/internal/fsutil"
 )
 
 func TestDescribeWarpError(t *testing.T) {
@@ -35,15 +37,16 @@ func TestDescribeWarpError(t *testing.T) {
 	}
 }
 
-// writeFileAtomic must never leak a raw English *LinkError/os error to the
-// user: the wrapped message starts with 写入 and keeps the original via %w.
+// writeFileAtomic 必须永不把裸英文 *LinkError/os error 泄给用户：包装后的
+// 消息以 写入 开头，原始错误经 %w 保留。fsutil.WriteFileAtomic 是 helper 与
+// 签名工具、CLI 共用的实现（R4-3）。
 func TestWriteFileAtomicWrapsChinese(t *testing.T) {
 	dir := t.TempDir()
 	notADir := filepath.Join(dir, "notadir")
 	if err := os.WriteFile(notADir, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := writeFileAtomic(filepath.Join(notADir, "out.json"), []byte("y"), 0o600)
+	err := fsutil.WriteFileAtomic(filepath.Join(notADir, "out.json"), []byte("y"), 0o600)
 	if err == nil {
 		t.Fatal("expected error when parent is a file")
 	}

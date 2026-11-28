@@ -21,10 +21,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/yourname/freev6/internal/appupdate"
+	"github.com/yourname/freev6/internal/fsutil"
 )
 
 func main() {
@@ -104,7 +104,7 @@ func generateKey(keyPath, pubPath, keyID string) error {
 		return err
 	}
 	if strings.TrimSpace(pubPath) != "" {
-		if err := writeFileAtomic(pubPath, publicPEM, 0o644); err != nil {
+		if err := fsutil.WriteFileAtomic(pubPath, publicPEM, 0o644); err != nil {
 			return fmt.Errorf("写入公钥: %w", err)
 		}
 	} else {
@@ -137,7 +137,7 @@ func signManifest(inPath, outPath, keyPath, keyID string) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFileAtomic(outPath, envelope, 0o644); err != nil {
+	if err := fsutil.WriteFileAtomic(outPath, envelope, 0o644); err != nil {
 		return fmt.Errorf("写入签名: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "已签名 %s → %s（keyId=%s，%d 字节）\n",
@@ -159,35 +159,4 @@ func verifySignature(inPath, sigPath string) error {
 	}
 	fmt.Printf("signature OK (key id %s, %d bytes manifest)\n", appupdate.EnvelopeKeyID(envelope), len(manifest))
 	return nil
-}
-
-// writeFileAtomic 先写临时文件再 rename：读者只会看到旧版或新版，
-// 半截签名文件永远不会被上传。
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
-	if _, err := temp.Write(data); err != nil {
-		_ = temp.Close()
-		return err
-	}
-	if err := temp.Sync(); err != nil {
-		_ = temp.Close()
-		return err
-	}
-	if err := temp.Chmod(perm); err != nil {
-		_ = temp.Close()
-		return err
-	}
-	if err := temp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tempName, path)
 }
