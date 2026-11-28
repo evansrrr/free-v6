@@ -4196,8 +4196,14 @@ function init() {
 
   // Hidden polls early-return above; on return to the foreground refresh once
   // instead of waiting up to a full interval (traffic is 1s, status 3s).
+  // R4-6：节流到每 500ms 最多一次刷新——WebView2 可能高频抖动可见性
+  // （实测环境 ~30Hz），不节流的话这里就是 ~90 req/s 的请求风暴。
+  let lastVisibilityRefresh = 0;
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    const now = Date.now();
+    if (now - lastVisibilityRefresh < 500) return;
+    lastVisibilityRefresh = now;
     pollStatus();
     pollTraffic();
     refreshMemory();
