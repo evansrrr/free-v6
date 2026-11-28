@@ -360,6 +360,18 @@ extern "system" {
     fn MessageBoxW(hWnd: isize, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+    ) -> isize;
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentThreadId() -> u32;
@@ -815,7 +827,10 @@ fn main() {
             // 不能 `?`：那会一路传播成 panic（release panic=abort，用户只
             // 看到"打不开"）。return Ok(()) 跳过后续热键/托盘初始化。
             if let Err(err) = start_helper(app, &api_token, helper_port) {
-                warn_helper_blocked(&format!("启动 freev6-helper 失败: {err}"));
+                let log_hint = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("state").join("helper.log")));
+                warn_helper_blocked(&format!("启动 freev6-helper 失败: {err}"), log_hint.as_deref());
                 app.handle().exit(1);
                 return Ok(());
             }
@@ -828,7 +843,7 @@ fn main() {
                 settings_flag("hotkeyEnabled"),
                 HOTKEY_VK_F6,
             );
-            let show = MenuItem::with_id(app, "show", "打开 freev6", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "打开 FreeV6", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             TrayIconBuilder::new()
@@ -838,7 +853,7 @@ fn main() {
                         .expect("default window icon")
                         .clone(),
                 )
-                .tooltip("freev6")
+                .tooltip("FreeV6")
                 // Left click opens the GUI directly; the context menu (打开/退出)
                 // stays available on right click.
                 .show_menu_on_left_click(false)
@@ -932,32 +947,51 @@ fn main() {
 // "something is wrong with your setup" rather than "the app crashed" — the
 // right tone for an AV false-positive, where the user can actually fix it.
 const MB_OK: u32 = 0x0000_0000;
+const MB_OKCANCEL: u32 = 0x0000_0001;
 const MB_ICONWARNING: u32 = 0x0000_0030;
 const MB_SETFOREGROUND: u32 = 0x0001_0000;
+const IDOK: i32 = 1;
+const SW_SHOW: i32 = 5;
 
 // The helper sidecar is either missing (quarantined/deleted by AV) or was
 // killed at runtime (real-time protection removing the file behind us). A
 // silent panic/exit here is exactly the "软件打不开" dead end the user hit;
 // a native dialog explains the fix. Raw MessageBoxW — same no-extra-crate
 // FFI rationale as the hotkey block.
-fn warn_helper_blocked(detail: &str) {
-    let title: Vec<u16> = "FreeV6 组件异常"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let body = format!(
+fn warn_helper_blocked(detail: &str, log_path: Option<&std::path::Path>) {
+    let to_wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let title: Vec<u16> = to_wide("FreeV6 组件异常");
+    let mut body = format!(
         "freev6 的核心组件（freev6-helper.exe）没有正常运行。\n\n\
         常见原因：\n\
         1. 已经有一个 freev6（或上次没退干净的 freev6-helper.exe）占着本地端口；\n\
         2. 杀毒软件把未签名的组件误判并隔离；\n\
         3. 安装目录被移动，组件文件缺失。\n\n\
         可以先试：任务管理器里结束所有 freev6-helper.exe，再重新打开软件。\n\
-        仍不行就把下面的详细信息发给我们。\n\n\
-        详细信息：{detail}"
+        仍不行就把下面的详细信息发给我们。"
     );
-    let body: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        MessageBoxW(0, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    // 日志位置按钮：弹窗已列 3 条原因，但用户不知道日志在哪。有路径时把
+    // 「确定」变成“打开日志文件夹”，取消仍是关闭。
+    let can_open_logs = log_path.is_some();
+    if can_open_logs {
+        body.push_str("\n\n点击「确定」打开日志文件夹（helper.log 在 state 子目录）。\n");
+    }
+    body.push_str(&format!("\n详细信息：{detail}"));
+    let body: Vec<u16> = to_wide(&body);
+    let flags = if can_open_logs {
+        MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND
+    } else {
+        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND
+    };
+    let choice = unsafe { MessageBoxW(0, body.as_ptr(), title.as_ptr(), flags) };
+    if can_open_logs && choice == IDOK {
+        if let Some(dir) = log_path.and_then(|p| p.parent()) {
+            let dir_w = to_wide(&dir.as_os_str().to_string_lossy());
+            let open_w = to_wide("open");
+            unsafe {
+                ShellExecuteW(0, open_w.as_ptr(), dir_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
+            }
+        }
     }
 }
 
@@ -1037,10 +1071,12 @@ fn start_helper(
                         } else {
                             recent.iter().cloned().collect::<Vec<_>>().join("\n")
                         };
-                        warn_helper_blocked(&format!(
-                            "freev6-helper 已退出（{status:?}）。\n日志：{}\n最近输出：\n{tail}",
-                            log_path.display()
-                        ));
+                        warn_helper_blocked(
+                            &format!(
+                                "freev6-helper 已退出（{status:?}）。\n最近输出：\n{tail}"
+                            ),
+                            Some(&log_path),
+                        );
                         app_handle.exit(1);
                     }
                     break;
