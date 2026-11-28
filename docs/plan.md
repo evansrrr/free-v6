@@ -146,7 +146,7 @@
 **R1 验收**：§1.2 门禁全绿；`node --check`+38 测试；UI 冒烟（引导→下载内核→端口冲突→更新弹窗文案→toast）；CHANGELOG 记一条；helper.log 实机确认带时间戳与 banner。
 **R1 回滚**：全部为独立小提交，可逐条 revert。
 
-### R2 · 体验批（状态：待批准，前置 R1）
+### R2 · 体验批（状态：已完成 2026-11-28，用户批准整批）
 
 | # | 改进点 | 原因 | 兼容性 | 风险 | 性价比 |
 |---|---|---|---|---|---|
@@ -196,7 +196,7 @@
 
 | # | 改进点 | 说明 | 谁来做 |
 |---|---|---|---|
-| R5-1 | **官网 `cleanUrls` 修复**（P0）：官网仓库加 `vercel.json {"cleanUrls":true}` 重部署；本仓库把 README/引导页链接改为可达形式 | 唯一 P0：所有子页面直链 404 空体；含协议/隐私/下载/说明 | 用户（官网仓库）；本仓库侧 Agent 改链接 |
+| R5-1 | **官网 `cleanUrls` 修复**（P0）：官网仓库加 `vercel.json {"cleanUrls":true}` 重部署；本仓库把 README/引导页链接改为可达形式。**2026-11-28：vercel.json 已加入官网仓库（R2 期间），待推送重新部署生效** | 唯一 P0：所有子页面直链 404 空体；含协议/隐私/下载/说明 | 本仓库引导页协议链接走 GitHub blob 不受影响 | 用户（官网仓库推送）；本仓库侧已改完 |
 | R5-2 | A2 内核清单 Ed25519 签名（f6-core 仓库发布流程 + 本仓库验签接入，`appupdate` 已通用） | 内核以管理员执行，信任模型必须与应用更新对齐 | 跨仓库协调 |
 | R5-3 | 协议/隐私政策补「系统级变更」：管理员权限、TUN/路由/DNS、ICS 热点重启、计划任务自启、链式订阅由 helper 拉取 | 同意的是「本地配置工具」，实际是系统级网络工具 | 用户拍板措辞 |
 | R5-4 | 发 `v0.5.7` 正式版（当前 releases/latest=v0.5.4，落后 3 版；[Unreleased] 需改用户语言+升级须知：内核迁移/结束 helper 断网/验签） | 官方下载路径的用户拿不到批次 1–3 的全部修复 | 用户打 tag（约定：仅用户明确要求时） |
@@ -217,7 +217,7 @@
 
 ## 7. 工作日志（随做随记，最新在上）
 
-- **2026-11-28（安装器热修，用户实测反馈）**：用户编译后手动安装报“Error opening file for writing: freev6-desktop.exe”。根因：PREINSTALL 钩子用 nsis_tauri_utils::FindProcessCurrentUser 枚举进程，上游 #59（get_sid 悬垂指针）可把“运行中”误判为“未运行”，叠加非提权安装器无法可靠识别提权实例；而正在运行的 FreeV6 锁住了 exe。修复：钩子改为用 System::Call CreateFileW(GENERIC_WRITE, share 0) 直接探测安装目标是否可写（运行中 → 共享冲突 32/33 → 弹「请先退出软件」重试；权限不足 → 指导管理员运行；缺失 → 视为可写）；静默/被动模式改为有界等待（15s）后沿用 stock 行为，避免应用内更新的退出竞态。PREUNINSTALL 同款修复（顺带清除过时的 mihomo-windows-amd64-v3.exe 枚举项）。已验证：PowerShell 实测运行中 exe 独占写打开 → 共享冲突、空闲文件 → 成功；cargo tauri build 全量构建通过（makensis 编译钩子无错），产出 FreeV6_0.5.7_x64-setup.exe。用户操作：先退出软件再运行新安装包；上次失败安装可能留下混合文件，重跑新安装包会全部覆盖修复。
+- **2026-11-28（R2 体验批 + 官网 P0）**：用户批准 R2 整批，并确认官网仓库在 `D:\Project\freev6 docs`。R2-1..R2-9 全部落地：错误文案中文化（端口占用/管理员/写文件/WARP 分类/公告，原文入 `detail`）；内核下载失败 toast 带原因短语 + 3s 自动展开日志抽屉；引导页前置条件×3；README 快速开始 + 流量口径对齐；版本行「检查更新」（无更新/失败分支分开）；settings PUT 自启副作用移出 settingsMu + schtasks 15s/reg 5s 超时 + 失败回滚计划任务 + 中文文案；备用配置锁定入口灰显「维护者未开放」；术语统一「内核」+ 凭据说明 + 窗口/托盘标题 FreeV6；「组件异常」弹窗加「打开日志文件夹」（ShellExecuteW）。官网仓库 vercel.json 加 cleanUrls（R5-1）。验证：go build/vet/staticcheck 全绿，go test 全绿（含新增 describeWarpError/writeFileAtomic 中文包装测试 + 更新端口冲突用例断言中文+detail）；node --check + 38/38；cargo test 9/9。隔离实例冒烟：端口占用 → 409 中文+detail+code ✓、自启失败 → 500 中文+code ✓、cloud-config locked:true ✓；测试环境已清理，用户运行实例未受影响。- **2026-11-28（安装器热修，用户实测反馈）**：用户编译后手动安装报“Error opening file for writing: freev6-desktop.exe”。根因：PREINSTALL 钩子用 nsis_tauri_utils::FindProcessCurrentUser 枚举进程，上游 #59（get_sid 悬垂指针）可把“运行中”误判为“未运行”，叠加非提权安装器无法可靠识别提权实例；而正在运行的 FreeV6 锁住了 exe。修复：钩子改为用 System::Call CreateFileW(GENERIC_WRITE, share 0) 直接探测安装目标是否可写（运行中 → 共享冲突 32/33 → 弹「请先退出软件」重试；权限不足 → 指导管理员运行；缺失 → 视为可写）；静默/被动模式改为有界等待（15s）后沿用 stock 行为，避免应用内更新的退出竞态。PREUNINSTALL 同款修复（顺带清除过时的 mihomo-windows-amd64-v3.exe 枚举项）。已验证：PowerShell 实测运行中 exe 独占写打开 → 共享冲突、空闲文件 → 成功；cargo tauri build 全量构建通过（makensis 编译钩子无错），产出 FreeV6_0.5.7_x64-setup.exe。用户操作：先退出软件再运行新安装包；上次失败安装可能留下混合文件，重跑新安装包会全部覆盖修复。
 - **2026-11-28（R1 实施轮）**：用户批准 R1 整批后实施，15/15 项全部落地：
   - 文案：兔流→免流、核心弹窗约 12MB、maxApp 误导日志改为「暂不提示」语义、FAB 离线 toast、core-missing 中文+code+前端下载框引导。
   - Go：`internal/mihomo/transport.go` 新增内核下载/清单重定向守卫（镜像+GitHub 白名单、https、loopback http 仅测试）；`Rollback()` 拒绝 Bad 版本；`downloadRuntime` force 检查持 `h.mu.TryLock` + `statusErr` 返 500；helper 启动 banner。
