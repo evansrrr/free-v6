@@ -4,9 +4,19 @@ on:
   push:
   pull_request:
 
+# Least privilege for a read-only CI; consecutive pushes to the same branch
+# replace their own pending runs.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   go:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -28,6 +38,7 @@ jobs:
   # Windows-latest can't run -race without a working C toolchain in PATH.
   go-race:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -37,6 +48,7 @@ jobs:
 
   rust:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       # 版本漂移在发版前是看不见的：release.yml 的守卫只在 tag push 时跑，平时
@@ -85,6 +97,7 @@ jobs:
   # check-icons.py 扫 index.html + app.js 里所有字体图标名，对不上就让 CI 失败。
   web:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

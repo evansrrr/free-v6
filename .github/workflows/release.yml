@@ -41,6 +41,10 @@ env:
 jobs:
   build-and-release:
     runs-on: windows-latest
+    # A full Rust release build plus signing and verification: 90 minutes is
+    # generous headroom over the observed ~20; without a bound a hung job
+    # burns the runner for the default 360.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
