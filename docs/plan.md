@@ -218,6 +218,7 @@
 ## 7. 工作日志（随做随记，最新在上）
 
 - **2026-11-28（审查轮）**：完成全面审查（§1–§5）。门禁基线全绿；boot p50=22ms；实机 UI 测试 17 项（§2.2）；产出 4 份子报告（`docs/agent/review-2026-11-28/`）。测试环境（隔离 helper :38911 / 静态服务 :38912 / 临时 root）已清理，本机运行实例未受影响。**未改任何产品代码**；仅新增本文件。R1 待批准。
+- **2026-11-28（安装器热修，用户实测反馈）**：用户编译后手动安装报“Error opening file for writing: freev6-desktop.exe”。根因：PREINSTALL 钩子用 nsis_tauri_utils::FindProcessCurrentUser 枚举进程，上游 #59（get_sid 悬垂指针）可把“运行中”误判为“未运行”，叠加非提权安装器无法可靠识别提权实例；而正在运行的 FreeV6 锁住了 exe。修复：钩子改为用 System::Call CreateFileW(GENERIC_WRITE, share 0) 直接探测安装目标是否可写（运行中 → 共享冲突 32/33 → 弹「请先退出软件」重试；权限不足 → 指导管理员运行；缺失 → 视为可写）；静默/被动模式改为有界等待（15s）后沿用 stock 行为，避免应用内更新的退出竞态。PREUNINSTALL 同款修复（顺带清除过时的 mihomo-windows-amd64-v3.exe 枚举项）。已验证：PowerShell 实测运行中 exe 独占写打开 → 共享冲突、空闲文件 → 成功；cargo tauri build 全量构建通过（makensis 编译钩子无错），产出 FreeV6_0.5.7_x64-setup.exe。用户操作：先退出软件再运行新安装包；上次失败安装可能留下混合文件，重跑新安装包会全部覆盖修复。
 - **2026-11-28（R1 实施轮）**：用户批准 R1 整批后实施，15/15 项全部落地：
   - 文案：兔流→免流、核心弹窗约 12MB、maxApp 误导日志改为「暂不提示」语义、FAB 离线 toast、core-missing 中文+code+前端下载框引导。
   - Go：`internal/mihomo/transport.go` 新增内核下载/清单重定向守卫（镜像+GitHub 白名单、https、loopback http 仅测试）；`Rollback()` 拒绝 Bad 版本；`downloadRuntime` force 检查持 `h.mu.TryLock` + `statusErr` 返 500；helper 启动 banner。

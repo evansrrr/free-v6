@@ -3,57 +3,95 @@
 ;
 ; NSIS_HOOK_PREINSTALL runs at the top of Section Install, BEFORE the
 ; template's own CheckIfAppIsRunning and before the File copies. The stock
-; check only knows freev6-desktop.exe and answers "OK to kill it"; killing
-; the elevated desktop leaves freev6-helper.exe (and mihomo) behind holding
-; the installed files, so the copy then dies with a raw write error — the
-; user just sees "installation failed".
+; check only knows freev6-desktop.exe, and both the stock path and custom
+; hooks used to rely on process-name enumeration
+; (nsis_tauri_utils::FindProcessCurrentUser), which cannot be trusted here:
+;   - nsis-tauri-utils #59: get_sid returns a pointer into a freed buffer, so
+;     FindProcessCurrentUser compares freed memory and can silently answer
+;     "not running" while the app runs (v0.5.x, the era this bundler pins);
+;   - the per-user installer is not elevated, while the app is: an elevated
+;     instance of the same user is exactly what such enumeration gets wrong;
+;   - the file lock that breaks NSIS's File copy is machine-wide, while the
+;     check would only look at one user's processes.
+; So the hooks probe what NSIS actually needs instead: each installed binary
+; is opened for exclusive write (CreateFileW GENERIC_WRITE, share mode 0).
+; A running image fails with a sharing/lock violation; a missing file (first
+; install) counts as writable. This is elevation-, session- and locale-proof
+; and needs no plugin beyond the stock System one.
 ;
-; Instead: remind the user to exit the app properly first (tray 退出 runs
-; the quit flow that stops 免流 and the helper) and re-check until both
-; processes are gone; cancel aborts with a clear message. Unattended
-; installs (/S silent, /P passive) skip this and keep the stock behavior.
-;
-; FindProcess / FindProcessCurrentUser push 0 = running, 1 = not running
-; (tauri-apps/nsis-tauri-utils, crates/nsis-process).
+; Interactive installs: remind the user to exit the app properly first (tray
+; 退出 runs the quit flow that stops 免流 and the helper) and re-probe until
+; the files are writable; cancel aborts with a clear message. A pure
+; permission failure (access denied on both files, nothing locked) gets its
+; own "run as administrator" advice instead of a misleading retry loop.
+; Unattended installs (/S silent, /P passive) show no dialogs: they wait up
+; to 15s for the lock to clear — the in-app updater already stopped the
+; helper and the desktop exits right after spawning this installer — and
+; then proceed with the stock behavior.
+
+!macro FreeV6ProbeFileWritable PATH RETVAR
+  ; GENERIC_WRITE (0x40000000), no sharing, OPEN_EXISTING (3). Handles are
+  ; 32-bit significant even on x64 (documented for WoW64 interop), so the
+  ; `i` output type captures them and INVALID_HANDLE_VALUE reads as -1.
+  ; ?e pushes GetLastError onto the stack right after the call.
+  System::Call 'kernel32::CreateFileW(p "${PATH}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) i .R8 ?e'
+  Pop $R9
+  StrCpy ${RETVAR} 0
+  ${If} $R8 = -1
+    ${If} $R9 = 32
+    ${OrIf} $R9 = 33
+      StrCpy ${RETVAR} 1
+    ${ElseIf} $R9 = 5
+      StrCpy ${RETVAR} 2
+    ${EndIf}
+  ${Else}
+    System::Call 'kernel32::CloseHandle(p R8)'
+  ${EndIf}
+!macroend
 
 !macro NSIS_HOOK_PREINSTALL
   !define FreeV6HookID ${__LINE__}
 
   ${If} ${Silent}
   ${OrIf} $PassiveMode = 1
-    Goto freev6_hook_done_${FreeV6HookID}
+    ; Unattended: bounded wait, no UI. Proceed either way (stock behavior).
+    StrCpy $R6 30
+    freev6_wait_${FreeV6HookID}:
+      !insertmacro FreeV6ProbeFileWritable "$INSTDIR\${MAINBINARYNAME}.exe" $R5
+      !insertmacro FreeV6ProbeFileWritable "$INSTDIR\freev6-helper.exe" $R7
+      ${If} $R5 = 0
+      ${AndIf} $R7 = 0
+        Goto freev6_hook_done_${FreeV6HookID}
+      ${EndIf}
+      Sleep 500
+      IntOp $R6 $R6 - 1
+      ${If} $R6 > 0
+        Goto freev6_wait_${FreeV6HookID}
+      ${EndIf}
+      Goto freev6_hook_done_${FreeV6HookID}
   ${EndIf}
 
   freev6_hook_retry_${FreeV6HookID}:
-    StrCpy $R7 0
-
-    !if "${INSTALLMODE}" == "currentUser"
-      nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
-    !else
-      nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
-    !endif
-    Pop $R8
-    ${If} $R8 = 0
-      StrCpy $R7 1
+    !insertmacro FreeV6ProbeFileWritable "$INSTDIR\${MAINBINARYNAME}.exe" $R5
+    !insertmacro FreeV6ProbeFileWritable "$INSTDIR\freev6-helper.exe" $R7
+    StrCpy $R6 $R5
+    ${If} $R7 > $R6
+      StrCpy $R6 $R7
     ${EndIf}
-
-    !if "${INSTALLMODE}" == "currentUser"
-      nsis_tauri_utils::FindProcessCurrentUser "freev6-helper.exe"
-    !else
-      nsis_tauri_utils::FindProcess "freev6-helper.exe"
-    !endif
-    Pop $R8
-    ${If} $R8 = 0
-      StrCpy $R7 1
-    ${EndIf}
-
-    ${If} $R7 = 0
+    ${If} $R6 = 0
       Goto freev6_hook_done_${FreeV6HookID}
     ${EndIf}
-
-    ; Native Windows MessageBox — buttons are localized by the OS
-    ; (重试/取消 on Chinese Windows). Retry re-runs both checks above.
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到 freev6 仍在运行，无法继续安装。$\n$\n请先退出软件：右键任务栏托盘图标 → 退出。$\n若托盘中没有图标，请先在任务管理器中结束 freev6 进程。$\n退出后点击“重试”继续安装。" /SD IDCANCEL IDRETRY freev6_hook_retry_${FreeV6HookID} IDCANCEL freev6_hook_cancel_${FreeV6HookID}
+    ${If} $R6 = 2
+      ; Nothing is locked — the installer itself cannot write the target
+      ; directory (e.g. a machine-wide dir from a non-elevated setup).
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "安装程序没有写入安装目录的权限，无法继续安装。$\\n$\\n请右键安装程序，选择“以管理员身份运行”，或换一个你有写入权限的安装目录。" /SD IDCANCEL IDRETRY freev6_hook_retry_${FreeV6HookID} IDCANCEL freev6_hook_cancel_${FreeV6HookID}
+      Goto freev6_hook_cancel_${FreeV6HookID}
+    ${EndIf}
+    ; $R6 = 1: a running image (or a mid-scan antivirus) holds an installed
+    ; exe. This is the field-reported case: setup.exe run manually while
+    ; FreeV6 is running used to slip past process detection and die with
+    ; NSIS's raw "Error opening file for writing".
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到 freev6 仍在运行，无法继续安装。$\\n$\\n请先退出软件：右键任务栏托盘图标 → 退出。$\\n若托盘中没有图标，请先在任务管理器中结束 freev6 进程。$\\n退出后点击“重试”继续安装。" /SD IDCANCEL IDRETRY freev6_hook_retry_${FreeV6HookID} IDCANCEL freev6_hook_cancel_${FreeV6HookID}
     Goto freev6_hook_cancel_${FreeV6HookID}
 
   freev6_hook_cancel_${FreeV6HookID}:
@@ -168,9 +206,10 @@ FunctionEnd
 ; CheckIfAppIsRunning 之前展开；POSTUNINSTALL 在勾选处理块之后展开
 ; （变量声明先于展开点，顺序安全）。
 ;
-; 卸载前必须确保 helper / mihomo 没在运行：运行中核心文件被锁，RMDir /r
-; 删不干净，残留照样让文件夹删不掉 —— 与安装钩子同款重试/取消守护，
-; 静默(/S)与被动(/P)模式跳过（无人值守沿用 stock 行为）。
+; 卸载前必须确保 helper / 桌面进程没有在运行：运行中的 exe 被映射锁住，
+; 登记文件的 Delete 会失败，残留照样让文件夹删不掉 —— 与安装钩子同款
+; 写入探测 + 重试/取消守护（探测原理见文件头部说明），静默(/S)与被动(/P)
+; 模式跳过（无人值守沿用 stock 行为）。
 
 !macro NSIS_HOOK_PREUNINSTALL
   !define FreeV6UnHookID ${__LINE__}
@@ -181,33 +220,20 @@ FunctionEnd
   ${EndIf}
 
   freev6_unhook_retry_${FreeV6UnHookID}:
-    StrCpy $R7 0
-
-    !if "${INSTALLMODE}" == "currentUser"
-      nsis_tauri_utils::FindProcessCurrentUser "freev6-helper.exe"
-    !else
-      nsis_tauri_utils::FindProcess "freev6-helper.exe"
-    !endif
-    Pop $R8
-    ${If} $R8 = 0
-      StrCpy $R7 1
+    !insertmacro FreeV6ProbeFileWritable "$INSTDIR\${MAINBINARYNAME}.exe" $R5
+    !insertmacro FreeV6ProbeFileWritable "$INSTDIR\freev6-helper.exe" $R7
+    StrCpy $R6 $R5
+    ${If} $R7 > $R6
+      StrCpy $R6 $R7
     ${EndIf}
-
-    !if "${INSTALLMODE}" == "currentUser"
-      nsis_tauri_utils::FindProcessCurrentUser "mihomo-windows-amd64-v3.exe"
-    !else
-      nsis_tauri_utils::FindProcess "mihomo-windows-amd64-v3.exe"
-    !endif
-    Pop $R8
-    ${If} $R8 = 0
-      StrCpy $R7 1
-    ${EndIf}
-
-    ${If} $R7 = 0
+    ${If} $R6 = 0
       Goto freev6_unhook_done_${FreeV6UnHookID}
     ${EndIf}
-
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到 freev6 相关进程仍在运行，无法彻底卸载。$\n$\n请先退出软件：右键任务栏托盘图标 → 退出（会自动停止免流）。$\n若托盘没有图标，请在任务管理器中结束 freev6 相关进程。$\n退出后点击“重试”继续卸载。" /SD IDCANCEL IDRETRY freev6_unhook_retry_${FreeV6UnHookID} IDCANCEL freev6_unhook_cancel_${FreeV6UnHookID}
+    ${If} $R6 = 2
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "卸载程序没有删除安装目录内容的权限。$\\n$\\n请右键卸载程序，选择“以管理员身份运行”后重试。" /SD IDCANCEL IDRETRY freev6_unhook_retry_${FreeV6UnHookID} IDCANCEL freev6_unhook_cancel_${FreeV6UnHookID}
+      Goto freev6_unhook_cancel_${FreeV6UnHookID}
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到 freev6 仍在运行，无法彻底卸载。$\\n$\\n请先退出软件：右键任务栏托盘图标 → 退出（会自动停止免流）。$\\n若托盘没有图标，请在任务管理器中结束 freev6 相关进程。$\\n退出后点击“重试”继续卸载。" /SD IDCANCEL IDRETRY freev6_unhook_retry_${FreeV6UnHookID} IDCANCEL freev6_unhook_cancel_${FreeV6UnHookID}
     Goto freev6_unhook_cancel_${FreeV6UnHookID}
 
   freev6_unhook_cancel_${FreeV6UnHookID}:
