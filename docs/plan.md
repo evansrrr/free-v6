@@ -217,7 +217,6 @@
 
 ## 7. 工作日志（随做随记，最新在上）
 
-- **2026-11-28（审查轮）**：完成全面审查（§1–§5）。门禁基线全绿；boot p50=22ms；实机 UI 测试 17 项（§2.2）；产出 4 份子报告（`docs/agent/review-2026-11-28/`）。测试环境（隔离 helper :38911 / 静态服务 :38912 / 临时 root）已清理，本机运行实例未受影响。**未改任何产品代码**；仅新增本文件。R1 待批准。
 - **2026-11-28（安装器热修，用户实测反馈）**：用户编译后手动安装报“Error opening file for writing: freev6-desktop.exe”。根因：PREINSTALL 钩子用 nsis_tauri_utils::FindProcessCurrentUser 枚举进程，上游 #59（get_sid 悬垂指针）可把“运行中”误判为“未运行”，叠加非提权安装器无法可靠识别提权实例；而正在运行的 FreeV6 锁住了 exe。修复：钩子改为用 System::Call CreateFileW(GENERIC_WRITE, share 0) 直接探测安装目标是否可写（运行中 → 共享冲突 32/33 → 弹「请先退出软件」重试；权限不足 → 指导管理员运行；缺失 → 视为可写）；静默/被动模式改为有界等待（15s）后沿用 stock 行为，避免应用内更新的退出竞态。PREUNINSTALL 同款修复（顺带清除过时的 mihomo-windows-amd64-v3.exe 枚举项）。已验证：PowerShell 实测运行中 exe 独占写打开 → 共享冲突、空闲文件 → 成功；cargo tauri build 全量构建通过（makensis 编译钩子无错），产出 FreeV6_0.5.7_x64-setup.exe。用户操作：先退出软件再运行新安装包；上次失败安装可能留下混合文件，重跑新安装包会全部覆盖修复。
 - **2026-11-28（R1 实施轮）**：用户批准 R1 整批后实施，15/15 项全部落地：
   - 文案：兔流→免流、核心弹窗约 12MB、maxApp 误导日志改为「暂不提示」语义、FAB 离线 toast、core-missing 中文+code+前端下载框引导。
@@ -226,3 +225,4 @@
   - 工程：删除 web/vendor 的 8 个 development/node 目录 + 6 个 package.json（409→215 文件，-0.6MB）；CI 四个 workflow 加 timeout-minutes，ci.yml 加 permissions+concurrency；THIRD-PARTY 两份同步补 x/sys 与 Rust 直接依赖，新增 BSD-3-Clause.txt；README LICENSES 链接修正；.gitignore 加 .zwork/；删除根目录含私钥的遗留 mihomo.yaml 与安装目录 .exe.old；notice.json 更新 v0.5.7-beta.2 公告。
   - 测试：新增 4 个用例（Rollback 拒 Bad / 重定向守卫×2 / force 互斥 409）+ Rust local_timestamp 格式测试。
   - **复核结果**：go test 全绿（EXIT=0）、go vet EXIT=0、staticcheck EXIT=0、cargo check/test 9/9、node --test 38/38、check-icons ok；浏览器冒烟（隔离 helper+web）：页面加载、FAB 离线 toast、更新弹窗「停止免流」、核心弹窗「约 12 MB」、内核下载 0→100%→就绪、端口冲突、浅色主题、日志抽屉、接入点空态全部通过。已知遗留：端口冲突日志仍是英文原文（R2-1）；gofmt 本地 CRLF 假阳性照旧（CI 为准）。
+- **2026-11-28（审查轮）**：完成全面审查（§1–§5）。门禁基线全绿；boot p50=22ms；实机 UI 测试 17 项（§2.2）；产出 4 份子报告（`docs/agent/review-2026-11-28/`）。测试环境（隔离 helper :38911 / 静态服务 :38912 / 临时 root）已清理，本机运行实例未受影响。**未改任何产品代码**；仅新增本文件。R1 待批准。
