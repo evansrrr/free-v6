@@ -406,7 +406,7 @@
           </div>
 
           <div class="settings-group">
-            <div class="settings-group-title">核心</div>
+            <div class="settings-group-title">内核</div>
             <div class="setting-item">
               <div class="setting-icon">
                 <md-icon>swap_horiz</md-icon>
@@ -447,6 +447,7 @@
               </div>
               <div class="setting-text">
                 <div class="setting-label">备用配置</div>
+                <div class="setting-desc" id="cloudEntryHint" hidden>维护者未开放</div>
               </div>
               <md-icon class="setting-arrow">chevron_right</md-icon>
             </div>
@@ -456,7 +457,7 @@
                 <md-icon>memory</md-icon>
               </div>
               <div class="setting-text">
-                <div class="setting-label">核心状态</div>
+                <div class="setting-label">内核状态</div>
               </div>
               <span class="setting-pill" id="runtimePill">--</span>
               <md-filled-button id="downloadCore" hidden>下载</md-filled-button>
@@ -468,6 +469,7 @@
               </div>
               <div class="setting-text">
                 <div class="setting-label">注册接入凭据</div>
+              <div class="setting-desc">向 Cloudflare 注册 WARP 设备并保存本机凭据，免流隧道依赖它</div>
               </div>
               <md-filled-button id="registerWarp">注册</md-filled-button>
             </div>
@@ -513,6 +515,7 @@
                 <div class="setting-label">软件版本</div>
               </div>
               <span class="setting-value"><span id="versionValue">FreeV6 v0.5.7-beta.2</span><span class="setting-badge" id="updateBadge" hidden></span></span>
+              <md-filled-button id="checkUpdateBtn">检查更新</md-filled-button>
             </div>
             <md-divider></md-divider>
             <div class="setting-item">
@@ -689,8 +692,8 @@
   <div class="net-dialog-scrim" inert id="coreDialogScrim">
     <div class="net-dialog" role="alertdialog" aria-labelledby="coreDialogTitle">
       <md-icon class="net-dialog-icon">download</md-icon>
-      <h3 id="coreDialogTitle">未检测到运行核心，请先下载</h3>
-      <p id="coreDialogHint">下载并安装核心（约 12 MB）即可启动免流模式</p>
+      <h3 id="coreDialogTitle">未检测到运行内核，请先下载</h3>
+      <p id="coreDialogHint">下载并安装内核（约 12 MB）即可启动免流模式</p>
       <div class="core-progress" id="coreDialogProgress" hidden>
         <md-circular-progress id="coreDialogSpinner" max="100" value="0"></md-circular-progress>
         <span class="update-status" id="coreDialogPercentText">0%</span>
@@ -784,6 +787,11 @@
         <div class="guide-track" id="guideTrack">
           <section class="guide-page" data-guide-page="0">
             <p>本软件开源免费</p>
+            <ul class="guide-tips">
+              <li><md-icon>lan</md-icon><span>需要教育网 IPv6 网络，校外或纯 IPv4 无法免流</span></li>
+              <li><md-icon>download</md-icon><span>首次使用需下载约 12 MB 定制内核</span></li>
+              <li><md-icon>notifications</md-icon><span>关闭窗口会驻留托盘，托盘右键可退出</span></li>
+            </ul>
             <p class="guide-note">继续使用即代表你同意<a class="guide-link" id="guideAgreementLink" href="https://freev6.cc.cd/about/agreement">用户协议</a>与<a class="guide-link" id="guidePrivacyLink" href="https://freev6.cc.cd/about/privacy">隐私政策</a></p>
           </section>
           <section class="guide-page" data-guide-page="1">

@@ -270,6 +270,9 @@ async function api(path, options = {}) {
       const error = new Error(payload.error || `HTTP ${response.status}`);
       // 机器可读错误码（如 port-conflict）随错误对象上抛，上层据此给精准提示
       error.code = payload.code;
+      // 英文原文（port-conflict / warp-register 等）单独放 detail，
+      // 日志里中文 + 原文各一句。
+      error.detail = payload.detail;
       throw error;
     }
     return payload;
@@ -504,7 +507,7 @@ async function startProxyFlow(auto = false) {
     try {
       applyRuntimeInfo(await api('/runtime'));
     } catch (_) { /* 保持上次已知状态 */ }
-    if (!state.runtimePresent) return { ok: false, reason: 'core', message: '未检测到运行核心' };
+    if (!state.runtimePresent) return { ok: false, reason: 'core', message: '未检测到运行内核' };
 
     // IPv6 gate: only works on campus IPv6. Developer mode skips it.
     if (!state.devMode) {
@@ -589,12 +592,15 @@ function reportNetworkNotice(net) {
 function reportStartFailure(res) {
   if (res.reason === 'core') {
     showCoreDialog();
-    addLog('启动已取消：未检测到运行核心，请先下载', true);
+    addLog('启动已取消：未检测到运行内核，请先下载', true);
   } else if (res.reason === 'net' || res.reason === 'offline') {
     showNetGateDialog();
     addLog(`启动已取消：当前网络不支持免流${res.detail || ''}`, true);
   } else {
     addLog(`操作失败: ${res.message}`, true);
+    // helper 现在把英文原文放在 detail（port-conflict / warp-register 等），
+    // 用户日志保留一句中文 + 一句原文，排障不丢信息。
+    if (res.detail) addLog(`详细信息: ${res.detail}`, true);
     // 端口被占（其他/残留的代理软件或上次的 mihomo）：toast 给可执行的指引
     if (res.code === 'port-conflict') showToast('请关闭并退出其他代理软件', 'error');
     // 凭据缺失（warp.json 不存在/损坏）：与注册失败同款 引导弹窗
@@ -1245,7 +1251,9 @@ async function checkForUpdate(autoOpen = true) {
     renderUpdateBadge();
     if (autoOpen && localStorage.getItem(SKIP_VERSION_KEY) !== remote) openUpdateDialog();
     return state.updateInfo;
-  } catch (_) {
+  } catch (err) {
+    // 手动检查（autoOpen=false）要把失败说清楚，不能误报“已是最新”。
+    if (autoOpen === false) throw err instanceof Error ? err : new Error('检查更新失败');
     return null;
   }
 }
@@ -1783,6 +1791,7 @@ async function checkNotice() {
     const list = Array.isArray(res?.notices) ? res.notices : [];
     state.notices = list.filter((item) => item && typeof item.id === 'string' && typeof item.title === 'string');
     state.noticeStale = !!res?.stale;
+    if (res?.stale && res?.error) addLog(`公告为离线缓存：${res.error}`, true);
     state.noticeChecked = true; // 拿到 200 就算检查完成；空公告（含 404）≠失败
     // 公告同时承担备用配置的总开关（notice.json 的 cloudProfile）。helper 在
     // 这次拉取后已把开关写进本机缓存，这里重读一次，UI 才能立刻反映锁定状态。
@@ -2016,14 +2025,38 @@ async function pollCoreDownloadProgress() {
       continue;
     }
     if (p.state === 'done') return p;
-    if (p.state === 'error') addLog(`下载失败: ${p.error || '未知错误'}`, true);
-    else addLog('下载状态异常', true);
-    showToast('核心下载失败', 'error');
+    if (p.state === 'error') {
+      const raw = p.error || '未知错误';
+      addLog(`内核下载失败: ${raw}`, true);
+      showToast(`内核下载失败：${shortCoreDownloadReason(raw)}`, 'error');
+      // 首次使用的最大挫败点：原因原本只藏在日志里。给用户 3 秒看清 toast，
+      // 再自动展开日志抽屉（校外网/认证网关下装不上时能直接看到镜像错误）。
+      setTimeout(openLogsDrawer, 3000);
+      return null;
+    }
+    addLog('下载状态异常', true);
+    showToast('内核下载失败：状态异常', 'error');
+    setTimeout(openLogsDrawer, 3000);
     return null;
   }
   addLog('下载超时', true);
-  showToast('核心下载超时', 'error');
+  showToast('内核下载超时', 'error');
+  setTimeout(openLogsDrawer, 3000);
   return null;
+}
+
+// 把 helper 的英文下载错误压成 toast 能放下的中文短语；完整原文已在日志里。
+function shortCoreDownloadReason(raw) {
+  const text = String(raw || '');
+  const lower = text.toLowerCase();
+  if (/not enough space|disk.{0,12}full|enospc/.test(lower)) return '磁盘空间不足';
+  if (/sha256|checksum|hash mismatch|校验/.test(lower)) return '安装包校验失败';
+  if (/timeout|timed out|deadline/.test(lower)) return '下载超时（网络过慢或不稳定）';
+  if (/http 40[0-9]|forbidden|not found|403|404/.test(lower)) return '镜像不可用';
+  if (/tls|x509|certificate/.test(lower)) return '系统时间可能不正确';
+  if (/redirect|loop|proxy/.test(lower)) return '下载源异常';
+  if (/access is denied|permission/.test(lower)) return '写入被拒绝（杀软或权限）';
+  return text.length > 48 ? `${text.slice(0, 48)}…` : (text || '未知错误');
 }
 
 // 下载核心；btn 为触发入口按钮（弹窗「下载」或设置页「下载」）。成功返回
@@ -2055,7 +2088,8 @@ async function downloadCore(btn) {
     return true;
   } catch (e) {
     addLog(`下载失败: ${e.message}`, true);
-    showToast('核心下载失败', 'error');
+    showToast(`内核下载失败：${shortCoreDownloadReason(e.message)}`, 'error');
+    setTimeout(openLogsDrawer, 3000);
     return false;
   } finally {
     renderCoreDownloadProgress(0, false);
@@ -3253,6 +3287,11 @@ async function refreshCloudStatus() {
 
 function updateCloudUI() {
   const locked = state.cloud.locked;
+  // 设置首页的入口也随锁定态灰显：用户不用点进去才知道功能关着。
+  const entry = $('#cloudSettingItem');
+  if (entry) entry.classList.toggle('locked', locked);
+  const entryHint = $('#cloudEntryHint');
+  if (entryHint) entryHint.hidden = !locked;
   const sw = $('#cloudEnabledSwitch');
   if (sw) {
     sw.selected = state.cloud.enabled;
@@ -3366,9 +3405,28 @@ function wireSettingsEvents() {
   $('#resetSettingsItem')?.addEventListener('click', openResetDialog);
 
   // 软件版本行：发现新版时显示“有新版本”角标，点击重新打开更新弹窗
-  // （即使用户点过“跳过此版本”，这里始终可进入）
+  // （即使用户点过“跳过此版本”，这里始终可进入）。旁边的「检查更新」是
+  // 显式入口：现在唯一的手动路径是整页 reload，用户不知道。
   $('#versionItem')?.addEventListener('click', () => {
     if (state.updateInfo) openUpdateDialog();
+  });
+  $('#checkUpdateBtn')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const btn = $('#checkUpdateBtn');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = '检查中…';
+    try {
+      const info = await checkForUpdate(false);
+      if (info) openUpdateDialog();
+      else showToast('当前已是最新版本');
+    } catch (_) {
+      showToast('检查更新失败，请稍后重试', 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
   });
 
   // Mode segmented chips in settings
@@ -4040,6 +4098,8 @@ function init() {
   renderLogs();
   initChart();
   refreshBackendState();
+  // 备用配置默认 fail-closed：入口先按锁定态渲染，公告拉到后再解锁。
+  updateCloudUI();
 
   // 公告 / 软件更新 / 内核更新：同一批远程检查，同一个时机触发。三个都是
   // 一次轻量请求、失败都静默，分成三个定时器只会让"什么时候该查"变得难追。

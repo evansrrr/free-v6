@@ -1,4 +1,4 @@
-﻿/* freev6 — Modern Tool SaaS theme */
+/* freev6 — Modern Tool SaaS theme */
 
 /* ── Design Tokens ── */
 
@@ -1219,6 +1219,12 @@ md-filled-button.danger {
   font-size: 11px; font-weight: 700; white-space: nowrap;
 }
 .setting-desc { font-size: 11px; font-weight: 400; line-height: 1.4; color: var(--md-on-surface-variant); margin-top: 2px; }
+/* Locked feature entry (备用配置 when the maintainer switch is off):
+   visibly inert so users do not think the feature is broken. */
+.setting-item.locked .setting-label,
+.setting-item.locked .setting-desc { opacity: 0.55; }
+.setting-item.locked md-icon { opacity: 0.45; }
+.setting-item.locked .setting-arrow { opacity: 0.35; }
 /* 核心 group controls: compact 32px buttons, 12/500 labels, 16px side padding */
 .setting-item md-filled-button {
   --md-filled-button-container-height: 32px;
