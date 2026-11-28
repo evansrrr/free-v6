@@ -18,8 +18,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.25.x'
       - name: Format check
@@ -40,8 +40,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.25.x'
       - run: go test -race ./internal/... ./cmd/freev6-helper
@@ -50,7 +50,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # 版本漂移在发版前是看不见的：release.yml 的守卫只在 tag push 时跑，平时
       # 没人会发现 web/index.html 和 tauri.conf / Cargo.toml 已经不同步。这里做
       # 同一条只读校验（不带 tag：只要求 span 可解析、三处基础版本一致）。
@@ -78,18 +78,23 @@ jobs:
       # beforeBuildCommand, which only runs under `tauri build/dev` — plain
       # cargo check skips it, so CI reproduces that step here (same command
       # as tauri.conf.json).
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.25.x'
       - name: Build helper sidecar
         run: go build -o src-tauri/binaries/freev6-helper-x86_64-pc-windows-msvc.exe ./cmd/freev6-helper
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
       # --locked: Cargo.lock is tracked; never re-resolve upstream crates in CI.
-      # cargo test stays out on purpose: the test binary carries a
-      # requireAdministrator manifest (os error 740 when not elevated).
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+      # FREEV6_TEST_MANIFEST swaps requireAdministrator for asInvoker in the TEST
+      # binary only (build.rs): without it the suite dies unelevated with os error
+      # 740 before the first test runs. Production builds keep the UAC prompt.
+      - name: Cargo test
+        env:
+          FREEV6_TEST_MANIFEST: '1'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
   # 前端没有打包/测试步骤，但有一类 bug 在运行时是完全静默的：
   # <md-icon> 用了字体子集里没有的名字时，浏览器回退成普通文字，
@@ -99,8 +104,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
       - name: Frontend syntax

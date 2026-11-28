@@ -1,0 +1,16 @@
+version: 2
+updates:
+  # Workflow actions are SHA-pinned; dependabot bumps the pinned SHAs and
+  # keeps the "# v4"-style version comments current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: weekly
