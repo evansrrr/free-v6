@@ -79,6 +79,12 @@ type helper struct {
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
+	// 隧道出口探测结果（R3-5）：启动成功后 ≤5s 探测一次公网 IPv6 回显，
+	// 失败不回滚也不阻断启动，只作为 tunnelDegraded 暴露给 /status。
+	tunnelMu          sync.Mutex
+	tunnelDegraded    bool
+	tunnelEgressError string
+	tunnelEgressIP    string
 }
 
 type settings struct {
@@ -179,6 +185,9 @@ func main() {
 			fmt.Fprintf(os.Stderr, "autostart re-apply failed: %v\n", syncErr)
 		}
 	}
+	// R3-8：清掉上次中断的内核更新残骸（.incoming-*、*.tmp、%TEMP% 包），
+	// 每次 38MB 的残骸不该等到下次成功更新才被动回收。
+	cleanupStartupArtifacts(root)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/status", h.status)
 	mux.HandleFunc("/api/v1/runtime", h.runtime)
@@ -281,6 +290,10 @@ func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 			hotspot = map[string]any{"shared": true, "active": network.HotspotActive(snap.Hotspot), "path": snap.Hotspot.Path}
 		}
 	}
+	// R3-5：出口降级状态在锁内读，避免与启动线程的探测写入竞争。
+	h.tunnelMu.Lock()
+	tunnelDegraded, tunnelError := h.tunnelDegraded, h.tunnelEgressError
+	h.tunnelMu.Unlock()
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok":               true,
 		"root":             h.root,
@@ -292,6 +305,9 @@ func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 		"settingsError":    settingsError,
 		"hotspot":          hotspot,
 		"controllerSecret": controllerSecret,
+		// R3-5：隧道出口降级状态（启动时探测，停止时清除）。
+		"tunnelDegraded": tunnelDegraded,
+		"tunnelError":    tunnelError,
 	})
 }
 
@@ -326,16 +342,19 @@ func (h *helper) runtimeCheck(writer http.ResponseWriter, request *http.Request)
 	}
 	check, err := mihomo.CheckCoreUpdate(h.root, request.URL.Query().Get("force") == "1")
 	writeJSON(writer, http.StatusOK, map[string]any{
-		"ok":         err == nil,
-		"installed":  check.Installed,
-		"latest":     check.Latest,
-		"available":  check.Available,
-		"legacy":     check.Legacy,
-		"notes":      check.Notes,
-		"minApp":     check.MinApp,
-		"maxApp":     check.MaxApp,
-		"downloadMB": check.DownloadMB,
-		"error":      errorText(err),
+		"ok":               err == nil,
+		"installed":        check.Installed,
+		"latest":           check.Latest,
+		"available":        check.Available,
+		"legacy":           check.Legacy,
+		"notes":            check.Notes,
+		"minApp":           check.MinApp,
+		"maxApp":           check.MaxApp,
+		"downloadMB":       check.DownloadMB,
+		"suppressed":       check.Suppressed,
+		"suppressedSince":  check.SuppressedSince,
+		"suppressedReason": check.SuppressedReason,
+		"error":            errorText(err),
 	})
 }
 
@@ -414,12 +433,6 @@ func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Reque
 	runtimeDownloadRun.mu.Unlock()
 
 	go func() {
-		// 请求体立即返回，下载生命周期与请求解耦：用独立 context 而非
-		// request.Context()。清单 + 内核包共用这份总预算，每条镜像另外
-		// 有自己的停滞/硬限预算。
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		defer cancel()
-
 		finish := func(state string, apply func()) {
 			runtimeDownloadRun.mu.Lock()
 			runtimeDownloadRun.state = state
@@ -429,21 +442,38 @@ func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Reque
 			}
 			runtimeDownloadRun.mu.Unlock()
 		}
-
-		// 清单永远强制刷新：用户点"下载/更新"就是要拿最新的，缓存留给
-		// 后台静默检查。
-		manifest, err := mihomo.FetchCoreManifest(h.root, true)
-		if err != nil {
-			finish("error", func() { runtimeDownloadRun.err = err.Error() })
+		// 请求体立即返回，下载生命周期与请求解耦：用独立 context 而非
+		// request.Context()。清单 + 内核包共用这份总预算，每条镜像另外
+		// 有自己的停滞/吞吐预算。
+		manifest, manifestErr := mihomo.FetchCoreManifest(h.root, true)
+		if manifestErr != nil {
+			finish("error", func() { runtimeDownloadRun.err = manifestErr.Error() })
 			return
 		}
+		// R3-4：总预算按清单包大小与最低吞吐动态计算（校园网 250KB/s 下
+		// 38MB 需要 ~155s，旧的 4 分钟预算余量太紧）。
+		ctx, cancel := context.WithTimeout(context.Background(), coreDownloadBudget(manifest))
+		defer cancel()
+
 		store := mihomo.NewCoreStore(h.root)
-		result, err := store.ApplyUpdate(ctx, manifest, force, func(received, total int64) {
+		// R3-1：下载/解压/自检（prepare）不占启动锁——内核下载几分钟不该
+		// 阻塞启动/停止；指针切换 + 清理（commit）在 h.mu 内完成，与
+		// startProxy 的关键段互斥，启动中途不再出现"active 被换、回滚位
+		// 指错版本"的交错。
+		staged, err := store.PrepareUpdate(ctx, manifest, force, func(received, total int64) {
 			runtimeDownloadRun.done.Store(received)
 			runtimeDownloadRun.total.Store(total)
 		})
 		if err != nil {
 			finish("error", func() { runtimeDownloadRun.err = err.Error() })
+			return
+		}
+		h.mu.Lock()
+		result, commitErr := staged.Commit()
+		h.mu.Unlock()
+		if commitErr != nil {
+			staged.Cancel()
+			finish("error", func() { runtimeDownloadRun.err = commitErr.Error() })
 			return
 		}
 		finish("done", func() {
@@ -456,6 +486,28 @@ func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Reque
 	}()
 
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true})
+}
+
+// coreDownloadBudget 按包大小与最低吞吐动态计算总预算：最低吞吐下需要的
+// 时间 ×1.6 + 60s 余量，下限 4 分钟（保住旧语义），上限 15 分钟（防蠕
+// 动镜像无限占资源）。
+func coreDownloadBudget(manifest mihomo.CoreManifest) time.Duration {
+	const minThroughput = 128 << 10 // 与 mihomo.runtimeMinThroughput 同口径
+	size := int64(0)
+	if asset, ok := manifest.Asset(); ok {
+		size = asset.Size
+	}
+	if size <= 0 {
+		size = 40 << 20
+	}
+	budget := time.Duration(float64(size)/float64(minThroughput)*1.6*float64(time.Second)) + 60*time.Second
+	if budget < 4*time.Minute {
+		budget = 4 * time.Minute
+	}
+	if budget > 15*time.Minute {
+		budget = 15 * time.Minute
+	}
+	return budget
 }
 
 // runtimeDownloadProgress 供前端在下载期间每 300ms 轮询一次。
@@ -790,7 +842,9 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	if runtime.GOOS == "windows" {
-		adminCtx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+		// R3-9：与就绪等待态度一致 —— 客户端断开不能把管理员检查留在半路，
+		// 同一 handler 里不再有两种 cancel 态度。
+		adminCtx, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), 5*time.Second)
 		defer cancel()
 		admin, err := network.IsAdministrator(adminCtx)
 		if err != nil {
@@ -903,7 +957,7 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	if len(frozenDNS) > 0 {
 		fmt.Fprintf(os.Stderr, "helper: restored DNS to DHCP on %s\n", describeDNSChanges(frozenDNS))
 	}
-	snapshotCtx, snapshotCancel := context.WithTimeout(request.Context(), 10*time.Second)
+	snapshotCtx, snapshotCancel := context.WithTimeout(context.WithoutCancel(request.Context()), 10*time.Second)
 	// ICS 共享基线只在热点共享开启时需要：跳过它的 COM 枚举能省掉一次
 	// powershell.exe 冷启动（默认关闭热点共享时，启动免流只做一次 GetAdaptersAddresses
 	// 系统调用，不再为用不上的基线 spawn 子进程）。
@@ -966,11 +1020,12 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 
 	statusCode, startErr := startCore(core.Path)
 	if startErr != nil {
-		// 自动回滚：新内核起不来时退回上一版再试一次，并把它记进 bad 列表，
-		// 后续自动更新不再推这个版本。
+		// 自动回滚：新内核起不来时退回上一版再试一次，并把它记进 bad 列表（
+		// 带时间戳与归因，R3-2），后续自动更新不再推这个版本，UI 也能解释
+		// "被抑制的更新"。
 		if rolled, rollErr := store.Rollback(); rollErr == nil && rolled.Path != core.Path {
 			if !errors.Is(startErr, context.Canceled) {
-				store.MarkBad(core.Version)
+				store.MarkBad(core.Version, startErr.Error())
 			}
 			fmt.Fprintf(os.Stderr, "helper: core %s failed to start (%v), rolled back to %s\n", core.Version, startErr, rolled.Version)
 			if retryStatus, retryErr := startCore(rolled.Path); retryErr == nil {
@@ -1015,7 +1070,53 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	if leftover.Warning != "" {
 		networkNotice = map[string]any{"warning": leftover.Warning, "failed": leftover.Failed}
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"running": true, "hotspot": hotspotResult, "controllerSecret": controllerSecret, "core": core.Version, "network": networkNotice})
+	// R3-5：启动成功后探测一次隧道出口（≤5s，失败不回滚不阻断）——
+	// 此前"启动成功"只证明 9090 应答，WARP 凭据失效=静默假成功。
+	egress := h.probeTunnelEgress()
+	response := map[string]any{"running": true, "hotspot": hotspotResult, "controllerSecret": controllerSecret, "core": core.Version, "network": networkNotice, "egress": egress}
+	writeJSON(writer, http.StatusOK, response)
+}
+
+// tunnelEgressURL 是隧道出口探测目标（IPv6-only 回显服务）。var 便于测试注入。
+var tunnelEgressURL = "https://api6.ipify.org/?format=json"
+
+// tunnelEgressBudget 是出口探测的硬预算：失败不回滚，不能把启动拖长太多。
+const tunnelEgressBudget = 5 * time.Second
+
+// probeTunnelEgress 探测一次公网 IPv6 出站并记录结论。探测走 TUN 路由
+//（直连即过隧道），rule 模式下公网目标命中 MATCH 走 WARP；direct/全局
+// 模式或目标被直连规则放行时是假阴性——字段只作提示，不参与控制流。
+// 客户端断开也不能把探测留在半路：ctx 用 WithoutCancel（R3-9 同口径）。
+func (h *helper) probeTunnelEgress() map[string]any {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), tunnelEgressBudget)
+	defer cancel()
+	status, err := mihomo.ProbeIPv6Egress(ctx, tunnelEgressURL, "")
+	result := map[string]any{"degraded": err != nil}
+	h.tunnelMu.Lock()
+	if err != nil {
+		h.tunnelDegraded = true
+		h.tunnelEgressError = err.Error()
+		h.tunnelEgressIP = ""
+		result["error"] = err.Error()
+		fmt.Fprintf(os.Stderr, "helper: tunnel egress probe failed: %v\n", err)
+	} else {
+		h.tunnelDegraded = false
+		h.tunnelEgressError = ""
+		h.tunnelEgressIP = status.Address
+		result["ip"] = status.Address
+	}
+	h.tunnelMu.Unlock()
+	return result
+}
+
+// clearTunnelEgress 停止免流时清掉上一次的探测结论：隧道已经不存在，
+// "降级"不再有意义。
+func (h *helper) clearTunnelEgress() {
+	h.tunnelMu.Lock()
+	h.tunnelDegraded = false
+	h.tunnelEgressError = ""
+	h.tunnelEgressIP = ""
+	h.tunnelMu.Unlock()
 }
 
 // applyHotspotShare 执行移动热点上游切换（ICS 拓扑方案）。开关关 → disabled；
@@ -1208,6 +1309,8 @@ func (h *helper) stopProxy(writer http.ResponseWriter, request *http.Request) {
 	}
 	// 记下停止完成的时刻：紧接着的 IPv6 前置检查据此判断"还在过渡态"。
 	h.markStopped()
+	// R3-5：隧道已经不存在，上一次的出口探测结论不再有意义。
+	h.clearTunnelEgress()
 	// 不论热点还原成败都回 200：否则前端会把"已停止"读成"还在运行"。失败
 	// 通过结构化字段回传，快照保留给下次启动自愈。
 	response := map[string]any{"running": false}

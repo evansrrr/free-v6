@@ -4,6 +4,12 @@ const state = {
   activeView: 'dashboard',
   helperOnline: false,
   proxyRunning: false,
+  // /status 的 admin 探测（R3-11）：非管理员时启动必被 helper 拒绝，
+  // 提前禁用 FAB 并说明原因。null = 未知（helper 未连上或非 Windows）。
+  isAdmin: null,
+  adminFabWarned: false,
+  // R3-5：最近一次启动的隧道出口降级标记（来自 /status）。
+  tunnelDegraded: false,
   mode: 'rule',
   cidrs: [],
   devMode: false,
@@ -80,6 +86,7 @@ const state = {
   warpAutoTried: false,
   // 已提示过「新版本被本机应用/系统拦截」，避免每次检查都重复弹
   coreUpdateBlockedLogged: false,
+  coreUpdateSuppressedLogged: false,
 
   // Logs
   logs: [],
@@ -449,6 +456,22 @@ function setRunning(running) {
   if (!running) clearProxyList();
   // 延迟测试只在运行时可点：停止后 :9090 已退出，无节点可测
   syncDelayFab();
+  syncFabAdmin();
+}
+
+// R3-11：非管理员时启动必被 helper 拒（admin-required），提前禁用 FAB 并
+// 说明原因；运行中不禁（停止不需要管理员）。isAdmin null（旧 helper/未知）
+// 时保持原行为。
+function syncFabAdmin() {
+  const fab = $('#proxyToggle');
+  if (!fab) return;
+  const blocked = !state.proxyRunning && state.isAdmin === false;
+  fab.disabled = blocked;
+  fab.title = blocked ? '需要管理员权限才能启动免流：请以管理员身份重新打开 FreeV6' : '';
+  if (blocked && !state.adminFabWarned) {
+    state.adminFabWarned = true;
+    addLog('当前没有管理员权限，无法启动免流；请以管理员身份重新打开 FreeV6', true);
+  }
 }
 
 // 延迟测试 FAB 的可见性 = 接入点页 + 免流运行中。
@@ -548,6 +571,11 @@ async function startProxyFlow(auto = false) {
     if (typeof started.controllerSecret === 'string') state.controllerSecret = started.controllerSecret;
     reportHotspotResult(started?.hotspot, auto);
     reportNetworkNotice(started?.network);
+    // R3-5：出口探测结论只记日志——降级说明隧道公网出站失败（典型：WARP
+    // 凭据失效），但免流本身已启动，回滚只会更糟。
+    if (started?.egress?.degraded) {
+      addLog(`隧道出口探测失败，免流可能无法访问公网（${started.egress.error || '超时'}）。免流已启动，可稍后在日志中复查。`, true);
+    }
     addLog(auto ? '自动启动免流成功' : '免流模式已启动');
     autoDelayTestAfterStart();
     return { ok: true };
@@ -1975,6 +2003,19 @@ async function checkCoreUpdate(force = true) {
         minApp: res.minApp || '',
         maxApp: res.maxApp || '',
       }
+      // R3-2：latest 曾在本机启动失败（MarkBad）→ 自动更新被抑制。不再是
+      // 静默吞掉：显式提示"曾启动失败，可强制重试"，手动更新带 force。
+      : res.suppressed
+      ? {
+        latest: res.latest || '',
+        downloadMB: res.downloadMB || 0,
+        legacy: Boolean(res.legacy),
+        minApp: '',
+        maxApp: '',
+        suppressed: true,
+        suppressedReason: res.suppressedReason || '',
+        suppressedSince: res.suppressedSince || '',
+      }
       : null;
   } catch (_) {
     return state.coreUpdate;
@@ -2067,8 +2108,10 @@ async function downloadCore(btn) {
   renderCoreDownloadProgress(0, true);
   const wasRunning = state.proxyRunning;
   try {
-    // POST 立即返回，安装（下载→校验→自检→切指针）在后台跑
-    await api('/runtime/download', { method: 'POST', body: JSON.stringify({}) });
+    // 被抑制（曾启动失败）的版本手动更新必须带 force，否则 helper 直接
+    // 以"此前自检失败过"拒绝，按钮就成了摆设。
+    const force = Boolean(state.coreUpdate?.suppressed);
+    await api('/runtime/download', { method: 'POST', body: JSON.stringify({ force }) });
     const result = await pollCoreDownloadProgress();
     if (!result) return false;
     state.runtimePresent = true;
@@ -2395,6 +2438,12 @@ async function pollStatus() {
     }
     const wasRunning = state.proxyRunning;
     const isRunning = Boolean(status.proxy?.running);
+    // R3-11：helper 每轮都探测管理员态；非管理员 + 未运行时提前禁用 FAB
+    // （启动必被 403 admin-required 拒绝，与其让用户点了再失败，不如先说。
+    // R3-5：隧道降级标记随 /status 回灌，仅在运行时有意义。
+    state.isAdmin = typeof status.admin === 'boolean' ? status.admin : null;
+    state.tunnelDegraded = Boolean(status.tunnelDegraded && isRunning);
+    syncFabAdmin();
     // 启停操作期间（opGen 变化）不回灌 running：见 proxyOpGen 声明处的说明。
     if (opGenAtStart === proxyOpGen && wasRunning !== isRunning) {
       setRunning(isRunning);
@@ -2466,6 +2515,12 @@ function wireEvents() {
       // 主按钮的失败不能只进日志抽屉（用户不一定开着它）：toast 一句可理解的提示，
       // 免得“点了没反应”。helper 启动头几秒与组件异常时最常走到这里。
       showToast('组件未就绪，请稍候再试', 'error');
+      return;
+    }
+    // R3-11：非管理员时启动必被拒，双保险（按钮已禁用，键盘/旧状态兜底）。
+    if (!state.proxyRunning && state.isAdmin === false) {
+      addLog('当前没有管理员权限，无法启动免流；请以管理员身份重新打开 FreeV6', true);
+      showToast('需要管理员权限才能启动免流', 'error');
       return;
     }
     const fab = $('#proxyToggle');
@@ -3059,6 +3114,12 @@ function updateSettingsUI() {
   const tooOld = Boolean(update?.minApp) && cmpVersion(appVersion, update.minApp) < 0;
   const tooNew = Boolean(update?.maxApp) && cmpVersion(appVersion, update.maxApp) > 0;
   const blockedByApp = Boolean(update) && (tooOld || tooNew);
+  // R3-2：被抑制的更新只提醒一次；更新按钮仍可用（手动强制重试）。
+  if (update?.suppressed && !state.coreUpdateSuppressedLogged) {
+    state.coreUpdateSuppressedLogged = true;
+    const when = update.suppressedSince ? new Date(update.suppressedSince).toLocaleString() : '此前';
+    addLog(`内核 ${update.latest} 曾在本机启动失败（${when}${update.suppressedReason ? `：${update.suppressedReason}` : ''}），已暂停自动更新；点「更新」可强制重试`, true);
+  }
   if (blockedByApp && !state.coreUpdateBlockedLogged) {
     state.coreUpdateBlockedLogged = true;
     // tooOld 是可操作错误（去更新客户端）；tooNew 只是“暂不提示”——客户端比内核
@@ -3072,9 +3133,11 @@ function updateSettingsUI() {
       pill.hidden = true;
     } else {
       pill.hidden = false;
-      // 装上之后 pill 显示内核版本，比"已安装"信息量大得多
+      // 装上之后 pill 显示内核版本，比"已安装"信息量大得多；被抑制时
+      // 附加标记，让"为什么一直不提示更新"有处可查。
       pill.textContent = checked ? (state.runtimeVersion || '已安装') : '--';
       pill.className = checked ? 'setting-pill ready' : 'setting-pill';
+      if (update?.suppressed) pill.textContent += ' · 曾启动失败';
     }
   }
   if (dlBtn) {
