@@ -602,6 +602,12 @@ function reportStartFailure(res) {
       showToast('接入凭据注册失败', 'error');
       openWarpFailDialog(res.message);
     }
+    // 服务端 404 core-missing（前端预判之外的实际缺失，如内核文件被杀软隔离）：
+    // 与前端预判同款引导，直接弹下载框而不是把英文错误留在日志里。
+    if (res.code === 'core-missing') {
+      showCoreDialog();
+      showToast('未检测到运行内核，请先下载', 'error');
+    }
     // 公告把备用配置关了（或没拿到公告）：出口不可用，引导去关掉备用配置
     if (res.code === 'cloud-locked') {
       showToast('备用配置当前未开放，请在设置中改用其他出口', 'error');
@@ -1321,7 +1327,7 @@ async function pollUpdateProgress() {
   return null;
 }
 
-// 立即更新：下载 → (自动)停止兔流 → 干净退出并交给静默安装器。
+// 立即更新：下载 → (自动)停止免流 → 干净退出并交给静默安装器。
 async function startUpdate() {
   const info = state.updateInfo;
   if (!info || updateBusy()) return;
@@ -2423,6 +2429,9 @@ function wireEvents() {
   $('#proxyToggle')?.addEventListener('click', async () => {
     if (!state.helperOnline) {
       addLog('helper 未连接，无法操作', true);
+      // 主按钮的失败不能只进日志抽屉（用户不一定开着它）：toast 一句可理解的提示，
+      // 免得“点了没反应”。helper 启动头几秒与组件异常时最常走到这里。
+      showToast('组件未就绪，请稍候再试', 'error');
       return;
     }
     const fab = $('#proxyToggle');
@@ -3018,9 +3027,11 @@ function updateSettingsUI() {
   const blockedByApp = Boolean(update) && (tooOld || tooNew);
   if (blockedByApp && !state.coreUpdateBlockedLogged) {
     state.coreUpdateBlockedLogged = true;
+    // tooOld 是可操作错误（去更新客户端）；tooNew 只是“暂不提示”——客户端比内核
+    // 验证范围还新时，把话说成“请更新客户端”语义正好颠倒，且不该用错误级别。
     addLog(tooOld
       ? `新内核需要 FreeV6 ${update.minApp} 或更高版本，请先更新软件`
-      : `这版内核只验证到 FreeV6 ${update.maxApp}，请更新客户端后再安装`, true);
+      : `客户端版本已超出内核 ${update.latest} 的验证范围（验证至 FreeV6 ${update.maxApp}），暂不提示该内核更新`, tooOld);
   }
   if (pill) {
     if (checked && !state.runtimePresent) {
