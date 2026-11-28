@@ -55,8 +55,11 @@ type Options struct {
 	ClearRoutes     func(context.Context, bool, error) int
 	Status          func(string) (int, bool, error)
 	RemoveFile      func(string) error
-	Lock            func(func() error) error
-	Logf            func(string, ...any)
+	// StatFile 用于快照 CAS（R3-7）：删除前复验快照没有被并发启动重写。
+	// 默认 os.Stat；测试可注入。
+	StatFile func(string) (os.FileInfo, error)
+	Lock     func(func() error) error
+	Logf     func(string, ...any)
 
 	HotspotBudget time.Duration
 	TunBudget     time.Duration
@@ -95,6 +98,15 @@ func StopSession(ctx context.Context, opt Options) (Result, error) {
 
 	// 1) 热点还原：必须在 TUN 适配器仍在时完成，且放在锁外（可能长达 120s）。
 	//    失败不阻断停止：快照保留，下次启动自愈。
+	//
+	// R3-7：记录加载时的快照存在性+mtime，删除前复验（CAS）。并发停止
+	// （GUI+CLI）或并发启动写新基线的窗口里，旧代码可能把新会话的基线
+	// 当作旧会话的残留删掉。
+	var snapExists bool
+	var snapModTime time.Time
+	if info, err := opt.StatFile(opt.SnapshotPath); err == nil && info != nil {
+		snapExists, snapModTime = true, info.ModTime()
+	}
 	snapshot, err := opt.LoadSnapshot(opt.SnapshotPath)
 	if err != nil {
 		// 没有快照是正常情况（从没成功启动过会话，或上次启动没写快照）：不该
@@ -115,7 +127,7 @@ func StopSession(ctx context.Context, opt Options) (Result, error) {
 		if stopErr := opt.stopCore(&result); stopErr != nil {
 			return stopErr
 		}
-		opt.cleanup(ctx, &result)
+		opt.cleanup(ctx, &result, snapExists, snapModTime)
 		return nil
 	})
 	result.Elapsed = time.Since(started)
@@ -146,6 +158,9 @@ func (o *Options) applyDefaults() {
 	}
 	if o.RemoveFile == nil {
 		o.RemoveFile = os.Remove
+	}
+	if o.StatFile == nil {
+		o.StatFile = os.Stat
 	}
 	if o.Lock == nil {
 		o.Lock = mihomo.WithSessionLock
@@ -215,7 +230,7 @@ func (o *Options) stopCore(result *Result) error {
 }
 
 // cleanup 清理残留路由并按条件删除快照。
-func (o *Options) cleanup(ctx context.Context, result *Result) {
+func (o *Options) cleanup(ctx context.Context, result *Result, snapExists bool, snapModTime time.Time) {
 	if result.CoreExited {
 		// Stop 会先删 pid 文件再等进程退出，所以这里必须重读一次：若有另一个
 		// 入口（CLI、第二个 helper）在这个窗口里刚把新内核拉起来，删路由就等于
@@ -230,6 +245,18 @@ func (o *Options) cleanup(ctx context.Context, result *Result) {
 		return
 	}
 	// 只有"还原没失败、且没有新会话接盘"才删快照：否则下次启动就没有自愈基线了。
+	// R3-7 CAS：加载后快照被并发启动重写（存在性或 mtime 变化）→ 不删，
+	// 那是新会话的基线。
+	if now, err := o.StatFile(o.SnapshotPath); err == nil && now != nil {
+		if !snapExists || !now.ModTime().Equal(snapModTime) {
+			result.SkippedCleanup = true
+			return
+		}
+	} else if snapExists {
+		// 加载时在、现在没了：另一个停止者已经删过，无需再删。
+		result.SnapshotRemoved = true
+		return
+	}
 	if err := o.RemoveFile(o.SnapshotPath); err == nil || errors.Is(err, os.ErrNotExist) {
 		result.SnapshotRemoved = true
 	}

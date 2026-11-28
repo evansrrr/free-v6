@@ -60,7 +60,7 @@ func Start(binaryPath, configPath, homeDir, pidPath, logPath string) (int, error
 	// would otherwise orphan the first core (which then can no longer be stopped).
 	pid := 0
 	err := WithSessionLock(func() error {
-		if err := ensurePIDAvailable(pidPath, IsRunning, processIsOurs); err != nil {
+		if err := ensurePIDAvailable(pidPath, IsRunning, func(pid int) bool { return processIsOurs(pidPath, pid) }); err != nil {
 			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(pidPath), 0o700); err != nil {
@@ -178,7 +178,7 @@ func Stop(pidPath string) error {
 	}
 	process, err := os.FindProcess(pid)
 	if err == nil && IsRunning(pid) {
-		if !processIsOurs(pid) {
+		if !processIsOurs(pidPath, pid) {
 			// The pid was reused by an unrelated program after a crash: never
 			// TerminateProcess an innocent process (the helper runs elevated).
 			return fmt.Errorf("refusing to stop pid %d: not a FreeV6 core process", pid)

@@ -20,14 +20,19 @@ import (
 // 几个前缀删，并且只删 TUN 那张网卡 ifIndex 上的条目，不碰别的接口。
 var tunRoutePrefixes = []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}
 
-// adapterIndex 返回名字以 name 开头的适配器 ifIndex。
+// adapterIndex 返回名字与 name 精确匹配的适配器 ifIndex。Windows 在适配器
+// 重名时会给新适配器自动加 " (2)" 后缀——幽灵 FreeV6TUN 存在时新内核的
+// 适配器会被改名，所以同样接受 "name (N)" 形态。除此以外的模糊前缀一律
+// 不认（R3-10：不能把不相干的网卡当成 TUN 清路由）。
 func adapterIndex(name string) (int, bool) {
 	adapters, err := getAdaptersAddresses()
 	if err != nil {
 		return 0, false
 	}
+	collision := name + " ("
 	for adapter := adapters; adapter != nil; adapter = adapter.Next {
-		if strings.HasPrefix(windows.UTF16PtrToString(adapter.FriendlyName), name) {
+		friendly := windows.UTF16PtrToString(adapter.FriendlyName)
+		if friendly == name || strings.HasPrefix(friendly, collision) {
 			return int(adapter.IfIndex), true
 		}
 	}
