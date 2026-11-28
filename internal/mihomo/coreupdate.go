@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/yourname/freev6/internal/mirrors"
 )
 
 const (
@@ -29,14 +31,9 @@ const (
 	coreManifestTimeout   = 6 * time.Second
 )
 
-// coreMirrorPrefixes 与内核下载、App 更新共用同一批加速线路。变量便于测试注入。
-var coreMirrorPrefixes = []string{
-	"https://v6.gh-proxy.org/",
-	"https://v4.gh-proxy.org/",
-	"https://gh-proxy.com/",
-	"https://axisnow.gh-proxy.org/",
-	"https://cdn.gh-proxy.org/",
-}
+// coreMirrorPrefixes 与 App 更新共用同一批加速线路（单一来源
+// internal/mirrors，E5）。var 便于测试注入；生产顺序见 mirrors 包。
+var coreMirrorPrefixes = mirrors.Prefixes
 
 // coreManifestFallbackTag 是引导用的固定 tag。
 //
@@ -79,7 +76,8 @@ func (m CoreManifest) Asset() (CoreAsset, bool) {
 }
 
 // validCoreAssetURL pins a core.json asset URL to https + the GitHub hosts the
-// release pipeline publishes to. Anything else (plain http, an arbitrary host,
+// release pipeline publishes to (single source: mirrors.GitHubHosts, E5).
+// Anything else (plain http, an arbitrary host,
 // loopback) is rejected before it is ever fetched — the SHA is delivered by
 // the same manifest, so the URL is the only transport anchor left. A var so
 // download-flow tests can point it at a local server.
@@ -91,9 +89,10 @@ var validCoreAssetURL = func(rawURL string) bool {
 	if parsed.Scheme != "https" {
 		return false
 	}
-	switch strings.ToLower(parsed.Hostname()) {
-	case "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com":
-		return true
+	for _, host := range mirrors.GitHubHosts {
+		if strings.EqualFold(parsed.Hostname(), host) {
+			return true
+		}
 	}
 	return false
 }

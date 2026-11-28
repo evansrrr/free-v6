@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/yourname/freev6/internal/mirrors"
 )
 
 // maxCoreRedirects mirrors the app-update chain limit: GitHub release assets
@@ -18,17 +20,13 @@ const maxCoreRedirects = 5
 // release hosts. Loopback http is exempted — but only for tests, see
 // validateCoreTransportURL.
 func coreTransportHosts() []string {
-	hosts := make([]string, 0, len(coreMirrorPrefixes)+3)
+	hosts := make([]string, 0, len(coreMirrorPrefixes)+len(mirrors.GitHubHosts))
 	for _, prefix := range coreMirrorPrefixes {
 		if parsed, err := url.Parse(prefix); err == nil && parsed.Hostname() != "" {
 			hosts = append(hosts, strings.ToLower(parsed.Hostname()))
 		}
 	}
-	return append(hosts,
-		"github.com",
-		"objects.githubusercontent.com",
-		"release-assets.githubusercontent.com",
-	)
+	return append(hosts, mirrors.GitHubHosts...)
 }
 
 // validateCoreTransportURL enforces "https + allowlisted host" on one hop of a
