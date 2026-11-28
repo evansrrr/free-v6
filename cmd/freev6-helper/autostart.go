@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 	"unicode/utf16"
 )
 
@@ -46,6 +48,28 @@ func desktopExePath(root string) string {
 	return filepath.Join(root, "freev6-desktop.exe")
 }
 
+// Subprocess budgets: schtasks on domain-joined or AV-wrapped machines can
+// hang for tens of seconds; without a timeout the caller (settings PUT) used
+// to block forever. 15s/5s is generous for a healthy machine and short
+// enough that a hung one fails the toggle instead of freezing the UI.
+const (
+	schtasksTimeout = 15 * time.Second
+	regCmdTimeout   = 5 * time.Second
+)
+
+// runTimed runs a subprocess with a hard timeout and returns combined output.
+// Timeout produces a Chinese error (the message lands in the settings PUT
+// response and then in the user-visible log).
+func runTimed(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out, fmt.Errorf("%s 执行超时，请检查安全软件是否拦截", name)
+	}
+	return out, err
+}
+
 // applyAutoStart registers the logon task and rewrites the Task Manager
 // marker entry. The value name is the one older builds used for a direct-exe
 // entry, so upgrades migrate in place and the two mechanisms can never
@@ -57,11 +81,11 @@ func applyAutoStart(root string) error {
 	}
 	exe := desktopExePath(root)
 	if _, err := os.Stat(exe); err != nil {
-		return fmt.Errorf("desktop executable not found: %s", exe)
+		return fmt.Errorf("开启自启失败：找不到 freev6-desktop.exe")
 	}
 	helper := filepath.Join(root, "freev6-helper.exe")
 	if _, err := os.Stat(helper); err != nil {
-		return fmt.Errorf("helper executable not found: %s", helper)
+		return fmt.Errorf("开启自启失败：找不到 freev6-helper.exe")
 	}
 	// /F replaces an existing task (also refreshes the path after updates
 	// move the install dir). A failure surfaces to the PUT handler so the GUI
@@ -69,18 +93,18 @@ func applyAutoStart(root string) error {
 	if err := createLogonTask(exe); err != nil {
 		return err
 	}
-	regOutput, regErr := exec.Command(
+	regOutput, regErr := runTimed(regCmdTimeout,
 		"reg", "add", autostartRunKey,
 		"/v", autostartValueName,
 		"/t", "REG_SZ",
 		"/d", fmt.Sprintf(`"%s" --autostart`, helper),
 		"/f",
-	).CombinedOutput()
+	)
 	if regErr != nil {
 		// Compensate for the partial state: without the marker entry there
 		// would be nothing for Task Manager to show.
-		_ = exec.Command("schtasks", "/Delete", "/TN", autostartTaskName, "/F").Run()
-		return fmt.Errorf("reg add failed: %s", strings.TrimSpace(string(regOutput)))
+		_, _ = runTimed(regCmdTimeout, "schtasks", "/Delete", "/TN", autostartTaskName, "/F")
+		return fmt.Errorf("开启自启失败：写入注册表出错（%s）", strings.TrimSpace(string(regOutput)))
 	}
 	return nil
 }
@@ -116,9 +140,9 @@ func createLogonTask(exe string) error {
 		if path, writeErr := writeTaskXML(autostartTaskXML(exe, user)); writeErr != nil {
 			fmt.Fprintf(os.Stderr, "helper: cannot stage autostart task XML: %v\n", writeErr)
 		} else {
-			output, createErr := exec.Command(
+			output, createErr := runTimed(schtasksTimeout,
 				"schtasks", "/Create", "/F", "/TN", autostartTaskName, "/XML", path,
-			).CombinedOutput()
+			)
 			_ = os.Remove(path)
 			if createErr == nil {
 				return nil
@@ -127,15 +151,15 @@ func createLogonTask(exe string) error {
 				strings.TrimSpace(string(output)))
 		}
 	}
-	output, err := exec.Command(
+	output, err := runTimed(schtasksTimeout,
 		"schtasks", "/Create", "/F",
 		"/TN", autostartTaskName,
 		"/TR", fmt.Sprintf(`"%s" --minimized --autostart`, exe),
 		"/SC", "ONLOGON",
 		"/RL", "HIGHEST",
-	).CombinedOutput()
+	)
 	if err != nil {
-		return fmt.Errorf("schtasks create failed: %s", strings.TrimSpace(string(output)))
+		return fmt.Errorf("开启自启失败：创建计划任务出错（%s）", strings.TrimSpace(string(output)))
 	}
 	return nil
 }
@@ -235,26 +259,28 @@ func removeAutoStart() error {
 		return nil
 	}
 	if autoStartEnabled() {
-		output, err := exec.Command(
+		output, err := runTimed(schtasksTimeout,
 			"schtasks", "/Delete", "/TN", autostartTaskName, "/F",
-		).CombinedOutput()
+		)
 		if err != nil {
-			return fmt.Errorf("schtasks delete failed: %s", strings.TrimSpace(string(output)))
+			return fmt.Errorf("关闭自启失败：删除计划任务出错（%s）", strings.TrimSpace(string(output)))
 		}
 	}
 	// reg delete fails when the value is already gone — that is a no-op.
-	_ = exec.Command("reg", "delete", autostartRunKey, "/v", autostartValueName, "/f").Run()
+	_, _ = runTimed(regCmdTimeout, "reg", "delete", autostartRunKey, "/v", autostartValueName, "/f")
 	// Drop the stale StartupApproved toggle so a later re-enable starts from
 	// the default (enabled) state instead of inheriting an old disable.
-	_ = exec.Command("reg", "delete", startupApprovedKey, "/v", autostartValueName, "/f").Run()
+	_, _ = runTimed(regCmdTimeout, "reg", "delete", startupApprovedKey, "/v", autostartValueName, "/f")
 	return nil
 }
 
 // autoStartEnabled reports whether the logon task exists. schtasks exits
 // non-zero when it doesn't — locale-independent, no message parsing.
+// Bounded: a hung schtasks must not stall startup or the settings GET.
 func autoStartEnabled() bool {
 	if runtime.GOOS != "windows" {
 		return false
 	}
-	return exec.Command("schtasks", "/Query", "/TN", autostartTaskName).Run() == nil
+	_, err := runTimed(schtasksTimeout, "schtasks", "/Query", "/TN", autostartTaskName)
+	return err == nil
 }

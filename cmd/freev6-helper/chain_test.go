@@ -303,8 +303,9 @@ func TestStartProxyPortConflictReportsCode(t *testing.T) {
 		t.Fatalf("status = %d, want 409 (body %s)", recorder.Code, recorder.Body.String())
 	}
 	var payload struct {
-		Error string `json:"error"`
-		Code  string `json:"code"`
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+		Code   string `json:"code"`
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
@@ -312,7 +313,10 @@ func TestStartProxyPortConflictReportsCode(t *testing.T) {
 	if payload.Code != "port-conflict" {
 		t.Fatalf("code = %q, want port-conflict", payload.Code)
 	}
-	if !strings.Contains(payload.Error, "please close other proxy") {
-		t.Fatalf("error text missing guidance: %q", payload.Error)
+	if !strings.Contains(payload.Error, "端口") || !strings.Contains(payload.Error, "代理") {
+		t.Fatalf("error text missing Chinese guidance: %q", payload.Error)
+	}
+	if payload.Detail == "" {
+		t.Fatal("detail should keep the original english/OS error for logs")
 	}
 }

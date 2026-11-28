@@ -353,7 +353,8 @@ func (h *helper) notice(writer http.ResponseWriter, request *http.Request) {
 				"fetchedAt":    cache.FetchedAt.Format(time.RFC3339),
 				"stale":        true,
 				"cloudProfile": cloudProfileAllowed(cache.CloudProfile),
-				"error":        errorText(lastErr),
+				"error":        "公告源暂时不可达，当前为离线缓存",
+				"detail":       errorText(lastErr),
 			})
 			return
 		}
@@ -363,7 +364,8 @@ func (h *helper) notice(writer http.ResponseWriter, request *http.Request) {
 			"stale":   false,
 			// 公告拿不到且没有缓存 → 不知道维护者是否开放，按关闭处理。
 			"cloudProfile": false,
-			"error":        errorText(lastErr),
+			"error":        "公告拉取失败，且没有本地缓存",
+			"detail":       errorText(lastErr),
 		})
 		return
 	}

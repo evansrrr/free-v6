@@ -398,7 +398,7 @@ func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Reque
 	runtimeDownloadRun.mu.Lock()
 	if runtimeDownloadRun.busy {
 		runtimeDownloadRun.mu.Unlock()
-		writeJSON(writer, http.StatusConflict, map[string]string{"error": "核心下载已在进行"})
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "内核下载已在进行"})
 		return
 	}
 	runtimeDownloadRun.busy = true
@@ -595,26 +595,58 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 			blacklistEntries = append(blacklistEntries, strings.ToLower(strings.TrimSpace(entry)))
 		}
 		current.Blacklist = blacklistEntries
-		// Re-merge against the freshest settings and persist atomically under
-		// the write lock, so concurrent writers cannot clobber each other. The
-		// autostart side effect must run before the file is written (a failure
-		// returns 500 so the GUI reverts the toggle).
-		if err := h.updateSettings(func(s *settings) error {
-			mergeSettingsOnto(&current, *s, body)
-			if s.AutoStart != current.AutoStart {
-				var syncErr error
-				if current.AutoStart {
-					syncErr = applyAutoStart(h.root)
-				} else {
-					syncErr = removeAutoStart()
-				}
-				if syncErr != nil {
-					return syncErr
-				}
+		// Re-merge against the freshest settings under the write lock, but do NOT
+		// run the autostart side effect here: schtasks/reg can hang on domain
+		// machines, and holding settingsMu during that hang blocks imports and
+		// startup (the lock-order comment at the top of this file). Side effects
+		// run after the lock is released, then the file is persisted; a failed
+		// persist rolls the side effect back.
+		var autoStartFlipped bool
+		var merged settings
+		if err := func() error {
+			h.settingsMu.Lock()
+			defer h.settingsMu.Unlock()
+			stored, err := h.loadSettings()
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("settings.json 无法解析，请在设置中重置: %w", err)
 			}
-			*s = current
+			if err != nil {
+				stored = defaultSettings()
+			}
+			mergeSettingsOnto(&current, stored, body)
+			autoStartFlipped = stored.AutoStart != current.AutoStart
+			merged = current
+			return nil
+		}(); err != nil {
+			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error(), "code": "settings-corrupt"})
+			return
+		}
+		if autoStartFlipped {
+			var syncErr error
+			if current.AutoStart {
+				syncErr = applyAutoStart(h.root)
+			} else {
+				syncErr = removeAutoStart()
+			}
+			if syncErr != nil {
+				// Nothing was written: the GUI toggle reverts on a non-2xx.
+				writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": syncErr.Error(), "code": "autostart-failed"})
+				return
+			}
+		}
+		if err := h.updateSettings(func(s *settings) error {
+			*s = merged
 			return nil
 		}); err != nil {
+			// Side effect landed but the file did not: undo the task/registry
+			// change so the two stores cannot disagree.
+			if autoStartFlipped {
+				if current.AutoStart {
+					_ = removeAutoStart()
+				} else {
+					_ = applyAutoStart(h.root)
+				}
+			}
 			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -748,8 +780,13 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 		cloudNodes = profile.Nodes
 	}
 	if err := mihomo.CheckListenPorts(); err != nil {
-		// code 供前端精准提示（toast），error 文本保留给日志排障。
-		writeJSON(writer, http.StatusConflict, map[string]string{"error": err.Error() + "; please close other proxy/DNS software first", "code": "port-conflict"})
+		// error 用人话（会进用户日志面板）；detail 保留英文原文给排障。
+		// code 供前端精准 toast。
+		writeJSON(writer, http.StatusConflict, map[string]string{
+			"error":  "启动端口被其他程序占用，请关闭其他代理/DNS 软件后重试",
+			"detail": err.Error(),
+			"code":   "port-conflict",
+		})
 		return
 	}
 	if runtime.GOOS == "windows" {
@@ -761,7 +798,7 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		if !admin {
-			writeJSON(writer, http.StatusForbidden, map[string]string{"error": "administrator privileges are required to start mihomo TUN"})
+			writeJSON(writer, http.StatusForbidden, map[string]string{"error": "需要管理员权限才能启动免流，请以管理员身份运行 FreeV6", "code": "admin-required"})
 			return
 		}
 	}
@@ -1198,7 +1235,7 @@ func (h *helper) registerWarp(writer http.ResponseWriter, request *http.Request)
 	}
 	device, err := warp.NewClient(nil).Register(request.Context(), input.Name)
 	if err != nil {
-		writeJSON(writer, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		writeJSON(writer, http.StatusBadGateway, map[string]string{"error": describeWarpError(err), "detail": err.Error(), "code": "warp-register"})
 		return
 	}
 	if err := writePrivateJSON(filepath.Join(h.root, "state", "warp.json"), device); err != nil {
@@ -1352,30 +1389,32 @@ func writePrivateJSON(path string, value any) error {
 // atomic rename, so a crash or a concurrent reader never observes a truncated
 // settings/state file. The rename is retried briefly for Windows sharing
 // violations (AV/backup software holding a transient handle).
+//
+// 失败时包一层人话（磁盘满/被占用最常见），原始错误用 %w 保留给日志。
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+		return fmt.Errorf("写入 %s 失败（无法创建目录）: %w", filepath.Base(path), err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
-		return err
+		return fmt.Errorf("写入 %s 失败（无法创建临时文件，磁盘可能已满）: %w", filepath.Base(path), err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("写入 %s 失败（磁盘已满或被占用）: %w", filepath.Base(path), err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("写入 %s 失败（刷盘出错，磁盘可能已满）: %w", filepath.Base(path), err)
 	}
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("写入 %s 失败（设置权限出错）: %w", filepath.Base(path), err)
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return fmt.Errorf("写入 %s 失败（关闭临时文件出错）: %w", filepath.Base(path), err)
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -1386,7 +1425,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	return lastErr
+	return fmt.Errorf("写入 %s 失败（文件被占用，可能是杀毒软件正在扫描）: %w", filepath.Base(path), lastErr)
 }
 
 func executableRoot() string {
@@ -1429,6 +1468,33 @@ func writeJSON(writer http.ResponseWriter, status int, value any) {
 	writer.Header().Set("Content-Type", "application/json")
 	writer.WriteHeader(status)
 	_ = json.NewEncoder(writer).Encode(value)
+}
+
+// describeWarpError 把 registerWarp 的原始错误翻成用户能行动的中文。
+// detail 字段仍回传英文原文，排障不受影响。
+func describeWarpError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "x509"), strings.Contains(lower, "certificate"),
+		strings.Contains(lower, "not yet valid"), strings.Contains(lower, "has expired"),
+		strings.Contains(lower, "tls"):
+		return "注册失败：TLS 证书校验未通过，请校准系统时间后重试"
+	case errors.Is(err, context.DeadlineExceeded),
+		strings.Contains(lower, "timeout"), strings.Contains(lower, "timed out"),
+		strings.Contains(lower, "context deadline"), strings.Contains(lower, "connection refused"),
+		strings.Contains(lower, "no such host"), strings.Contains(lower, "unreachable"):
+		return "注册失败：连接 Cloudflare 超时或不可达，请检查网络后重试"
+	case strings.Contains(lower, "http 4"):
+		return "注册失败：Cloudflare 拒绝了请求，请稍后重试"
+	case strings.Contains(lower, "http 5"):
+		return "注册失败：Cloudflare 服务暂时不可用，请稍后重试"
+	default:
+		return "注册失败：网络异常，请检查网络后重试"
+	}
 }
 
 func errorText(err error) string {
