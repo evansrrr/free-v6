@@ -162,7 +162,7 @@
 
 **R2 验收**：门禁全绿 + 用隔离实例重放每条错误路径（端口占用/无内核/磁盘满模拟/离线）核对中文文案与 toast；保存设置与导入并发用例（R2-6 的回归测试）。
 
-### R3 · 稳定批（状态：待批准，前置 R2；含真机矩阵）
+### R3 · 稳定批（状态：代码项已完成 2026-11-29；R3-12 真机矩阵待用户配合）
 
 | # | 改进点 | 原因 | 兼容性 | 风险 | 性价比 |
 |---|---|---|---|---|---|
@@ -217,6 +217,7 @@
 
 ## 7. 工作日志（随做随记，最新在上）
 
+- **2026-11-29（R3 稳定批代码项）**：R3-1..R3-11 全部落地。R3-1 内核更新拆 prepare/commit：下载自检不占启动锁，切指针在 h.mu 内与 startProxy 互斥，总预算按包大小/最低吞吐动态算（4–15 分钟）；R3-2 MarkBad 落 badSince/badReason（旧索引兼容），/runtime/check 回传 suppressed 字段，前端 pill 附「曾启动失败」+ 日志说明 + 手动更新自动带 force；R3-3 publishSecret 链接失败后走 O_EXCL+读回校验回退（exFAT/U 盘可用）；R3-4 磁盘预检（GetDiskFreeSpaceEx，仅 Windows，查询失败不阻断）+ 吞吐闸（128KB/s 平均，宽限期 20s）+ ENOSPC 分类中文文案；R3-5 启动成功后 ProbeIPv6Egress ≤5s 探测隧道出口，/status 回传 tunnelDegraded，前端 api-timeouts start 档 420s→425s；R3-6 清单候选两波并发（latest 组 6 条并发 → 兜底组）；R3-7 StopSession 快照 CAS（加载时记存在性+mtime，删除前复验，变了跳过）；R3-8 启动清 .incoming-*/​*.tmp/%TEMP% freev6-core-*（mtime>1h）；R3-9 管理员检查与快照 ctx 统一 WithoutCancel；R3-10 Rollback 回退到次高非 Bad 版本 + processIsOurs/adapterIndex 全路径精确匹配；R3-11 非管理员时 FAB 提前禁用+说明。验证：go test 全量 ✓（新增 8 个用例）、vet/staticcheck ✓、node 38/38 ✓（api-timeouts start 425s 断言同步）、cargo 9/9 ✓；隔离冒烟：启动清理残骸 ✓、/status tunnelDegraded 字段 ✓、/runtime/check suppressed ✓、端口冲突中文不变 ✓；测试环境已清理，用户实例未动。R3-12 真机矩阵待用户配合（会短暂断网）。
 - **2026-11-28（R2 体验批 + 官网 P0）**：用户批准 R2 整批，并确认官网仓库在 `D:\Project\freev6 docs`。R2-1..R2-9 全部落地：错误文案中文化（端口占用/管理员/写文件/WARP 分类/公告，原文入 `detail`）；内核下载失败 toast 带原因短语 + 3s 自动展开日志抽屉；引导页前置条件×3；README 快速开始 + 流量口径对齐；版本行「检查更新」（无更新/失败分支分开）；settings PUT 自启副作用移出 settingsMu + schtasks 15s/reg 5s 超时 + 失败回滚计划任务 + 中文文案；备用配置锁定入口灰显「维护者未开放」；术语统一「内核」+ 凭据说明 + 窗口/托盘标题 FreeV6；「组件异常」弹窗加「打开日志文件夹」（ShellExecuteW）。官网仓库 vercel.json 加 cleanUrls（R5-1）。验证：go build/vet/staticcheck 全绿，go test 全绿（含新增 describeWarpError/writeFileAtomic 中文包装测试 + 更新端口冲突用例断言中文+detail）；node --check + 38/38；cargo test 9/9。隔离实例冒烟：端口占用 → 409 中文+detail+code ✓、自启失败 → 500 中文+code ✓、cloud-config locked:true ✓；测试环境已清理，用户运行实例未受影响。- **2026-11-28（安装器热修，用户实测反馈）**：用户编译后手动安装报“Error opening file for writing: freev6-desktop.exe”。根因：PREINSTALL 钩子用 nsis_tauri_utils::FindProcessCurrentUser 枚举进程，上游 #59（get_sid 悬垂指针）可把“运行中”误判为“未运行”，叠加非提权安装器无法可靠识别提权实例；而正在运行的 FreeV6 锁住了 exe。修复：钩子改为用 System::Call CreateFileW(GENERIC_WRITE, share 0) 直接探测安装目标是否可写（运行中 → 共享冲突 32/33 → 弹「请先退出软件」重试；权限不足 → 指导管理员运行；缺失 → 视为可写）；静默/被动模式改为有界等待（15s）后沿用 stock 行为，避免应用内更新的退出竞态。PREUNINSTALL 同款修复（顺带清除过时的 mihomo-windows-amd64-v3.exe 枚举项）。已验证：PowerShell 实测运行中 exe 独占写打开 → 共享冲突、空闲文件 → 成功；cargo tauri build 全量构建通过（makensis 编译钩子无错），产出 FreeV6_0.5.7_x64-setup.exe。用户操作：先退出软件再运行新安装包；上次失败安装可能留下混合文件，重跑新安装包会全部覆盖修复。
 - **2026-11-28（R1 实施轮）**：用户批准 R1 整批后实施，15/15 项全部落地：
   - 文案：兔流→免流、核心弹窗约 12MB、maxApp 误导日志改为「暂不提示」语义、FAB 离线 toast、core-missing 中文+code+前端下载框引导。
