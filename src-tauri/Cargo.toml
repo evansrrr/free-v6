@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 
 # Dashboard memory card: process working-set counters.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
