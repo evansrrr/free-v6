@@ -18,8 +18,8 @@ const sessionLockName = `Local\FreeV6-MihomoStart`
 
 // sessionLockTimeout 是等待锁的上限。持有者正常时占锁是毫秒级，最坏是停止
 // 序列的关 TUN + 停核 + 清路由（≈9s）；给 60s 是兜住"持有者挂死"，此时返回
-// 可读错误远好过让 UI 永久卡住。
-const sessionLockTimeout = 60 * time.Second
+// 可读错误远好过让 UI 永久卡住。var 便于测试把预算压短（WAIT_TIMEOUT 语义见 sessionlock_windows_test.go）。
+var sessionLockTimeout = 60 * time.Second
 
 // WithSessionLock 在持有跨进程会话锁的情况下执行 fn。
 //
@@ -33,9 +33,13 @@ func WithSessionLock(fn func() error) error {
 		return err
 	}
 	handle, err := windows.CreateMutex(nil, false, name)
-	if err != nil {
+	if err != nil && handle == 0 {
 		return err
 	}
+	// ERROR_ALREADY_EXISTS 且句柄有效：锁对象已存在（另一个进程正在
+	// start/stop）——这是跨进程互斥的常态而非错误。x/sys 对这种情形
+	// 依旧返回非零 err（哪怕句柄可用），直接 return 会让第二个进程
+	// 永远无法进入等待：R4-4(d) 的超时测试实测抓到过。
 	defer windows.CloseHandle(handle)
 
 	// 有界等待必须看返回码：WAIT_TIMEOUT 不是 error（x/sys 只在 WAIT_FAILED
