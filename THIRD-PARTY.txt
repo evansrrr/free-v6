@@ -1,4 +1,4 @@
-﻿freev6 — THIRD-PARTY LICENSES
+freev6 — THIRD-PARTY LICENSES
 ==============================
 
 freev6 itself is MIT-licensed (see LICENSE in the repository root). This file
@@ -14,70 +14,96 @@ REDISTRIBUTED IN THIS REPOSITORY / THE INSTALLER
    License:   MIT OR Apache-2.0
    Copyright: Tauri Programme within The Commons Conservancy
    Source:    https://github.com/tauri-apps/tauri
+   Full text: src-tauri/LICENSES/MIT.txt, src-tauri/LICENSES/Apache-2.0.txt
 
-2. @material/web (vendored at web/vendor/material-web/)
+2. window-vibrancy (window effects used by the main window)
+   License:   MIT OR Apache-2.0
+   Copyright: Tauri Programme within The Commons Conservancy
+   Source:    https://github.com/tauri-apps/window-vibrancy
+   Full text: src-tauri/LICENSES/MIT.txt, src-tauri/LICENSES/Apache-2.0.txt
+
+3. serde (Rust serialization, used by command payloads)
+   License:   MIT OR Apache-2.0
+   Copyright: serde-rs contributors
+   Source:    https://github.com/serde-rs/serde
+   Full text: src-tauri/LICENSES/MIT.txt, src-tauri/LICENSES/Apache-2.0.txt
+
+4. windows-sys (Win32 API bindings for the memory card and single instance)
+   License:   MIT OR Apache-2.0
+   Copyright: Microsoft Corporation
+   Source:    https://github.com/microsoft/windows-rs
+   Full text: src-tauri/LICENSES/MIT.txt, src-tauri/LICENSES/Apache-2.0.txt
+
+5. @material/web (vendored at web/vendor/material-web/)
    License:   Apache-2.0
    Copyright: Google LLC
    Source:    https://github.com/material-components/material-web
 
-3. Lit / lit-html / lit-element / @lit/reactive-element
+6. Lit / lit-html / lit-element / @lit/reactive-element
    (vendored at web/vendor/lit, web/vendor/lit-html, web/vendor/lit-element,
     web/vendor/@lit/reactive-element)
    License:   MIT
    Copyright: Google LLC
    Source:    https://github.com/lit/lit
 
-4. tslib (vendored at web/vendor/tslib/)
+7. tslib (vendored at web/vendor/tslib/)
    License:   MIT
    Copyright: Microsoft Corporation
    Source:    https://github.com/microsoft/tslib
 
-5. NSIS - Nullsoft Scriptable Install System (installer runtime embedded in
+8. NSIS - Nullsoft Scriptable Install System (installer runtime embedded in
    the produced setup.exe)
    License:   zlib/libpng
    Copyright: Nullsoft / NSIS contributors
    Source:    https://nsis.sourceforge.io/
    Note: the NSIS toolchain is downloaded by the Tauri bundler at build time.
 
-6. nsis_tauri_utils (NSIS plugin embedded in the produced setup.exe)
+9. nsis_tauri_utils (NSIS plugin embedded in the produced setup.exe)
    License:   MIT OR Apache-2.0
    Copyright: Tauri Programme within The Commons Conservancy
    Source:    https://github.com/tauri-apps/nsis-tauri-utils
 
-7. gopkg.in/yaml.v3 (Go YAML parser linked into freev6-helper)
-   License:   MIT OR Apache-2.0
-   Copyright: Kirill Simonov (MIT portion); Canonical Ltd (Apache portion)
-   Source:    https://github.com/go-yaml/yaml
-   Full text: src-tauri/LICENSES/yaml.v3-LICENSE.txt (ships in the installer)
+10. gopkg.in/yaml.v3 (Go YAML parser linked into freev6-helper)
+    License:   MIT OR Apache-2.0
+    Copyright: Kirill Simonov (MIT portion); Canonical Ltd (Apache portion)
+    Source:    https://github.com/go-yaml/yaml
+    Full text: src-tauri/LICENSES/yaml.v3-LICENSE.txt (ships in the installer)
+
+11. golang.org/x/sys (Win32 API bindings linked into freev6-helper:
+    job objects, session lock, process/adapters)
+    License:   BSD-3-Clause
+    Copyright: Copyright 2009 The Go Authors
+    Source:    https://github.com/golang/sys
+    Full text: src-tauri/LICENSES/BSD-3-Clause.txt (ships in the installer)
 
 --------------------------------------------------------------------------
 LOADED AT RUNTIME, NOT SHIPPED WITH THIS PRODUCT
 --------------------------------------------------------------------------
 
-8. Material Symbols Outlined icon font (subset, web/fonts/material-symbols-outlined.woff2)
-   License:   Apache-2.0
-   Copyright: Google LLC
-   Note: subset of the official font (45 used glyphs, ~6KB); bundled
-   locally so icons work offline. Text fonts are bundled
-   as latin subsets as well (entry 10).
+12. Material Symbols Outlined icon font (subset, web/fonts/material-symbols-outlined.woff2)
+    License:   Apache-2.0
+    Copyright: Google LLC
+    Note: subset of the official font (45 used glyphs, ~6KB); bundled
+    locally so icons work offline. Text fonts are bundled
+    as latin subsets as well (entry 13).
 
-9. DM Sans, Manrope, JetBrains Mono fonts (latin subsets, web/fonts/)
-   License:   SIL Open Font License 1.1
-   Copyright: the respective font authors (full text in LICENSES/OFL-1.1.txt)
-   Note: official latin unicode-range variable subsets; bundled locally so
-   text renders offline. Chinese/system fallbacks unchanged.
+13. DM Sans, Manrope, JetBrains Mono fonts (latin subsets, web/fonts/)
+    License:   SIL Open Font License 1.1
+    Copyright: the respective font authors (full text in LICENSES/OFL-1.1.txt)
+    Note: official latin unicode-range variable subsets; bundled locally so
+    text renders offline. Chinese/system fallbacks unchanged.
 
-10. f6-core (Clash.Meta core, mihomo fork)
-   License:   GPL-3.0-only
-   Copyright: MetaCubeX contributors; fork modifications by the freev6 authors
-   Source:    https://github.com/evansrrr/f6-core (fork of
-              https://github.com/MetaCubeX/mihomo)
-   NOTE: the core is downloaded at first use by freev6-helper and is NOT part
-   of this repository or of the setup.exe; its use is governed by GPL-3.0.
-   The fork only changes build tags and removes outbound protocols that the
-   client never uses; every release publishes the exact source tarball of the
-   commit it was built from, which satisfies the GPL-3.0 source requirement.
-   Do not bundle the core into this product without accepting GPL obligations.
+14. f6-core (Clash.Meta core, mihomo fork)
+    License:   GPL-3.0-only
+    Copyright: MetaCubeX contributors; fork modifications by the freev6 authors
+    Source:    https://github.com/evansrrr/f6-core (fork of
+               https://github.com/MetaCubeX/mihomo)
+    NOTE: the core is downloaded at first use by freev6-helper and is NOT part
+    of this repository or of the setup.exe; its use is governed by GPL-3.0.
+    The fork only changes build tags and removes outbound protocols that the
+    client never uses; every release publishes the exact source tarball of the
+    commit it was built from, which satisfies the GPL-3.0 source requirement.
+    Do not bundle the core into this product without accepting GPL obligations.
 
 --------------------------------------------------------------------------
 BUILD TOOLCHAINS (build/test time only, not redistributed)
@@ -85,3 +111,7 @@ BUILD TOOLCHAINS (build/test time only, not redistributed)
 
 Go standard toolchain (BSD-3-Clause) - https://go.dev/
 Rust / Cargo (MIT OR Apache-2.0)      - https://github.com/rust-lang/rust
+
+Note on transitive dependencies: Rust's transitive crates are MIT- or
+Apache-2.0-licensed for the vast majority; the full machine-generated list is
+planned as a CI check. Go modules resolve to the entries above.

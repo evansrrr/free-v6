@@ -21,6 +21,7 @@ skills-lock.json
 .worktrees/
 .playwright-mcp/
 .workbuddy/
+.zwork/
 
 .vscode/
 .idea/
