@@ -1086,7 +1086,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-shell",
  "window-vibrancy 0.8.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
