@@ -232,6 +232,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "helper: %v\n", err)
 		os.Exit(1)
 	}
+	// 会话起点：shell 会把这行带上时间戳写进 helper.log，排障时每个会话有
+	// 可辨认的起点（root/端口/与 shell 的对应关系都在这一行里）。
+	fmt.Fprintf(os.Stderr, "helper: starting root=%s api=%s pid=%d\n", root, addr, os.Getpid())
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		panic(err)
 	}
@@ -372,8 +375,21 @@ func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Reque
 	force := input.Force
 	// 重装当前版本会覆盖正被进程映射的 exe，Windows 下 rename 必然失败，
 	// 先给一句人话而不是让用户看到 "Access is denied"。
+	//
+	// 检查必须与 startProxy 互斥：锁外读 pid 会拿到 "Start 尚未写 pid"的假
+	// 阴性（内核刚 spawn、检查却放行）；Status 本身报错也不能当作"没在跑"。
 	if force {
-		if _, running, _ := mihomo.Status(filepath.Join(h.root, "state", "mihomo.pid")); running {
+		if !h.mu.TryLock() {
+			writeJSON(writer, http.StatusConflict, map[string]string{"error": "免流启动或停止正在进行，请稍后再重装内核", "code": "proxy-busy"})
+			return
+		}
+		_, running, statusErr := mihomo.Status(filepath.Join(h.root, "state", "mihomo.pid"))
+		h.mu.Unlock()
+		if statusErr != nil {
+			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "读取内核运行状态失败: " + statusErr.Error()})
+			return
+		}
+		if running {
 			writeJSON(writer, http.StatusConflict, map[string]string{"error": "免流运行中无法重装内核，请先停止"})
 			return
 		}
@@ -817,7 +833,7 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	if len(chainProxies) > 0 || len(cloudNodes) > 0 {
 		chainBinary, discoverErr := mihomo.DiscoverBinary(h.root)
 		if discoverErr != nil {
-			writeJSON(writer, http.StatusNotFound, map[string]string{"error": discoverErr.Error()})
+			writeJSON(writer, http.StatusNotFound, map[string]string{"error": "未找到可用内核，请先在设置中下载", "code": "core-missing"})
 			return
 		}
 		if testErr := mihomo.TestConfig(chainBinary, configPath, stateDir); testErr != nil {
@@ -871,7 +887,9 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	store := mihomo.NewCoreStore(h.root)
 	core, err := store.Active()
 	if err != nil {
-		writeJSON(writer, http.StatusNotFound, map[string]string{"error": err.Error()})
+		// 前端把 core-missing 引导到下载弹窗；原始英文错误只进日志排障。
+		fmt.Fprintf(os.Stderr, "helper: core discovery failed: %v\n", err)
+		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "未找到可用内核，请先在设置中下载", "code": "core-missing"})
 		return
 	}
 	// 起内核：Start → 等 /version 就绪 → 控制器鉴权。三步合成一次尝试，

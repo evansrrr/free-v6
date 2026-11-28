@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/yourname/freev6/internal/mihomo"
@@ -259,5 +260,30 @@ func TestSettingsGetReturnsDefaultsOnFirstLaunch(t *testing.T) {
 	}
 	if out.Mode != mihomo.ModeRule {
 		t.Fatalf("default mode = %q, want rule", out.Mode)
+	}
+}
+
+// force 重装的"免流运行中禁止"检查必须与 startProxy 互斥：锁外读 pid 会拿到
+// "Start 尚未写 pid"的假阴性，随后的 rename 撞上正在运行的 exe。
+func TestDownloadRuntimeForceRejectsWhileStartInFlight(t *testing.T) {
+	h := &helper{root: t.TempDir()}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/runtime/download",
+		strings.NewReader(`{"force":true}`))
+	rec := httptest.NewRecorder()
+	h.downloadRuntime(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("force reinstall during start/stop = %d, want 409 (body %s)", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Code != "proxy-busy" {
+		t.Fatalf("code = %q, want proxy-busy", out.Code)
 	}
 }

@@ -122,6 +122,48 @@ func TestDownloadAssetSwitchesAwayFromStalledMirror(t *testing.T) {
 	}
 }
 
+// 重定向链必须留在镜像/GitHub 白名单内：被攻破或恶意的镜像把 302 指向任意
+// 主机时，请求在跟随前就必须失败（错误记为该镜像的换线原因）。
+func TestDownloadAssetRejectsForeignRedirect(t *testing.T) {
+	withDownloadTest(t)
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/payload.exe", http.StatusFound)
+	}))
+	defer evil.Close()
+
+	_, _, err := downloadAsset(context.Background(), []string{evil.URL}, "", nil)
+	if err == nil {
+		t.Fatal("a redirect to a foreign host must fail the download")
+	}
+	if !strings.Contains(err.Error(), "host not allowed") {
+		t.Fatalf("error should name the refused host: %v", err)
+	}
+}
+
+// 白名单允许的主机间跳转不受影响；loopback http 例外仅限测试（生产流量必
+// 须 https）。这条用例同时固化“镜像间互跳合法”的语义。
+func TestDownloadAssetFollowsLoopbackRedirect(t *testing.T) {
+	withDownloadTest(t)
+	payload := []byte("redirected bytes")
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer final.Close()
+	early := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, final.URL+"/asset", http.StatusFound)
+	}))
+	defer early.Close()
+
+	path, digest, err := downloadAsset(context.Background(), []string{early.URL}, sha256Hex(payload), nil)
+	if err != nil {
+		t.Fatalf("loopback redirect must be followed: %v", err)
+	}
+	defer os.Remove(path)
+	if digest != sha256Hex(payload) {
+		t.Fatalf("digest mismatch: %s", digest)
+	}
+}
+
 func TestExtractArchiveZipPicksExecutable(t *testing.T) {
 	var buffer bytes.Buffer
 	writer := zip.NewWriter(&buffer)

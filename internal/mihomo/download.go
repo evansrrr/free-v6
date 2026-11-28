@@ -45,7 +45,10 @@ type progressSink func(received, total int64)
 // 多个不受控分发方，而下载的又是会被执行的文件——哈希不符必须当成"这条
 // 线路的内容不可信"，而不是整体失败（换一条线常常就好了）。
 func downloadAsset(ctx context.Context, urls []string, expectedSHA string, progress progressSink) (string, string, error) {
-	client := &http.Client{}
+	// 重定向链必须留在镜像/GitHub 主机白名单内（https，loopback http 仅供测试）：
+	// 下载的是会被提权执行的内核，传输通道不能比清单意图更宽。与 cmd 侧应用
+	// 更新的 redirectGuard 同构（见 transport.go）。
+	client := &http.Client{CheckRedirect: coreRedirectGuard}
 	var failures []string
 	skipped := 0
 	for index, source := range urls {

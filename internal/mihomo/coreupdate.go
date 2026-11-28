@@ -145,7 +145,9 @@ func FetchCoreManifest(root string, force bool) (CoreManifest, error) {
 }
 
 func downloadCoreManifest() (CoreManifest, error) {
-	client := &http.Client{Timeout: coreManifestTimeout}
+	// 清单请求与内核包同一条传输约束：重定向链不得离开镜像/GitHub 白名单
+	// （A2 签名落地前，这是清单侧唯一可加固的传输防线）。
+	client := &http.Client{Timeout: coreManifestTimeout, CheckRedirect: coreRedirectGuard}
 	// 清单只有几十 KB，不值得让十几条候选各耗 6 秒：整段限死在 20 秒内，
 	// 超时就当"没查到"，交给缓存或 UI 提示。
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

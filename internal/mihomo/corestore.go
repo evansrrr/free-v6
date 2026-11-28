@@ -295,6 +295,9 @@ func (s *CoreStore) Install(exePath, version string) (Core, error) {
 }
 
 // Rollback 把指针退回 previous。用于新内核启动失败或起不来的场景。
+// 回退目标已被 MarkBad（本机确认起不来）时拒绝回退：硬退只会让后续启动在
+// 两个坏版本间来回空转，好版本反而被连带拉黑；ErrNoRollback 让调用方直接
+// 报错，用户重新下载即可。
 func (s *CoreStore) Rollback() (Core, error) {
 	coreMu.Lock()
 	defer coreMu.Unlock()
@@ -307,6 +310,11 @@ func (s *CoreStore) Rollback() (Core, error) {
 		return Core{}, ErrNoRollback
 	}
 	version := versionFromCoreFileName(index.Previous)
+	for _, bad := range index.Bad {
+		if bad == version {
+			return Core{}, ErrNoRollback
+		}
+	}
 	index.Active, index.Previous = index.Previous, index.Active
 	index.Version = version
 	index.InstalledAt = time.Now().UTC()

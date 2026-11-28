@@ -118,6 +118,27 @@ func TestRollbackWithoutPreviousFails(t *testing.T) {
 	}
 }
 
+// 回退到 Bad 版本只会让每次启动在两个坏版本间空转，好版本被连带拉黑：
+// 必须拒绝，指针保持不动，由用户重新下载修复。
+func TestRollbackRefusesBadPrevious(t *testing.T) {
+	store := NewCoreStore(t.TempDir())
+	first, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Install(writeTempExe(t, "v2"), "core-v0.2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.MarkBad("core-v0.1.0")
+	if _, err := store.Rollback(); !errors.Is(err, ErrNoRollback) {
+		t.Fatalf("expected ErrNoRollback for a bad previous, got %v", err)
+	}
+	if index := store.Index(); index.Active != filepath.Base(second.Path) || index.Previous != filepath.Base(first.Path) {
+		t.Fatalf("index must stay untouched after refused rollback: %+v", index)
+	}
+}
+
 func TestReinstallSameVersionKeepsPrevious(t *testing.T) {
 	store := NewCoreStore(t.TempDir())
 	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
