@@ -365,6 +365,34 @@ extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn CreateMutexW(attributes: *mut u8, initial_owner: i32, name: *const u16) -> *mut u8;
     fn GetLastError() -> u32;
+    fn GetLocalTime(system_time: *mut LocalSystemTime);
+}
+
+// GetLocalTime 的 SYSTEMTIME：8 个 u16 字段（含星期），本地时区。
+#[repr(C)]
+#[derive(Default)]
+#[allow(non_snake_case)]
+struct LocalSystemTime {
+    wYear: u16,
+    wMonth: u16,
+    wDayOfWeek: u16,
+    wDay: u16,
+    wHour: u16,
+    wMinute: u16,
+    wSecond: u16,
+    wMilliseconds: u16,
+}
+
+// helper.log 的行前缀时间戳。std 只有 UTC，为一个本地时间引入 chrono 不划算
+// （与热键块同一条 "不新增 crate" 的 FFI 理由）。
+fn local_timestamp() -> String {
+    let mut st = LocalSystemTime::default();
+    // SAFETY: 指向本结构体的可变引用，长度与 SDK 定义一致。
+    unsafe { GetLocalTime(&mut st) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
 }
 
 // Runs on its own thread: registers `vk` (when initially_enabled) and pumps
@@ -958,6 +986,17 @@ fn start_helper(
     }
     HELPER_TERMINATED.store(false, Ordering::Release);
     let (mut events, child) = command.spawn()?;
+    // 会话起点落盘：排障时能把 helper.log 里的会话与这次启动对应起来
+    // （版本 + 端口 + root）。Go 侧随后还有一行 starting，两行都带时间戳。
+    append_helper_log(
+        &log_path,
+        &format!(
+            "shell: app version {} started helper (port {}, root {})",
+            app.package_info().version,
+            helper_port,
+            root.display()
+        ),
+    );
     let stopping = Arc::new(AtomicBool::new(false));
     app.manage(HelperState {
         child: Mutex::new(Some(child)),
@@ -985,6 +1024,10 @@ fn start_helper(
                     // waits on this to know freev6-helper.exe is unlocked.
                     HELPER_TERMINATED.store(true, Ordering::Release);
                     eprintln!("freev6-helper exited: {status:?}");
+                    append_helper_log(
+                        &log_path,
+                        &format!("shell: helper exited ({status:?})"),
+                    );
                     if !stopping.load(Ordering::Acquire) {
                         // 非主动停止：helper 自己退出了。端口被占、被 WFP/杀软
                         // 拦、组件缺失三种情况都落到这里，文案不再"一律归因
@@ -1012,7 +1055,8 @@ fn start_helper(
 // helper 的 stderr 以前只进 eprintln，而 release 是 windows_subsystem =
 // "windows"，根本没有控制台——等于整段丢弃。用户只剩"组件异常" + 前端日志
 // 里一句 unauthorized，无法定位真正原因（bind 失败、端口被占、被拦截）。
-// 这里追加到 <安装目录>\state\helper.log，超过 256KB 只保留后半段。
+// 这里追加到 <安装目录>\state\helper.log，每行带本地时间戳（此前整份日志无
+// 任何时间，排障时对不上时间线），超过 256KB 只保留后半段。
 fn append_helper_log(path: &std::path::Path, line: &str) {
     const MAX_LOG_BYTES: u64 = 256 * 1024;
     if let Some(dir) = path.parent() {
@@ -1032,7 +1076,7 @@ fn append_helper_log(path: &std::path::Path, line: &str) {
         .open(path)
     {
         use std::io::Write;
-        let _ = writeln!(file, "{line}");
+        let _ = writeln!(file, "[{}] {}", local_timestamp(), line);
     }
 }
 
@@ -1144,6 +1188,24 @@ mod tests {
         assert_eq!(first.len(), 64);
         assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(first, second, "consecutive tokens must differ");
+    }
+
+    // local_timestamp must call GetLocalTime without crashing and format a
+    // sortable timestamp (helper.log lines depend on it).
+    #[test]
+    fn local_timestamp_is_well_formed() {
+        let stamp = local_timestamp();
+        // Avoid a regex dependency: validate the fixed shape by slicing.
+        let bytes = stamp.as_bytes();
+        assert_eq!(bytes.len(), 19, "timestamp must be YYYY-MM-DD HH:MM:SS, got {stamp}");
+        assert_eq!(&bytes[4..5], b"-", "got {stamp}");
+        assert_eq!(&bytes[7..8], b"-", "got {stamp}");
+        assert_eq!(&bytes[10..11], b" ", "got {stamp}");
+        assert_eq!(&bytes[13..14], b":", "got {stamp}");
+        assert_eq!(&bytes[16..17], b":", "got {stamp}");
+        assert!(stamp.chars().take(4).all(|c| c.is_ascii_digit()), "year must be numeric: {stamp}");
+        let year: u32 = stamp[..4].parse().expect("year parses");
+        assert!(year >= 2026, "implausible clock: {stamp}");
     }
 
     // update_apply must not hang when the helper never confirms termination,
