@@ -1084,7 +1084,7 @@ var tunnelEgressURL = "https://api6.ipify.org/?format=json"
 const tunnelEgressBudget = 5 * time.Second
 
 // probeTunnelEgress 探测一次公网 IPv6 出站并记录结论。探测走 TUN 路由
-//（直连即过隧道），rule 模式下公网目标命中 MATCH 走 WARP；direct/全局
+// （直连即过隧道），rule 模式下公网目标命中 MATCH 走 WARP；direct/全局
 // 模式或目标被直连规则放行时是假阴性——字段只作提示，不参与控制流。
 // 客户端断开也不能把探测留在半路：ctx 用 WithoutCancel（R3-9 同口径）。
 func (h *helper) probeTunnelEgress() map[string]any {

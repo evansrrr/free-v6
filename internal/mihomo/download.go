@@ -34,6 +34,7 @@ var (
 	// 巡检粒度；测试压缩时长时一并调小。
 	runtimeStallCheckInterval = time.Second
 )
+
 // maxRuntimeDownload 是内核包/可执行文件的大小上限，同时兜住恶意镜像的
 // 无限流。38MB 的内核留足余量。
 const maxRuntimeDownload = 150 << 20
@@ -80,11 +81,19 @@ func downloadAsset(ctx context.Context, urls []string, expectedSHA string, progr
 }
 
 // startThroughputGate 在宽限期后检查平均吞吐：received/elapsed 低于
-// runtimeMinThroughput 的镜像被 cancel（调用方切下一条线路）。返回幂等停止函数。
+// runtimeMinThroughput 的镜像被 cancel（调用方切下一条线路）。返回幂等
+// 停止函数，且 stop 会等 goroutine 真正退出。
+//
+// 预算参数在调用方 goroutine 一次性捕获成局部变量：循环里绝不读包级测试
+// 钩子——测试用例之间恢复钩子变量时，上一条镜像的 gate 可能还在收尾，
+// go-race 抓到过那个读（跨用例的 write-after-read）。
 func startThroughputGate(ctx context.Context, cancel context.CancelFunc, received *atomic.Int64) func() {
+	interval, grace, minThroughput := runtimeStallCheckInterval, runtimeThroughputGrace, runtimeMinThroughput
 	done := make(chan struct{})
+	finished := make(chan struct{})
 	var stopped atomic.Bool
 	go func() {
+		defer close(finished)
 		started := time.Now()
 		for {
 			select {
@@ -92,12 +101,12 @@ func startThroughputGate(ctx context.Context, cancel context.CancelFunc, receive
 				return
 			case <-done:
 				return
-			case <-time.After(runtimeStallCheckInterval):
+			case <-time.After(interval):
 				elapsed := time.Since(started)
-				if elapsed < runtimeThroughputGrace {
+				if elapsed < grace {
 					continue
 				}
-				if float64(received.Load())/elapsed.Seconds() < float64(runtimeMinThroughput) {
+				if float64(received.Load())/elapsed.Seconds() < float64(minThroughput) {
 					cancel() // 蠕动镜像：平均吞吐低于阈值
 					return
 				}
@@ -107,6 +116,7 @@ func startThroughputGate(ctx context.Context, cancel context.CancelFunc, receive
 	return func() {
 		if stopped.CompareAndSwap(false, true) {
 			close(done)
+			<-finished
 		}
 	}
 }
