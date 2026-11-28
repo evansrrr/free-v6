@@ -11,7 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -42,23 +45,6 @@ var coreMirrorPrefixes = []string{
 // 都会失效。所以先兜底到一个确定存在的 tag，等 core-v0.2.0 这类正式版
 // 发出去之后 latest 自动接管，这段兜底就只剩"多一条候选"的作用。
 const coreManifestFallbackTag = "core-v0.2.0"
-
-// coreManifestURLs 是清单的候选地址：latest 组（镜像 + 直连）→ 兜底 tag 组。
-// 404 由镜像快速返回，不会把整条链拖成几十秒。
-var coreManifestURLs = func() []string {
-	targets := []string{
-		fmt.Sprintf("https://github.com/%s/releases/latest/download/core.json", coreManifestRepoSlug),
-		fmt.Sprintf("https://github.com/%s/releases/download/%s/core.json", coreManifestRepoSlug, coreManifestFallbackTag),
-	}
-	urls := make([]string, 0, len(targets)*(len(coreMirrorPrefixes)+1))
-	for _, target := range targets {
-		for _, prefix := range coreMirrorPrefixes {
-			urls = append(urls, prefix+target)
-		}
-		urls = append(urls, target)
-	}
-	return urls
-}
 
 // CoreAsset 是某个平台上的一份内核发布包。
 type CoreAsset struct {
@@ -150,47 +136,105 @@ func downloadCoreManifest() (CoreManifest, error) {
 	client := &http.Client{Timeout: coreManifestTimeout, CheckRedirect: coreRedirectGuard}
 	// 清单只有几十 KB，不值得让十几条候选各耗 6 秒：整段限死在 20 秒内，
 	// 超时就当"没查到"，交给缓存或 UI 提示。
+	//
+	// R3-6：候选改为**分波并发**（latest 组 6 条并发 → 全败再兜底 tag 组 6 条
+	// 并发，组内按 URL 优先级取最先返回的成功者）。串行时前 2 个镜像黑洞
+	// 会把检查拖到 13s；并发后同一批黑洞只会拖 6s（单请求超时内并行等待）。
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var lastErr error
-	for _, source := range coreManifestURLs() {
-		if ctx.Err() != nil {
-			break
+	for _, group := range coreManifestURLGroups() {
+		manifest, err := fetchManifestGroup(ctx, client, group)
+		if err == nil {
+			return manifest, nil
 		}
-		// Cache-bust：镜像的边缘缓存可能把旧的 latest 钉住。
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		request.Header.Set("User-Agent", "freev6")
-		request.Header.Set("Cache-Control", "no-cache")
-		response, err := client.Do(request)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		data, readErr := io.ReadAll(io.LimitReader(response.Body, coreManifestMaxBytes))
-		_ = response.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if response.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("%s: HTTP %s", hostOf(source), response.Status)
-			continue
-		}
-		manifest, parseErr := parseCoreManifest(data)
-		if parseErr != nil {
-			lastErr = fmt.Errorf("%s: %w", hostOf(source), parseErr)
-			continue
-		}
-		return manifest, nil
+		lastErr = err
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("没有可用的镜像地址")
 	}
 	return CoreManifest{}, fmt.Errorf("获取内核清单失败: %w", lastErr)
+}
+
+// coreManifestURLGroups 是清单候选的两个优先级组（latest 组 → 兜底 tag 组），
+// 组内按 URL 顺序并发拉取。var 便于测试注入。downloadCoreManifest 逐组尝试，
+// 组内并发、先到先得（按 URL 优先级取成功者）。
+var coreManifestURLGroups = func() [][]string {
+	targets := []string{
+		fmt.Sprintf("https://github.com/%s/releases/latest/download/core.json", coreManifestRepoSlug),
+		fmt.Sprintf("https://github.com/%s/releases/download/%s/core.json", coreManifestRepoSlug, coreManifestFallbackTag),
+	}
+	groups := make([][]string, 0, len(targets))
+	for _, target := range targets {
+		urls := make([]string, 0, len(coreMirrorPrefixes)+1)
+		for _, prefix := range coreMirrorPrefixes {
+			urls = append(urls, prefix+target)
+		}
+		urls = append(urls, target)
+		groups = append(groups, urls)
+	}
+	return groups
+}
+
+// fetchManifestGroup 并发拉取一组候选，返回优先级最高的成功结果（URL 顺序
+// 即优先级：镜像在前、直连殿后）。全部失败时返回聚合错误。
+func fetchManifestGroup(ctx context.Context, client *http.Client, urls []string) (CoreManifest, error) {
+	type result struct {
+		index    int
+		manifest CoreManifest
+		err      error
+	}
+	results := make([]result, len(urls))
+	var wg sync.WaitGroup
+	for index, source := range urls {
+		if ctx.Err() != nil {
+			results[index] = result{index: index, err: ctx.Err()}
+			continue
+		}
+		wg.Add(1)
+		go func(index int, source string) {
+			defer wg.Done()
+			manifest, err := fetchOneManifest(ctx, client, source)
+			results[index] = result{index: index, manifest: manifest, err: err}
+		}(index, source)
+	}
+	wg.Wait()
+	var failures []string
+	for _, r := range results {
+		if r.err == nil {
+			return r.manifest, nil
+		}
+		failures = append(failures, r.err.Error())
+	}
+	return CoreManifest{}, errors.New(strings.Join(failures, "; "))
+}
+
+// fetchOneManifest 拉取并解析单个清单地址。
+func fetchOneManifest(ctx context.Context, client *http.Client, source string) (CoreManifest, error) {
+	// Cache-bust：镜像的边缘缓存可能把旧的 latest 钉住。
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+	if err != nil {
+		return CoreManifest{}, err
+	}
+	request.Header.Set("User-Agent", "freev6")
+	request.Header.Set("Cache-Control", "no-cache")
+	response, err := client.Do(request)
+	if err != nil {
+		return CoreManifest{}, err
+	}
+	defer response.Body.Close()
+	data, readErr := io.ReadAll(io.LimitReader(response.Body, coreManifestMaxBytes))
+	if readErr != nil {
+		return CoreManifest{}, readErr
+	}
+	if response.StatusCode != http.StatusOK {
+		return CoreManifest{}, fmt.Errorf("%s: HTTP %s", hostOf(source), response.Status)
+	}
+	manifest, parseErr := parseCoreManifest(data)
+	if parseErr != nil {
+		return CoreManifest{}, fmt.Errorf("%s: %w", hostOf(source), parseErr)
+	}
+	return manifest, nil
 }
 
 // parseCoreManifest 只做必要校验：版本可解析、有一个带 URL+SHA256 的平台包。
@@ -258,6 +302,12 @@ type UpdateCheck struct {
 	DownloadMB int64
 	// Legacy 表示当前可用内核是老版本遗留的上游 mihomo（尚未换成 f6-core）。
 	Legacy bool
+	// Suppressed 表示 latest 在本机被 MarkBad（曾启动失败），自动更新已暂停。
+	// 与 Available 互斥：UI 用它显式提示"该版本曾启动失败，可强制重试"，
+	// 而不是静默吞掉（R3-2：一次环境性失败不该让新内核永久沉默）。
+	Suppressed       bool
+	SuppressedSince  string
+	SuppressedReason string
 }
 
 // CheckCoreUpdate 比对本机内核与发布清单。网络问题不算致命：调用方把 Error
@@ -283,7 +333,16 @@ func CheckCoreUpdate(root string, force bool) (UpdateCheck, error) {
 	}
 	installed := ParseCoreVersion(check.Installed)
 	latest := ParseCoreVersion(manifest.Version)
-	check.Available = latest.Valid() && installed.Compare(latest) < 0 && !store.IsBad(manifest.Version)
+	isNewer := latest.Valid() && installed.Compare(latest) < 0
+	check.Available = isNewer && !store.IsBad(manifest.Version)
+	if isNewer && store.IsBad(manifest.Version) {
+		check.Suppressed = true
+		since, badReason := store.BadInfo(manifest.Version)
+		if !since.IsZero() {
+			check.SuppressedSince = since.Format(time.RFC3339)
+		}
+		check.SuppressedReason = badReason
+	}
 	return check, nil
 }
 
@@ -305,81 +364,193 @@ var ErrCoreUpToDate = errors.New("已是最新内核")
 // 生产路径永远是 VerifyCore。
 var verifyCore = VerifyCore
 
+// minDiskFreeBytes 是磁盘预检的安全余量：发布包（%TEMP% 或 cores 目录内的
+// 临时文件） + 解压产物 + 既有索引写放大。低于这个值直接报"磁盘空间不足"，
+// 而不是让 io.Copy 半途 ENOSPC 后给用户一句英文系统错误。
+const minDiskFreeBytes = 100 << 20
+
+// ensureDiskSpace 预检内核下载/解压所需磁盘空间。assetSize<=0（清单没给）
+// 时按典型包大小 50MB 估算。查询失败不阻断（卷不支持等）：后续写失败还有
+// ENOSPC 分类兑底。
+func ensureDiskSpace(dir string, assetSize int64) error {
+	if diskFreeBytes == nil {
+		return nil
+	}
+	need := assetSize
+	if need <= 0 {
+		need = 50 << 20
+	}
+	need += minDiskFreeBytes
+	free, err := diskFreeBytes(dir)
+	if err != nil {
+		return nil
+	}
+	if free < uint64(need) {
+		return fmt.Errorf("磁盘空间不足：安装内核约需 %d MB，剩余 %d MB", need>>20, free>>20)
+	}
+	return nil
+}
+
+// diskFreeBytes 是可注入的磁盘剩余空间查询（windows 用 GetDiskFreeSpaceEx；
+// 测试里可换假实现）。nil 表示不预检。
+var diskFreeBytes func(dir string) (uint64, error)
+
+// isDiskFull 判断一个写错误是否为磁盘满，供 ENOSPC 分类文案使用。
+// Windows: ERROR_DISK_FULL(112) / ERROR_HANDLE_DISK_FULL(39)；POSIX: ENOSPC。
+func isDiskFull(err error) bool {
+	if err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return errno == 112 || errno == 39
+	}
+	return errno == syscall.ENOSPC
+}
+
 // ApplyUpdate 执行完整更新流水线：
 //
 //	下载 → SHA256 → 解压 → `-v` 自检 → `-t` 配置自检（尽力）→ 切指针 → 删旧
 //
 // 任何一步失败都不会动现有内核：指针只在自检通过之后才切换，旧版本退为
 // previous 保留，等新版本真的跑起来（helper 的健康检查）之后才被 GC。
+//
+// 需要把"指针切换"与长耗时下载分开互斥的调用方（helper 让 Commit 等在
+// startProxy 的启动锁后面，R3-1）请改用 PrepareUpdate + Commit。
 func (s *CoreStore) ApplyUpdate(ctx context.Context, manifest CoreManifest, force bool, progress progressSink) (UpdateResult, error) {
+	staged, err := s.PrepareUpdate(ctx, manifest, force, progress)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	defer staged.Cancel()
+	return staged.Commit()
+}
+
+// stagedUpdate 是 PrepareUpdate 的产物：下载/解压/自检全部完成、指针尚未
+// 切换。Commit 在调用方的互斥保护内完成指针切换与清理；Cancel 清理临时
+// 文件（成功路径也安全：Install 已把 exe rename 走，Remove 只是 no-op）。
+type stagedUpdate struct {
+	store          *CoreStore
+	archivePath    string
+	executablePath string
+	digest         string
+	version        string
+	force          bool
+	current        Core
+	currentErr     error
+	warning        string
+}
+
+// Cancel 清理本次更新的临时产物。幂等。
+func (st *stagedUpdate) Cancel() {
+	if st == nil {
+		return
+	}
+	if st.archivePath != "" {
+		_ = os.Remove(st.archivePath)
+	}
+	if st.executablePath != "" {
+		_ = os.Remove(st.executablePath)
+	}
+}
+
+// Commit 切换指针并清理旧内核。失败时临时文件仍在（可重试），调用方最终
+// 负责 Cancel。
+func (st *stagedUpdate) Commit() (UpdateResult, error) {
+	result := UpdateResult{Version: st.version, SHA256: st.digest, Warning: st.warning}
+	// 只有受管内核才有回滚位；老用户的上游内核马上会被删掉，报成 previous
+	// 只会让 UI 显示一个已经不存在的版本。
+	if st.currentErr == nil && st.current.Managed {
+		result.Previous = st.current.Version
+	}
+	core, err := st.store.Install(st.executablePath, st.version)
+	if err != nil {
+		if isDiskFull(err) {
+			return UpdateResult{}, fmt.Errorf("磁盘空间不足，无法安装内核: %w", err)
+		}
+		// Windows 上运行中的 exe 被进程映射锁定：rename 覆盖必然失败。给一句
+		// 指向行动的中文，而不是让用户看到裸的 Access is denied。
+		return UpdateResult{}, fmt.Errorf("安装内核失败（内核文件可能正被运行中的免流或杀毒软件占用，请停止免流后重试）: %w", err)
+	}
+	result.Path = core.Path
+	st.Cancel()
+	// 新内核已经落盘并切了指针，此时才轮到清理：
+	// 遗留的 58MB 上游内核 + 比 previous 更老的版本。
+	result.Removed = append(result.Removed, st.store.DeleteLegacy()...)
+	result.Removed = append(result.Removed, st.store.GC()...)
+	return result, nil
+}
+
+// PrepareUpdate 执行更新的前半段：下载 → SHA256 → 解压 → 自检，不动指针。
+// 失败时临时文件已清理；成功后由 Commit 在调用方互斥保护内切指针。
+func (s *CoreStore) PrepareUpdate(ctx context.Context, manifest CoreManifest, force bool, progress progressSink) (*stagedUpdate, error) {
 	version := manifest.Version
 	if !ParseCoreVersion(version).Valid() {
-		return UpdateResult{}, fmt.Errorf("清单版本非法: %q", version)
+		return nil, fmt.Errorf("清单版本非法: %q", version)
 	}
 	asset, ok := manifest.Asset()
 	if !ok {
-		return UpdateResult{}, fmt.Errorf("清单里没有 %s 的内核包", CorePlatformKey())
+		return nil, fmt.Errorf("清单里没有 %s 的内核包", CorePlatformKey())
 	}
 
 	current, currentErr := s.Active()
 	if !force && currentErr == nil {
 		if ParseCoreVersion(version).Compare(current.Parsed()) <= 0 {
-			return UpdateResult{}, ErrCoreUpToDate
+			return nil, ErrCoreUpToDate
 		}
 	}
 	if !force && s.IsBad(version) {
-		return UpdateResult{}, fmt.Errorf("内核 %s 此前自检失败过，已跳过（可手动强制更新）", version)
+		return nil, fmt.Errorf("内核 %s 此前自检失败过，已跳过（可手动强制更新）", version)
+	}
+	// R3-4：下载/解压动笔前先预检磁盘，别让 io.Copy 半途 ENOSPC。
+	if err := ensureDiskSpace(s.CoresDir(), asset.Size); err != nil {
+		return nil, err
 	}
 
 	urls := coreAssetURLs(asset.URL)
 	archivePath, digest, err := downloadAsset(ctx, urls, asset.SHA256, progress)
 	if err != nil {
-		return UpdateResult{}, err
+		return nil, err
 	}
-	defer os.Remove(archivePath)
+	staged := &stagedUpdate{store: s, archivePath: archivePath, digest: digest, version: version, force: force, current: current, currentErr: currentErr}
 
 	// 解压 + 自检都放在 cores/ 里做，而不是 %TEMP%：一是免去一次 38MB 的
 	// 跨目录拷贝，二是"从临时目录跑起来的可执行文件"本身就是杀软启发式的
 	// 高危特征，装在程序自己的目录下能少踩一次误杀。
 	if err := os.MkdirAll(s.CoresDir(), 0o700); err != nil {
-		return UpdateResult{}, err
+		staged.Cancel()
+		return nil, err
 	}
 	executable, err := os.CreateTemp(s.CoresDir(), ".incoming-*.exe")
 	if err != nil {
-		return UpdateResult{}, err
+		staged.Cancel()
+		if isDiskFull(err) {
+			return nil, fmt.Errorf("磁盘空间不足，无法暂存内核安装包: %w", err)
+		}
+		return nil, err
 	}
 	executablePath := executable.Name()
 	_ = executable.Close()
-	defer os.Remove(executablePath)
+	staged.executablePath = executablePath
 	if err := extractArchive(archivePath, executablePath); err != nil {
-		return UpdateResult{}, err
+		staged.Cancel()
+		if isDiskFull(err) {
+			return nil, fmt.Errorf("磁盘空间不足，解压内核失败: %w", err)
+		}
+		return nil, err
 	}
 	// 自检一：二进制能跑，且自报版本与清单一致（防错包/截断/挂羊头）。
 	if err := verifyCore(executablePath, version); err != nil {
-		return UpdateResult{}, err
+		staged.Cancel()
+		return nil, err
 	}
-	result := UpdateResult{Version: version, SHA256: digest}
 	// 自检二：用户的真实配置能被新内核接受（尽力而为，不阻断安装——
 	// 配置每次启动都会重新渲染，且启动失败还有自动回滚兜底）。
-	if warning := s.checkConfig(executablePath); warning != "" {
-		result.Warning = warning
-	}
-
-	// 只有受管内核才有回滚位；老用户的上游内核马上会被删掉，报成 previous
-	// 只会让 UI 显示一个已经不存在的版本。
-	if currentErr == nil && current.Managed {
-		result.Previous = current.Version
-	}
-	core, err := s.Install(executablePath, version)
-	if err != nil {
-		return UpdateResult{}, err
-	}
-	result.Path = core.Path
-	// 新内核已经落盘并切了指针，此时才轮到清理：
-	// 遗留的 58MB 上游内核 + 比 previous 更老的版本。
-	result.Removed = append(result.Removed, s.DeleteLegacy()...)
-	result.Removed = append(result.Removed, s.GC()...)
-	return result, nil
+	staged.warning = s.checkConfig(executablePath)
+	return staged, nil
 }
 
 // coreConfigTestBudget 是配置自检的采纳窗口。

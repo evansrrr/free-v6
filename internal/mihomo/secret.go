@@ -89,8 +89,10 @@ func validSecret(s string) bool {
 
 // publishSecret atomically installs secret at path. It writes a unique temp
 // file, fsyncs it, then hard-links it into place; on filesystems without hard
-// links (or when a concurrent creator already won), it falls back to an
-// exclusive create with read-back retries.
+// links (exFAT/FAT32 U盘、网络盘), or when a concurrent creator already won,
+// it falls back to an exclusive create with read-back retries (R3-3): 链接
+// 路径失败后不再只报"already exists with an unusable value"，而是直接用
+// O_EXCL 创建 + 读回校验，exFAT 用户也能完成首次启动。
 func publishSecret(stateDir, path, secret string) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".secret-*.tmp")
 	if err != nil {
@@ -112,19 +114,58 @@ func publishSecret(stateDir, path, secret string) error {
 	if err := os.Link(tmpName, path); err == nil {
 		return nil
 	}
-	// Already exists: either a valid winner (adopt it — first-writer-wins keeps
-	// every caller on the same secret) or a corrupt/empty file left by a
-	// pre-atomic build (clear it and re-link). Read-back before clearing so a
-	// valid secret is never removed.
+	// Link 不可用（exFAT 等）或目标已存在：走 O_EXCL 创建 + 读回校验。
+	// "已存在"分两种：有效赢家（采纳——first-writer-wins 保证所有调用方
+	// 用同一 secret）或旧版构建留下的损坏/空文件（清掉重建）。读回校验
+	// 保证有效 secret 永远不会被误删。
 	for attempt := 0; attempt < 5; attempt++ {
 		if stored, rerr := ReadControllerSecret(stateDir); rerr == nil && validSecret(stored) {
 			return nil
 		}
-		_ = os.Remove(path)
-		if err := os.Link(tmpName, path); err == nil {
+		if err := publishExclusive(path, secret); err == nil {
 			return nil
 		}
+		// EEXIST：读回；有效就采纳，否则清掉重试。
+		if stored, rerr := ReadControllerSecret(stateDir); rerr == nil && validSecret(stored) {
+			return nil
+		}
+		_ = os.Remove(path)
 		time.Sleep(20 * time.Millisecond)
 	}
 	return errors.New("controller secret already exists with an unusable value")
+}
+
+// publishExclusive 以 O_CREATE|O_EXCL 创建 path 并写入 secret，随后读回
+// 校验内容一致才算成功（exFAT 等文件系统可能静默截断/写坏）。文件已存在
+// 时返回错误，由调用方决定采纳或清理。
+func publishExclusive(path, secret string) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := file.WriteString(secret + "\n"); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	// 读回校验：内容必须与写入完全一致。
+	data, err := os.ReadFile(path)
+	if err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	if strings.TrimSpace(string(data)) != secret {
+		_ = os.Remove(path)
+		return errors.New("controller secret read-back mismatch")
+	}
+	return nil
 }

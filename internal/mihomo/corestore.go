@@ -49,8 +49,12 @@ type CoreIndex struct {
 	// VerifiedAt 是当前内核第一次成功跑起来的时间。非零且不早于 InstalledAt
 	// 表示"这份内核在本机实测可用"，此时回滚位已经没有存在意义，可以回收。
 	VerifiedAt time.Time `json:"verifiedAt,omitempty"`
-	// Bad 记录自检失败的版本，自动更新不再重试它们。
-	Bad []string `json:"bad,omitempty"`
+	// Bad 记录自检失败的版本，自动更新不再重试它们。BadSince/BadReason 是
+	// R3-2 的补充记录（版本 → RFC3339 时间 / 失败归因截断）：旧 core.json
+	// 只有 bad 数组也能正常解析，两个 map 缺失就表示"不知道何时/为何"。
+	Bad       []string          `json:"bad,omitempty"`
+	BadSince  map[string]string `json:"badSince,omitempty"`
+	BadReason map[string]string `json:"badReason,omitempty"`
 }
 
 // CoreStore 管理某个安装根目录下的内核集合。
@@ -298,31 +302,63 @@ func (s *CoreStore) Install(exePath, version string) (Core, error) {
 // 回退目标已被 MarkBad（本机确认起不来）时拒绝回退：硬退只会让后续启动在
 // 两个坏版本间来回空转，好版本反而被连带拉黑；ErrNoRollback 让调用方直接
 // 报错，用户重新下载即可。
+//
+// Previous 缺失（为空、文件已不在、或已被 MarkBad）时退而求其次：从
+// Installed() 里取比当前 active 更旧的最近一个非 Bad 版本。索引丢失时
+// 明明磁盘上还有可用内核，不能直接报错让用户手动下载。
 func (s *CoreStore) Rollback() (Core, error) {
 	coreMu.Lock()
 	defer coreMu.Unlock()
 	index := s.Index()
-	if index.Previous == "" {
-		return Core{}, ErrNoRollback
+	activeVersion := index.Version
+	if activeVersion == "" && index.Active != "" {
+		activeVersion = versionFromCoreFileName(index.Active)
 	}
-	path := filepath.Join(s.CoresDir(), index.Previous)
-	if !isRegularFile(path) {
-		return Core{}, ErrNoRollback
+	candidate := func(name string) (Core, bool) {
+		path := filepath.Join(s.CoresDir(), name)
+		if !isRegularFile(path) {
+			return Core{}, false
+		}
+		version := versionFromCoreFileName(name)
+		for _, bad := range index.Bad {
+			if bad == version {
+				return Core{}, false
+			}
+		}
+		return Core{Version: version, Path: path, Managed: true}, true
 	}
-	version := versionFromCoreFileName(index.Previous)
-	for _, bad := range index.Bad {
-		if bad == version {
-			return Core{}, ErrNoRollback
+	if index.Previous != "" {
+		if core, ok := candidate(index.Previous); ok {
+			return s.rollbackTo(index, core)
 		}
 	}
-	index.Active, index.Previous = index.Previous, index.Active
-	index.Version = version
+	// Fallback: highest installed version strictly older than the active one,
+	// skipping Bad entries. Installed() 排序从新到旧。
+	for _, core := range s.Installed() {
+		if index.Active != "" && filepath.Base(core.Path) == index.Active {
+			continue
+		}
+		if activeVersion != "" && core.Parsed().Valid() && ParseCoreVersion(activeVersion).Valid() &&
+			core.Parsed().Compare(ParseCoreVersion(activeVersion)) >= 0 {
+			continue
+		}
+		if _, ok := candidate(filepath.Base(core.Path)); ok {
+			return s.rollbackTo(index, core)
+		}
+	}
+	return Core{}, ErrNoRollback
+}
+
+// rollbackTo 写回回退后的指针。调用方必须已持有 coreMu。
+func (s *CoreStore) rollbackTo(index CoreIndex, core Core) (Core, error) {
+	index.Active, index.Previous = filepath.Base(core.Path), index.Active
+	index.Version = core.Version
 	index.InstalledAt = time.Now().UTC()
 	index.VerifiedAt = time.Time{}
 	if err := s.writeIndex(index); err != nil {
 		return Core{}, err
 	}
-	return Core{Version: version, Path: path, Managed: true}, nil
+	return core, nil
 }
 
 // MarkVerified 记录"这份内核在本机确实跑起来了"，返回是否标记成功。
@@ -353,8 +389,10 @@ func (s *CoreStore) Verified() bool {
 	return !index.VerifiedAt.Before(index.InstalledAt)
 }
 
-// MarkBad 记录一个自检失败的版本，自动更新不再尝试它。
-func (s *CoreStore) MarkBad(version string) {
+// MarkBad 记录一个自检失败的版本，自动更新不再尝试它。reason 是可选的
+// 失败归因（启动错误截断），随 R3-2 一起落在 BadSince/BadReason 里，供 UI
+// 把"被抑制的更新"解释清楚。旧调用只传版本，行为不变。
+func (s *CoreStore) MarkBad(version string, reason ...string) {
 	coreMu.Lock()
 	defer coreMu.Unlock()
 	version = strings.TrimSpace(version)
@@ -364,11 +402,50 @@ func (s *CoreStore) MarkBad(version string) {
 	index := s.Index()
 	for _, bad := range index.Bad {
 		if bad == version {
+			// 已在列：不覆盖首记时间；归因缺失时补一份（升级后的首次重现）。
+			if len(reason) > 0 && reason[0] != "" && index.BadReason[version] == "" {
+				if index.BadReason == nil {
+					index.BadReason = map[string]string{}
+				}
+				index.BadReason[version] = truncateReason(reason[0])
+				_ = s.writeIndex(index)
+			}
 			return
 		}
 	}
 	index.Bad = append(index.Bad, version)
+	if index.BadSince == nil {
+		index.BadSince = map[string]string{}
+	}
+	index.BadSince[version] = time.Now().UTC().Format(time.RFC3339)
+	if len(reason) > 0 && reason[0] != "" {
+		if index.BadReason == nil {
+			index.BadReason = map[string]string{}
+		}
+		index.BadReason[version] = truncateReason(reason[0])
+	}
 	_ = s.writeIndex(index)
+}
+
+// truncateReason 把失败归因压到可存可读的长度（错误链可能带整段日志）。
+func truncateReason(reason string) string {
+	reason = strings.TrimSpace(strings.ReplaceAll(reason, "\n", " "))
+	if len(reason) > 200 {
+		return reason[:200] + "…"
+	}
+	return reason
+}
+
+// BadInfo 返回版本的拉黑时间与归因（未拉黑时返回零值与空串）。
+func (s *CoreStore) BadInfo(version string) (time.Time, string) {
+	index := s.Index()
+	var since time.Time
+	if raw, ok := index.BadSince[version]; ok {
+		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+			since = parsed
+		}
+	}
+	return since, index.BadReason[version]
 }
 
 // IsBad 报告版本是否被标记为自检失败。

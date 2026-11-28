@@ -82,9 +82,9 @@ func TestFetchCoreManifestPrefersCacheOnFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 	}))
-	original := coreManifestURLs
-	coreManifestURLs = func() []string { return []string{server.URL} }
-	t.Cleanup(func() { coreManifestURLs = original })
+	original := coreManifestURLGroups
+	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL}} }
+	t.Cleanup(func() { coreManifestURLGroups = original })
 
 	first, err := FetchCoreManifest(root, true)
 	if err != nil {
@@ -115,9 +115,9 @@ func TestCheckCoreUpdateComparesVersions(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer server.Close()
-	original := coreManifestURLs
-	coreManifestURLs = func() []string { return []string{server.URL} }
-	t.Cleanup(func() { coreManifestURLs = original })
+	original := coreManifestURLGroups
+	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL}} }
+	t.Cleanup(func() { coreManifestURLGroups = original })
 
 	check, err := CheckCoreUpdate(root, true)
 	if err != nil {
@@ -140,9 +140,9 @@ func TestCheckCoreUpdateSeesLegacyCoreAsOutdated(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer server.Close()
-	original := coreManifestURLs
-	coreManifestURLs = func() []string { return []string{server.URL} }
-	t.Cleanup(func() { coreManifestURLs = original })
+	original := coreManifestURLGroups
+	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL}} }
+	t.Cleanup(func() { coreManifestURLGroups = original })
 
 	check, err := CheckCoreUpdate(root, true)
 	if err != nil {

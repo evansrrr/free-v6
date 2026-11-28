@@ -18,16 +18,22 @@ import (
 )
 
 // 单镜像预算：停滞 10s 内无字节进展立即切线路（挂死的 gh-proxy 只烧掉
-// 10 秒，慢而有进展的下载不被误杀）；硬上限兜住持续蠕动的镜像。总预算
-// 仍由调用方 context 控制，镜像间互不共享份额——这正是 geodata 镜像链
-// 踩过的坑（共享预算被首镜像吃光）。
+// 10 秒，慢而有进展的下载不被误杀）；硬上限只作兜底安全网（正常由调用方
+// 的总预算控制，镜像间互不共享份额——这正是 geodata 镜像链踩过的坑）。
+// R3-4：新增最低吞吐阈值——校园网限速 250-640KB/s 的链路在旧的 60s
+// 硬上限下永远装不上 38MB；现在只要平均吞吐不低于 runtimeMinThroughput
+// 就让它继续跑，低于阈值的蠕动镜像及时切线。
 var (
 	runtimeStallTimeout      = 10 * time.Second
-	runtimeMirrorHardTimeout = 60 * time.Second
+	runtimeMirrorHardTimeout = 10 * time.Minute
+	// 最低平均吞吐：低于它的镜像在宽限期后被切线。取值必须低于
+	// 校园网最差可用速率（250KB/s）——它是"这条线路救不救得活"的分界。
+	runtimeMinThroughput = 128 << 10 // 128KB/s
+	// 吞吐判定的宽限期：前 N 秒只看不杀（TCP 慢启动 + 镜像首字节延迟）。
+	runtimeThroughputGrace = 20 * time.Second
 	// 巡检粒度；测试压缩时长时一并调小。
 	runtimeStallCheckInterval = time.Second
 )
-
 // maxRuntimeDownload 是内核包/可执行文件的大小上限，同时兜住恶意镜像的
 // 无限流。38MB 的内核留足余量。
 const maxRuntimeDownload = 150 << 20
@@ -73,6 +79,38 @@ func downloadAsset(ctx context.Context, urls []string, expectedSHA string, progr
 		len(failures), len(urls), strings.Join(failures, "; "))
 }
 
+// startThroughputGate 在宽限期后检查平均吞吐：received/elapsed 低于
+// runtimeMinThroughput 的镜像被 cancel（调用方切下一条线路）。返回幂等停止函数。
+func startThroughputGate(ctx context.Context, cancel context.CancelFunc, received *atomic.Int64) func() {
+	done := make(chan struct{})
+	var stopped atomic.Bool
+	go func() {
+		started := time.Now()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-time.After(runtimeStallCheckInterval):
+				elapsed := time.Since(started)
+				if elapsed < runtimeThroughputGrace {
+					continue
+				}
+				if float64(received.Load())/elapsed.Seconds() < float64(runtimeMinThroughput) {
+					cancel() // 蠕动镜像：平均吞吐低于阈值
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		if stopped.CompareAndSwap(false, true) {
+			close(done)
+		}
+	}
+}
+
 // downloadMirror 拉取单个镜像到临时文件并校验摘要。返回的路径即使出错也
 // 可能是非空的临时文件（供调用方清理）。
 func downloadMirror(ctx context.Context, client *http.Client, source, expectedSHA string, progress progressSink) (string, string, error) {
@@ -84,6 +122,10 @@ func downloadMirror(ctx context.Context, client *http.Client, source, expectedSH
 	var received atomic.Int64
 	stopWatchdog := stallhttp.StartWatchdog(mirrorCtx, cancel, &received, runtimeStallTimeout, runtimeStallCheckInterval)
 	defer stopWatchdog()
+	// R3-4 吞吐闸：宽限期后按平均吞吐切线，低于阈值的蠕动镜像不再占住
+	// 总预算，把时间让给其他镜像。
+	stopThroughput := startThroughputGate(mirrorCtx, cancel, &received)
+	defer stopThroughput()
 
 	request, err := http.NewRequestWithContext(mirrorCtx, http.MethodGet, source, nil)
 	if err != nil {
@@ -121,6 +163,9 @@ func downloadMirror(ctx context.Context, client *http.Client, source, expectedSH
 	}
 	limited := io.LimitReader(reader, maxRuntimeDownload)
 	if _, err := io.Copy(temporary, limited); err != nil {
+		if isDiskFull(err) {
+			return path, "", fmt.Errorf("磁盘空间不足，无法保存内核安装包: %w", err)
+		}
 		return path, "", err
 	}
 	if err := temporary.Close(); err != nil {
@@ -193,10 +238,16 @@ func extractArchive(archivePath, destPath string) error {
 func writeLimited(source io.Reader, destPath string) error {
 	output, err := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o700)
 	if err != nil {
+		if isDiskFull(err) {
+			return fmt.Errorf("磁盘空间不足，无法写入内核文件: %w", err)
+		}
 		return err
 	}
 	if _, err := io.Copy(output, io.LimitReader(source, maxRuntimeDownload)); err != nil {
 		_ = output.Close()
+		if isDiskFull(err) {
+			return fmt.Errorf("磁盘空间不足，解压内核失败: %w", err)
+		}
 		return err
 	}
 	return output.Close()
