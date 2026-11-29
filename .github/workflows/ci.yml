@@ -27,6 +27,9 @@ jobs:
         run: test -z "$(gofmt -l cmd internal)"
       # 一次跑完顺带出覆盖率：再加一次 `go test` 只为统计会白花 45s。
       - name: Run go test
+        # Windows 默认 shell 会把 `-coverprofile=coverage.out` 拆成两个参数
+        # （Go 报 `.out [setup failed]`），bash 不会；Format check 本来就用 bash。
+        shell: bash
         run: go test -count=1 -coverprofile=coverage.out ./...
       # 覆盖率下限只防跌不追高：当前约 63.7%，留 3-4 个点的余量给正常增删。
       - name: Coverage floor
