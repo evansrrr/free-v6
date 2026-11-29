@@ -78,6 +78,9 @@
   内核包来绕过哈希校验。
 - 状态轮询加单飞：helper 卡住时不再每 3 秒叠一份 `/status` + `/runtime`，
   也不会让晚到的旧响应把在线状态拨回旧值。
+- API 层错误文案补齐中文：`method not allowed`、`invalid JSON`、`unauthorized`、
+  `forbidden` 等改为可行动的中文提示；401/403 附带 `code`，界面仍能准确区分
+  「端口上活着另一个实例」这类情况。
 
 ## [0.5.7-beta.2] - 2026-11-28
 

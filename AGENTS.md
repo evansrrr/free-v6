@@ -24,6 +24,7 @@ FreeV6 是教育网 IPv6 免流客户端：Tauri 2 壳（`src-tauri`）+ Go 本�
 ```powershell
 # Go（GOCACHE 需要显式设置的环境下）
 go build ./...; go test ./...; go vet ./...
+go test -coverprofile=coverage.out ./...   # 覆盖率，CI 下限 60%
 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 go test -short ./internal/mihomo     # 本地快速循环（37s → 5s）
 
@@ -60,4 +61,4 @@ powershell -File scripts/check-fmt.ps1
 
 gofmt（LF）· go test ./... · go vet · staticcheck · govulncheck · go-race（ubuntu，
 Windows 专属代码不在内）· cargo check + cargo test · node --check 全部
-脚本 · node --test 38+ · check-icons。
+脚本 · node --test 60+ · check-icons · 覆盖率 ≥60%。
