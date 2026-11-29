@@ -745,21 +745,128 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	// 链式代理：启用时先解析导入内容——纯读、无副作用，放在端口/权限检查
-	// 之前让坏输入最快失败。启用却缺内容必须明确报错，绝不静默降级成裸
-	// WARP 出口（用户以为出口是自有代理，实际不是，是语义欺诈）。
-	// settings 与两个内容文件必须一起读（configMu）：导入/清除在提交事务的
-	// 瞬间，这里可能读到"开关已开、文件刚被删"的中间态，随即报"内容缺失"。
-	// 锁只包住读取，解析与后面的长操作都在锁外（start 可能要几分钟）。
+
+	// R4-3：startProxy 拆成五个阶段函数——①出口解析（纯读校验）→
+	// ②端口/权限预检 → ③凭据与配置渲染 → ④网络基线 → ⑤起内核。
+	// 顺序、副作用位置与错误码与拆分前逐行一致；h.mu 全程持有（启停
+	// 互斥语义不变），阶段间只传递结果，写回客户端统一走
+	// writeStartStageError。
+
+	// 阶段一：设置/链式/备用配置解析与校验（纯读、无副作用，坏输入最快
+	// 失败）。启用却缺内容必须明确报错，绝不静默降级成裸 WARP 出口。
+	outlets, stageErr := h.resolveStartOutlets()
+	if stageErr != nil {
+		writeStartStageError(writer, stageErr)
+		return
+	}
+
+	// 阶段二：端口自检 + 管理员校验 + 残留 TUN 路由清理。
+	if stageErr := h.preflightStart(request); stageErr != nil {
+		writeStartStageError(writer, stageErr)
+		return
+	}
+
+	// 阶段三：凭据读取、配置渲染与落盘（链式/备用配置时先真实 -t 校验）。
+	rendered, stageErr := h.renderStartConfig(request, input, outlets)
+	if stageErr != nil {
+		writeStartStageError(writer, stageErr)
+		return
+	}
+
+	// 阶段四：网络基线（残留自愈 → DNS 修复 → 快照抓取与落盘）。
+	baseline, stageErr := h.prepareNetworkBaseline(request, rendered.snapshotPath, outlets.stored.HotspotShare)
+	if stageErr != nil {
+		writeStartStageError(writer, stageErr)
+		return
+	}
+
+	// 阶段五：起内核（失败自动回滚到上一版并重试）。
+	core, stageErr := h.startTunnel(request, rendered)
+	if stageErr != nil {
+		writeStartStageError(writer, stageErr)
+		return
+	}
+
+	// 内核跑通并应答了控制器：这份内核从此可信，回滚位可以回收。失败路径
+	// 不回收——那时回滚位正是要用的东西。只标记本次实际启动的版本：启动
+	// 期间内核更新可能已经把 active 换掉，那时不能把没跑过的内核标成
+	// "已验证"，也不能按新 active 回收旧版本。
+	store := mihomo.NewCoreStore(h.root)
+	if store.MarkVerified(core.Version) {
+		if removed := store.Prune(); len(removed) > 0 {
+			fmt.Fprintf(os.Stderr, "helper: pruned previous core: %v\n", removed)
+		}
+	}
+	// Persist onto the FULL stored settings — saving a partial struct here
+	// used to wipe blacklist/devMode on every proxy start, so the developer
+	// switch reverted after a page refresh. Re-merge onto the freshest settings
+	// under the write lock instead of re-reading with a defaults fallback.
+	_ = h.updateSettings(func(s *settings) error {
+		*s = mergeStartSettings(*s, input)
+		return nil
+	})
+	// 热点共享（设置 → 通用，非阻断）：mihomo 就绪后才切 ICS，失败回滚
+	// 到启动前基线；结果随响应带回前端（成功记日志、失败弹日志界面）。
+	hotspotResult := applyHotspotShare(baseline.snapshot, baseline.baseline, rendered.snapshotPath, outlets.stored.HotspotShare)
+	// 自愈结果随响应回给前端（快照损坏 / 上次基线还原失败）：都只影响
+	// 历史残留，本次免流照常，因此前端只记日志、不弹窗。
+	//
+	// DNS 自动修复失败只进 helper.log，不在这里提示：它多半是没提权（免流
+	// 本身这时也起不来）或系统状态异常，用户无从操作，每次启动飘一条红字
+	// 只是噪音。诊断信息在 helper.log 里。
+	var networkNotice any
+	if baseline.leftoverWarning != "" {
+		networkNotice = map[string]any{"warning": baseline.leftoverWarning, "failed": baseline.leftoverFailed}
+	}
+	// R3-5：启动成功后探测一次隧道出口（≤5s，失败不回滚不阻断）——
+	// 此前"启动成功"只证明 9090 应答，WARP 凭据失效=静默假成功。
+	egress := h.probeTunnelEgress()
+	writeJSON(writer, http.StatusOK, map[string]any{"running": true, "hotspot": hotspotResult, "controllerSecret": rendered.controllerSecret, "core": core.Version, "network": networkNotice, "egress": egress})
+}
+
+// startOutlets 汇集阶段一（出口解析）的结果。
+type startOutlets struct {
+	stored       settings
+	chainProxies []mihomo.ChainProxy
+	cloudNodes   []mihomo.ChainProxy
+}
+
+// startStageError 是各阶段统一的失败形状：状态码 + 可选机器码 + 中文消息，
+// 可选 detail 携带英文/系统原文给日志排障。
+type startStageError struct {
+	status  int
+	code    string
+	message string
+	detail  string
+}
+
+func writeStartStageError(writer http.ResponseWriter, e *startStageError) {
+	payload := map[string]string{"error": e.message}
+	if e.code != "" {
+		payload["code"] = e.code
+	}
+	if e.detail != "" {
+		payload["detail"] = e.detail
+	}
+	writeJSON(writer, e.status, payload)
+}
+
+// resolveStartOutlets 阶段一：设置与两个出口（链式/备用配置）的读取、解析
+// 与校验。纯读、无副作用——坏输入在端口/权限检查之前最快失败。settings
+// 与两个内容文件必须一起读（configMu）：导入/清除在提交事务的瞬间，这里
+// 可能读到"开关已开、文件刚被删"的中间态，随即报"内容缺失"。锁只包住
+// 读取，解析与本函数返回后的长操作都在锁外（start 可能要几分钟）。
+func (h *helper) resolveStartOutlets() (startOutlets, *startStageError) {
+	out := startOutlets{}
 	h.configMu.Lock()
-	storedForChain, chainSettingsErr := h.loadSettings()
+	stored, chainSettingsErr := h.loadSettings()
 	var chainData, cloudData []byte
 	var chainReadErr, cloudReadErr error
 	if chainSettingsErr == nil || errors.Is(chainSettingsErr, os.ErrNotExist) {
-		if storedForChain.ChainEnabled {
+		if stored.ChainEnabled {
 			chainData, chainReadErr = os.ReadFile(h.chainPath())
 		}
-		if storedForChain.CloudEnabled {
+		if stored.CloudEnabled {
 			cloudData, cloudReadErr = os.ReadFile(h.cloudProfilePath())
 		}
 	}
@@ -767,63 +874,55 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	if chainSettingsErr != nil && !errors.Is(chainSettingsErr, os.ErrNotExist) {
 		// A corrupt settings file must abort, never silently fall back to a
 		// bare-WARP render while the UI still shows chain/cloud as enabled.
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "settings.json 无法解析，请在设置中重置: " + chainSettingsErr.Error(), "code": "settings-corrupt"})
-		return
+		return out, &startStageError{status: http.StatusInternalServerError, code: "settings-corrupt", message: "settings.json 无法解析，请在设置中重置: " + chainSettingsErr.Error()}
 	}
 	if chainSettingsErr != nil {
-		storedForChain = defaultSettings()
+		stored = defaultSettings()
 	}
+	out.stored = stored
 	// 公告总开关：维护者关掉备用配置后，即使本地还留着上次的节点也不许用。
 	// 放在端口/权限/网络快照之前——纯读校验，失败不产生任何副作用。
-	if storedForChain.CloudEnabled && !h.cloudProfileUnlocked() {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "备用配置当前未开放（公告中已关闭或未获取到公告），请在设置中改用其他出口", "code": "cloud-locked"})
-		return
+	if stored.CloudEnabled && !h.cloudProfileUnlocked() {
+		return out, &startStageError{status: http.StatusBadRequest, code: "cloud-locked", message: "备用配置当前未开放（公告中已关闭或未获取到公告），请在设置中改用其他出口"}
 	}
-	var chainProxies []mihomo.ChainProxy
-	if storedForChain.ChainEnabled {
+	if stored.ChainEnabled {
 		if chainReadErr != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "链式代理已启用但导入内容缺失，请在设置中重新导入"})
-			return
+			return out, &startStageError{status: http.StatusBadRequest, message: "链式代理已启用但导入内容缺失，请在设置中重新导入"}
 		}
 		parsed, parseErr := mihomo.ParseChainProxies(chainData)
 		if parseErr != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "解析链式代理失败: " + parseErr.Error()})
-			return
+			return out, &startStageError{status: http.StatusBadRequest, message: "解析链式代理失败: " + parseErr.Error()}
 		}
-		chainProxies = parsed
+		out.chainProxies = parsed
 	}
 	// 备用配置：节点即出口，启用时不套 WARP、也就不需要 WARP 凭据。与链式
 	// 代理互斥——两者改的是同一个出口，同时开会变成"到底走的哪条"不可解释。
-	var cloudNodes []mihomo.ChainProxy
-	if storedForChain.CloudEnabled {
-		if storedForChain.ChainEnabled {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "备用配置与链式代理不能同时启用，请在设置中关闭其中一个"})
-			return
+	if stored.CloudEnabled {
+		if stored.ChainEnabled {
+			return out, &startStageError{status: http.StatusBadRequest, message: "备用配置与链式代理不能同时启用，请在设置中关闭其中一个"}
 		}
 		if cloudReadErr != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "备用配置已启用但本地内容缺失，请在设置中重新获取"})
-			return
+			return out, &startStageError{status: http.StatusBadRequest, message: "备用配置已启用但本地内容缺失，请在设置中重新获取"}
 		}
 		profile, parseErr := mihomo.ParseCloudProfile(cloudData)
 		if parseErr != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "解析备用配置失败: " + parseErr.Error()})
-			return
+			return out, &startStageError{status: http.StatusBadRequest, message: "解析备用配置失败: " + parseErr.Error()}
 		}
 		if len(profile.Nodes) == 0 {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "备用配置里没有可用节点，请重新获取"})
-			return
+			return out, &startStageError{status: http.StatusBadRequest, message: "备用配置里没有可用节点，请重新获取"}
 		}
-		cloudNodes = profile.Nodes
+		out.cloudNodes = profile.Nodes
 	}
+	return out, nil
+}
+
+// preflightStart 阶段二：端口自检 + 管理员校验 + 残留 TUN 路由清理。
+// 端口检查在权限之前：冲突是最常见、也最能自助解决的一类失败。
+func (h *helper) preflightStart(request *http.Request) *startStageError {
 	if err := mihomo.CheckListenPorts(); err != nil {
 		// error 用人话（会进用户日志面板）；detail 保留英文原文给排障。
 		// code 供前端精准 toast。
-		writeJSON(writer, http.StatusConflict, map[string]string{
-			"error":  "启动端口被其他程序占用，请关闭其他代理/DNS 软件后重试",
-			"detail": err.Error(),
-			"code":   "port-conflict",
-		})
-		return
+		return &startStageError{status: http.StatusConflict, code: "port-conflict", message: "启动端口被其他程序占用，请关闭其他代理/DNS 软件后重试", detail: err.Error()}
 	}
 	if runtime.GOOS == "windows" {
 		// R3-9：与就绪等待态度一致 —— 客户端断开不能把管理员检查留在半路，
@@ -832,12 +931,10 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 		defer cancel()
 		admin, err := network.IsAdministrator(adminCtx)
 		if err != nil {
-			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
+			return &startStageError{status: http.StatusInternalServerError, message: err.Error()}
 		}
 		if !admin {
-			writeJSON(writer, http.StatusForbidden, map[string]string{"error": "需要管理员权限才能启动免流，请以管理员身份运行 FreeV6", "code": "admin-required"})
-			return
+			return &startStageError{status: http.StatusForbidden, code: "admin-required", message: "需要管理员权限才能启动免流，请以管理员身份运行 FreeV6"}
 		}
 	}
 	// 上次停止被强杀在「关 TUN 的中途」时，会留下没有会话的 FreeV6TUN 与半段
@@ -845,77 +942,103 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	// 不该留着它——在抓快照/还原热点之前先清掉，用户不必等到 IPv6 探测那一步
 	// （开发者模式会跳过探测）。只删路由，保留适配器供 ICS 角色还原使用。
 	h.clearLeftoverTunRoutes("start")
+	return nil
+}
+
+// renderedStart 汇集阶段三的产物：渲染好的配置与后续阶段需要的路径。
+type renderedStart struct {
+	stateDir         string
+	configPath       string
+	pidPath          string
+	logPath          string
+	snapshotPath     string
+	controllerSecret string
+	device           warp.Device
+}
+
+// renderStartConfig 阶段三：凭据读取、配置渲染与落盘。控制器密钥在任何
+// 网络变更之前确定，磁盘失败干净中止；渲染结果与就绪检查用同一份值。
+// 链式/备用配置启用时用真实 -t 校验合并产物：未知 type/非法字段等只有
+// mihomo 能发现的问题，必须在残留自愈与网络快照（副作用）之前暴露。
+func (h *helper) renderStartConfig(request *http.Request, input proxyRequest, outlets startOutlets) (*renderedStart, *startStageError) {
+	rendered := &renderedStart{}
 	// 校园模式下凭据完全用不上（网关由云端节点自带），此时不能因为没注册
 	// WARP 就拦人启动——那会让"导入配置即用"的学生永远启不了免流。
-	var device warp.Device
-	if len(cloudNodes) == 0 {
+	if len(outlets.cloudNodes) == 0 {
 		storedDevice, readErr := readDevice(filepath.Join(h.root, "state", "warp.json"))
 		if readErr != nil {
 			// code 供前端弹「重试注册」引导（凭据缺失/损坏时重新注册即可覆盖重建）
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("read WARP state: %v", readErr), "code": "warp-missing"})
-			return
+			return nil, &startStageError{status: http.StatusBadRequest, code: "warp-missing", message: fmt.Sprintf("read WARP state: %v", readErr)}
 		}
-		device = storedDevice
+		rendered.device = storedDevice
 	}
 	// Default blacklist is compiled into the binary (blacklist.txt embedded
 	// at build time); a non-empty settings.json blacklist overrides it.
 	blacklist, blErr := mihomo.DefaultBlacklist()
 	if blErr != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": blErr.Error()})
-		return
+		return nil, &startStageError{status: http.StatusBadRequest, message: blErr.Error()}
 	}
-	// Reuse the settings already loaded above (storedForChain) instead of a
+	// Reuse the settings already loaded above (outlets.stored) instead of a
 	// second read that silently swaps in the built-in blacklist on any error.
-	if len(storedForChain.Blacklist) > 0 {
-		blacklist = storedForChain.Blacklist
+	if len(outlets.stored.Blacklist) > 0 {
+		blacklist = outlets.stored.Blacklist
 	}
-	stateDir := filepath.Join(h.root, "state")
-	// Controller secret: load-or-create BEFORE any network change so a disk
-	// failure aborts cleanly, and so the render below and the readiness check
-	// after mihomo starts both use the same value.
-	controllerSecret, secretErr := mihomo.LoadOrCreateSecret(stateDir)
+	rendered.stateDir = filepath.Join(h.root, "state")
+	// 控制器密钥先落盘：磁盘失败在这里干净中止；下面的渲染与内核启动后的
+	// 就绪检查都用同一份值。
+	controllerSecret, secretErr := mihomo.LoadOrCreateSecret(rendered.stateDir)
 	if secretErr != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": secretErr.Error()})
-		return
+		return nil, &startStageError{status: http.StatusInternalServerError, message: secretErr.Error()}
 	}
-	config, err := mihomo.RenderWithOptions(device, mihomo.RenderOptions{
+	rendered.controllerSecret = controllerSecret
+	config, err := mihomo.RenderWithOptions(rendered.device, mihomo.RenderOptions{
 		Mode:             input.Mode,
 		CampusCIDRs:      input.CampusCIDRs,
 		Blacklist:        blacklist,
 		DevMode:          input.DevMode,
 		ControllerSecret: controllerSecret,
-		ChainProxies:     chainProxies,
-		CloudNodes:       cloudNodes,
+		ChainProxies:     outlets.chainProxies,
+		CloudNodes:       outlets.cloudNodes,
 	})
 	if err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
+		return nil, &startStageError{status: http.StatusBadRequest, message: err.Error()}
 	}
-	configPath := filepath.Join(stateDir, "mihomo.yaml")
-	pidPath := filepath.Join(stateDir, "mihomo.pid")
-	logPath := filepath.Join(stateDir, "mihomo.log")
-	snapshotPath := filepath.Join(stateDir, "network-snapshot.json")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+	rendered.configPath = filepath.Join(rendered.stateDir, "mihomo.yaml")
+	rendered.pidPath = filepath.Join(rendered.stateDir, "mihomo.pid")
+	rendered.logPath = filepath.Join(rendered.stateDir, "mihomo.log")
+	rendered.snapshotPath = filepath.Join(rendered.stateDir, "network-snapshot.json")
+	if err := os.MkdirAll(rendered.stateDir, 0o700); err != nil {
+		return nil, &startStageError{status: http.StatusInternalServerError, message: err.Error()}
 	}
-	if err := fsutil.WriteFileAtomic(configPath, []byte(config), 0o600); err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("write mihomo config: %v", err)})
-		return
+	if err := fsutil.WriteFileAtomic(rendered.configPath, []byte(config), 0o600); err != nil {
+		return nil, &startStageError{status: http.StatusInternalServerError, message: fmt.Sprintf("write mihomo config: %v", err)}
 	}
-	// 链式启用时用真实 -t 校验合并产物：未知 type/非法字段等只有 mihomo 能
-	// 发现的问题，必须在残留自愈与网络快照（接下来的副作用）之前暴露。
-	if len(chainProxies) > 0 || len(cloudNodes) > 0 {
+	if len(outlets.chainProxies) > 0 || len(outlets.cloudNodes) > 0 {
 		chainBinary, discoverErr := mihomo.DiscoverBinary(h.root)
 		if discoverErr != nil {
-			writeJSON(writer, http.StatusNotFound, map[string]string{"error": "未找到可用内核，请先在设置中下载", "code": "core-missing"})
-			return
+			return nil, &startStageError{status: http.StatusNotFound, code: "core-missing", message: "未找到可用内核，请先在设置中下载"}
 		}
-		if testErr := mihomo.TestConfig(chainBinary, configPath, stateDir); testErr != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": testErr.Error()})
-			return
+		if testErr := mihomo.TestConfig(chainBinary, rendered.configPath, rendered.stateDir); testErr != nil {
+			return nil, &startStageError{status: http.StatusBadRequest, message: testErr.Error()}
 		}
 	}
+	return rendered, nil
+}
+
+// startBaseline 汇集阶段四的结果：本次抓取的快照、落盘的基线，以及自愈的
+// 非致命结论（随响应回给前端记日志）。
+type startBaseline struct {
+	snapshot        network.Snapshot
+	baseline        network.Snapshot
+	leftoverWarning string
+	leftoverFailed  bool
+}
+
+// prepareNetworkBaseline 阶段四：残留自愈 → DNS 修复 → 抓快照 → 基线落盘。
+// 快照抓取与基线落盘失败都会中止启动（错误 → 500）；自愈与 DNS 修复失败
+// 不阻断。
+func (h *helper) prepareNetworkBaseline(request *http.Request, snapshotPath string, hotspotShare bool) (startBaseline, *startStageError) {
+	out := startBaseline{}
 	// 残留自愈：走到这里说明端口检查已通过（mihomo 必未在跑）。
 	healCtx, healCancel := context.WithTimeout(context.Background(), icsOpTimeout)
 	leftover := network.HealLeftoverSnapshot(healCtx, snapshotPath, network.RestoreLeftoverSnapshot)
@@ -923,6 +1046,8 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	if leftover.Warning != "" {
 		fmt.Fprintf(os.Stderr, "helper: %s\n", leftover.Warning)
 	}
+	out.leftoverWarning = leftover.Warning
+	out.leftoverFailed = leftover.Failed
 	// 默认防护：旧版本停止免流时把当时生效的 DNS（即 DHCP 下发的那些地址）
 	// 原样写成了静态。值相同所以当场无感，换网络后静态地址仍指向旧网段，
 	// 表现是「Wi-Fi 已连接但打不开网页」，重启网卡也不恢复。
@@ -945,32 +1070,37 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	// ICS 共享基线只在热点共享开启时需要：跳过它的 COM 枚举能省掉一次
 	// powershell.exe 冷启动（默认关闭热点共享时，启动免流只做一次 GetAdaptersAddresses
 	// 系统调用，不再为用不上的基线 spawn 子进程）。
-	snapshot, err := network.CaptureSnapshot(snapshotCtx, storedForChain.HotspotShare)
+	snapshot, err := network.CaptureSnapshot(snapshotCtx, hotspotShare)
 	snapshotCancel()
 	if err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+		return out, &startStageError{status: http.StatusInternalServerError, message: err.Error()}
 	}
+	out.snapshot = snapshot
 	// 基线：正常情况下就是刚抓到的这份。上次自愈没能还原干净时沿用旧基线 ——
 	// 把「还原失败的现状」重新抓成基线，等于让残留的切换状态从此变成正式
 	// 配置，那之后再没有干净基线可回。
-	baseline := network.AdoptBaseline(snapshot, leftover.Preserved)
-	if err := network.SaveSnapshot(snapshotPath, baseline); err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+	out.baseline = network.AdoptBaseline(snapshot, leftover.Preserved)
+	if err := network.SaveSnapshot(snapshotPath, out.baseline); err != nil {
+		return out, &startStageError{status: http.StatusInternalServerError, message: err.Error()}
 	}
+	return out, nil
+}
+
+// startTunnel 阶段五：发现内核、起内核、就绪/控制器/pid 三重确认；起不来
+// 自动回滚到上一版重试，并把失败版本记入 bad 列表（带时间戳与归因，R3-2）。
+// 状态码与错误文本与拆分前一致。
+func (h *helper) startTunnel(request *http.Request, rendered *renderedStart) (mihomo.Core, *startStageError) {
 	store := mihomo.NewCoreStore(h.root)
 	core, err := store.Active()
 	if err != nil {
 		// 前端把 core-missing 引导到下载弹窗；原始英文错误只进日志排障。
 		fmt.Fprintf(os.Stderr, "helper: core discovery failed: %v\n", err)
-		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "未找到可用内核，请先在设置中下载", "code": "core-missing"})
-		return
+		return mihomo.Core{}, &startStageError{status: http.StatusNotFound, code: "core-missing", message: "未找到可用内核，请先在设置中下载"}
 	}
 	// 起内核：Start → 等 /version 就绪 → 控制器鉴权。三步合成一次尝试，
 	// 好让"新内核起不来就回滚重试"只写一遍。
 	startCore := func(binaryPath string) (int, error) {
-		startedPID, startErr := mihomo.Start(binaryPath, configPath, stateDir, pidPath, logPath)
+		startedPID, startErr := mihomo.Start(binaryPath, rendered.configPath, rendered.stateDir, rendered.pidPath, rendered.logPath)
 		if startErr != nil {
 			return http.StatusConflict, startErr
 		}
@@ -982,21 +1112,21 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), 15*time.Second)
 		defer cancel()
 		if readyErr := mihomo.WaitReady(ctx, "127.0.0.1:9090", 100*time.Millisecond); readyErr != nil {
-			_ = mihomo.Stop(pidPath)
+			_ = mihomo.Stop(rendered.pidPath)
 			if errors.Is(readyErr, context.Canceled) {
 				return http.StatusBadGateway, fmt.Errorf("start canceled before ready: %w", readyErr)
 			}
-			return http.StatusBadGateway, errors.New(diagnosticError(readyErr, logPath))
+			return http.StatusBadGateway, errors.New(diagnosticError(readyErr, rendered.logPath))
 		}
-		if _, checkErr := mihomo.CheckController(ctx, "127.0.0.1:9090", controllerSecret); checkErr != nil {
-			_ = mihomo.Stop(pidPath)
-			return http.StatusBadGateway, errors.New(diagnosticError(checkErr, logPath))
+		if _, checkErr := mihomo.CheckController(ctx, "127.0.0.1:9090", rendered.controllerSecret); checkErr != nil {
+			_ = mihomo.Stop(rendered.pidPath)
+			return http.StatusBadGateway, errors.New(diagnosticError(checkErr, rendered.logPath))
 		}
 		// A stale instance can answer 9090 with the same per-install secret
 		// while our freshly spawned core already exited: confirm OUR pid is the
 		// one still running before reporting success.
 		if !mihomo.IsRunning(startedPID) {
-			_ = mihomo.Stop(pidPath)
+			_ = mihomo.Stop(rendered.pidPath)
 			return http.StatusBadGateway, errors.New("core exited before becoming ready")
 		}
 		return http.StatusOK, nil
@@ -1004,61 +1134,22 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 
 	statusCode, startErr := startCore(core.Path)
 	if startErr != nil {
-		// 自动回滚：新内核起不来时退回上一版再试一次，并把它记进 bad 列表（
-		// 带时间戳与归因，R3-2），后续自动更新不再推这个版本，UI 也能解释
-		// "被抑制的更新"。
+		// 自动回滚：新内核起不来时退回上一版再试一次，并把它记进 bad 列表，
+		// 后续自动更新不再推这个版本，UI 也能解释"被抑制的更新"。
 		if rolled, rollErr := store.Rollback(); rollErr == nil && rolled.Path != core.Path {
 			if !errors.Is(startErr, context.Canceled) {
 				store.MarkBad(core.Version, startErr.Error())
 			}
 			fmt.Fprintf(os.Stderr, "helper: core %s failed to start (%v), rolled back to %s\n", core.Version, startErr, rolled.Version)
 			if retryStatus, retryErr := startCore(rolled.Path); retryErr == nil {
-				statusCode, startErr = http.StatusOK, nil
-				core = rolled
+				return rolled, nil
 			} else {
 				statusCode, startErr = retryStatus, retryErr
 			}
 		}
+		return core, &startStageError{status: statusCode, message: startErr.Error()}
 	}
-	if startErr != nil {
-		writeJSON(writer, statusCode, map[string]string{"error": startErr.Error()})
-		return
-	}
-	// 内核跑通并应答了控制器：这份内核从此可信，回滚位可以回收。
-	// 失败路径不回收——那时回滚位正是要用的东西。
-	// 只标记**本次实际启动的版本**：启动期间内核更新可能已经把 active 换掉，
-	// 那时不能把没跑过的内核标成"已验证"，也不能按新 active 回收旧版本。
-	if store.MarkVerified(core.Version) {
-		if removed := store.Prune(); len(removed) > 0 {
-			fmt.Fprintf(os.Stderr, "helper: pruned previous core: %v\n", removed)
-		}
-	}
-	// Persist onto the FULL stored settings — saving a partial struct here
-	// used to wipe blacklist/devMode on every proxy start, so the developer
-	// switch reverted after a page refresh. Re-merge onto the freshest settings
-	// under the write lock instead of re-reading with a defaults fallback.
-	_ = h.updateSettings(func(s *settings) error {
-		*s = mergeStartSettings(*s, input)
-		return nil
-	})
-	// 热点共享（设置 → 通用，非阻断）：mihomo 就绪后才切 ICS，失败回滚
-	// 到启动前基线；结果随响应带回前端（成功记日志、失败弹日志界面）。
-	hotspotResult := applyHotspotShare(snapshot, baseline, snapshotPath, storedForChain.HotspotShare)
-	// 自愈结果随响应回给前端（快照损坏 / 上次基线还原失败）：都只影响
-	// 历史残留，本次免流照常，因此前端只记日志、不弹窗。
-	//
-	// DNS 自动修复失败只进 helper.log，不在这里提示：它多半是没提权（免流
-	// 本身这时也起不来）或系统状态异常，用户无从操作，每次启动飘一条红字
-	// 只是噪音。诊断信息在 helper.log 里。
-	var networkNotice any
-	if leftover.Warning != "" {
-		networkNotice = map[string]any{"warning": leftover.Warning, "failed": leftover.Failed}
-	}
-	// R3-5：启动成功后探测一次隧道出口（≤5s，失败不回滚不阻断）——
-	// 此前"启动成功"只证明 9090 应答，WARP 凭据失效=静默假成功。
-	egress := h.probeTunnelEgress()
-	response := map[string]any{"running": true, "hotspot": hotspotResult, "controllerSecret": controllerSecret, "core": core.Version, "network": networkNotice, "egress": egress}
-	writeJSON(writer, http.StatusOK, response)
+	return core, nil
 }
 
 // tunnelEgressURL 是隧道出口探测目标（IPv6-only 回显服务）。var 便于测试注入。

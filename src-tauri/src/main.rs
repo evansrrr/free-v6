@@ -103,23 +103,10 @@ fn app_quit(app: tauri::AppHandle) {
 
 /* ── Local API auth (per-launch bearer token) ────────────────────── */
 
-// RtlGenRandom: one Advapi32 syscall for OS-grade randomness. Raw Win32 FFI
-// per the hotkey block's rationale — no extra crate, Cargo.lock untouched.
-#[link(name = "advapi32")]
-extern "system" {
-    fn SystemFunction036(buffer: *mut u8, length: u32) -> u8;
-}
-
-// 32 random bytes as a 64-char hex string; the value the helper checks on
-// every /api/v1 request. Panics only if the OS RNG itself fails.
-fn generate_api_token() -> String {
-    let mut bytes = [0u8; 32];
-    let ok = unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) };
-    if ok == 0 {
-        panic!("SystemFunction036 (RtlGenRandom) failed");
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+// Token minting, local-time formatting and the update-setup path live in
+// the lib crate (R4-3) so cargo test exercises them without the
+// requireAdministrator wiring.
+use freev6_desktop::{generate_api_token, local_timestamp, update_setup_path};
 
 #[tauri::command]
 fn get_api_token(state: tauri::State<ApiToken>) -> String {
@@ -217,21 +204,6 @@ fn update_apply(app: tauri::AppHandle) -> Result<String, String> {
         .map_err(|e| format!("启动安装器失败: {e}"))?;
     app.exit(0);
     Ok("ok".into())
-}
-
-// Mirrors updateSetupDest in the helper: %LOCALAPPDATA%\FreeV6\... with a temp
-// fallback. Only an existing file is returned; the run is fail-closed.
-fn update_setup_path() -> Option<std::path::PathBuf> {
-    let cache = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .map(|dir| dir.join("FreeV6").join("freev6-update-setup.exe"));
-    if let Some(path) = cache {
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let temp = std::env::temp_dir().join("freev6-update-setup.exe");
-    if temp.is_file() { Some(temp) } else { None }
 }
 
 // Poll the flag set by the helper's event loop on CommandEvent::Terminated.
@@ -377,34 +349,6 @@ extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn CreateMutexW(attributes: *mut u8, initial_owner: i32, name: *const u16) -> *mut u8;
     fn GetLastError() -> u32;
-    fn GetLocalTime(system_time: *mut LocalSystemTime);
-}
-
-// GetLocalTime 的 SYSTEMTIME：8 个 u16 字段（含星期），本地时区。
-#[repr(C)]
-#[derive(Default)]
-#[allow(non_snake_case)]
-struct LocalSystemTime {
-    wYear: u16,
-    wMonth: u16,
-    wDayOfWeek: u16,
-    wDay: u16,
-    wHour: u16,
-    wMinute: u16,
-    wSecond: u16,
-    wMilliseconds: u16,
-}
-
-// helper.log 的行前缀时间戳。std 只有 UTC，为一个本地时间引入 chrono 不划算
-// （与热键块同一条 "不新增 crate" 的 FFI 理由）。
-fn local_timestamp() -> String {
-    let mut st = LocalSystemTime::default();
-    // SAFETY: 指向本结构体的可变引用，长度与 SDK 定义一致。
-    unsafe { GetLocalTime(&mut st) };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-    )
 }
 
 // Runs on its own thread: registers `vk` (when initially_enabled) and pumps
@@ -1214,35 +1158,6 @@ fn stop_helper(app: &tauri::AppHandle) {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-
-    // The API token must be 64 hex chars (32 random bytes) and differ across
-    // launches — a fixed or truncated value would defeat per-launch rotation.
-    #[test]
-    fn api_token_is_64_hex_and_unique() {
-        let first = generate_api_token();
-        let second = generate_api_token();
-        assert_eq!(first.len(), 64);
-        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(first, second, "consecutive tokens must differ");
-    }
-
-    // local_timestamp must call GetLocalTime without crashing and format a
-    // sortable timestamp (helper.log lines depend on it).
-    #[test]
-    fn local_timestamp_is_well_formed() {
-        let stamp = local_timestamp();
-        // Avoid a regex dependency: validate the fixed shape by slicing.
-        let bytes = stamp.as_bytes();
-        assert_eq!(bytes.len(), 19, "timestamp must be YYYY-MM-DD HH:MM:SS, got {stamp}");
-        assert_eq!(&bytes[4..5], b"-", "got {stamp}");
-        assert_eq!(&bytes[7..8], b"-", "got {stamp}");
-        assert_eq!(&bytes[10..11], b" ", "got {stamp}");
-        assert_eq!(&bytes[13..14], b":", "got {stamp}");
-        assert_eq!(&bytes[16..17], b":", "got {stamp}");
-        assert!(stamp.chars().take(4).all(|c| c.is_ascii_digit()), "year must be numeric: {stamp}");
-        let year: u32 = stamp[..4].parse().expect("year parses");
-        assert!(year >= 2026, "implausible clock: {stamp}");
-    }
 
     // update_apply must not hang when the helper never confirms termination,
     // and must return promptly once it does. Guards the bounded-wait contract
