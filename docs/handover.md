@@ -1,6 +1,6 @@
 # FreeV6 项目交接文档
 
-> 对应代码：`main` @ `3420a2b`（2026-11-29，R6 完成；R7 只补测试与本文件）
+> 对应代码：`main`（2026-11-29，R5 之后）
 > 已发布版本：`v0.5.7-beta.2`（预发布，beta 通道指针指向它）
 > 读者：接手维护的开发者。读完应能独立完成「改代码 → 跑门禁 → 发版 → 排障」。
 > **本文件不含任何密钥**。私钥、Secret 的交接见 §13。
@@ -209,7 +209,7 @@ docs/                     见 §12 的文档索引
 | `state\mihomo.log` | 内核日志 | 低 | 同上 |
 | `state\cache.db` / `ruleset\` | 内核自身的缓存/规则 | 低 | 自动重建 |
 | `runtime\cores\f6-core-*.exe` | 当前 + 上一个内核（回滚位） | 低 | 自动重新下载 |
-| `%LOCALAPPDATA%\FreeV6\freev6-update-setup.exe` | 已下载的安装包 | 低 | 重新下载 |
+| `%LOCALAPPDATA%\FreeV6\freev6-update-setup.exe` | 已下载的安装包 | 低 | 重新下载（卸载时会清除） |
 
 > 备份/迁移：只拷 `config\settings.json` 就够「恢复习惯」；连 `config\chain-proxy.yaml`、
 > `config\cloud-profile.yaml` 一起拷才是「恢复出口」。**不要**把 `state\` 整体拷到另一台
@@ -282,6 +282,11 @@ PUT /update/download {url, sha256}
 ### 5.5 内核更新（`f6-core`）
 
 - 清单：`evansrrr/f6-core` release 里的 `core.json`（6h 缓存；也是同一批镜像前缀）。
+- **签名（R5-2）**：客户端会拉同目录的 `core.json.sig` 并用应用更新那把公钥验签
+  （`appupdate.Verify`），顺序是**先验签后解析**。签名存在但校验失败 → 该线路直接
+  拒绝；签名缺失 → 由 `coreSignatureRequired`（当前 `false`）决定，过渡期只记一条
+  `mihomo: core manifest is unsigned`。f6-core 发布签名后把该常量改成 `true`，
+  缺失签名即拒绝——那一刻 A2 才真正生效。
 - 版本比较后下载到 `runtime/cores/f6-core-<os>-<arch>-v3-<version>.exe`，保留上一版为
   回滚位；`MarkVerified` 只标记**本次实际启动成功**的版本，`Prune` 只清理不再需要的。
 - **未接入签名**（A2，见 §12）：内核清单/二进制目前只有 HTTPS + 哈希一致性，没有
@@ -386,7 +391,7 @@ curl -H "Authorization: Bearer $FREEV6_API_TOKEN" http://127.0.0.1:38911/api/v1/
 
 | 文件 | 写什么 | 示例（beta） |
 |---|---|---|
-| `web/index.html` 的 `#versionValue` | **完整版本** | `FreeV6 v0.5.7-beta.2` |
+| `web/index.html` 的 `#versionValue` | **完整版本** | `FreeV6 v0.5.7-beta.3` |
 | `src-tauri/tauri.conf.json` | 基础版本（数字） | `0.5.7` |
 | `src-tauri/Cargo.toml` | 同上 | `0.5.7` |
 | `src-tauri/Cargo.lock` | 同上 | `0.5.7` |
@@ -525,7 +530,7 @@ go run ./cmd/freev6-update-sign -verify -in version.json -sig version.json.sig
 | 5 | CI 门禁：Actions 固定 SHA、`cargo test` 接入、格式脚本、dependabot | 完成（R4） |
 | R6 | 设置保存写入时合并 + 设置写入串行化、适配器名统一、文案与兜底档位 | 完成（2026-11-29） |
 | R7 | `fsutil`/`backgroundjob` 单测、交接文档同步 | 完成（2026-11-29） |
-| R5 | 官网、`f6-core` 签名与 maxApp、协议补充、发正式版 | 待拍板 |
+| R5 | 官网 cleanUrls（已完成）、内核清单签名（客户端就绪，待 f6-core 出 `.sig`）、协议/隐私补系统级变更（v1.3/v1.4）、`v0.5.7-beta.3` 准备（未打 tag）、卸载清任务与缓存（已完成） | 部分完成，R5-6 延后 |
 | A2 | 内核清单/二进制签名（`f6-core` 仓库） | 待做，跨仓库 |
 
 文档索引：
