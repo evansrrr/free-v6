@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.25.x'
+          go-version-file: go.mod
       - name: Format check
         shell: bash
         run: test -z "$(gofmt -l cmd internal)"
@@ -32,11 +32,8 @@ jobs:
       # toolchain by module instead so it tracks the runner's Go version.
       - name: Staticcheck
         env:
-          # setup-go v7 (PR #9) forces GOTOOLCHAIN=local, but
-          # staticcheck@v0.8.2's go.mod declares go >= 1.26 — with "local"
-          # the downloaded module refuses to run (that is what made PR #9's
-          # go job red). "auto" restores the toolchain switching that this
-          # step was written against.
+          # setup-go v7 pins GOTOOLCHAIN=local. Keep auto here so a future
+          # staticcheck toolchain bump can switch without editing this workflow.
           GOTOOLCHAIN: auto
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
@@ -50,7 +47,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.25.x'
+          go-version-file: go.mod
       - run: go test -race ./internal/... ./cmd/freev6-helper
 
   rust:
@@ -87,7 +84,7 @@ jobs:
       # as tauri.conf.json).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.25.x'
+          go-version-file: go.mod
       - name: Build helper sidecar
         run: go build -o src-tauri/binaries/freev6-helper-x86_64-pc-windows-msvc.exe ./cmd/freev6-helper
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
