@@ -252,4 +252,16 @@ FunctionEnd
   ${If} $DeleteAppDataCheckboxState = 1
     RMDir /r /REBOOTOK "$INSTDIR"
   ${EndIf}
+
+  ; 系统级残留与「是否删除应用数据」无关，必须无条件清理：
+  ;  - `FreeV6 Autostart` 计划任务：不删就会在登录时尝试启动已卸载的 exe，
+  ;    任务计划程序里留下一条死任务；
+  ;  - %LOCALAPPDATA%\FreeV6 下的更新包是下载缓存（约 8MB），不是用户数据。
+  ; 任务本来就可能不存在（用户没开自启），失败一律忽略——清理失败不该让
+  ; 卸载流程报错中断。nsExec 不弹控制台窗口，避免卸载时闪一下黑框。
+  nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "FreeV6 Autostart" /F'
+  Pop $0
+  Delete "$LOCALAPPDATA\FreeV6\freev6-update-setup.exe"
+  Delete "$TEMP\freev6-update-setup.exe"
+  RMDir "$LOCALAPPDATA\FreeV6"
 !macroend
