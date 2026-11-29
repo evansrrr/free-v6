@@ -37,6 +37,11 @@ jobs:
           GOTOOLCHAIN: auto
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
+      # 可达漏洞扫描。工具版本固定（@latest 会在 runner 上漂移）；本仓库只有
+      # 两个直接依赖，扫描约 40s。发现问题直接失败，不产出带已知 CVE 的构建。
+      - name: Govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
   # The Windows-only network tests skip on Linux, but the handler and
   # CoreStore concurrency (the parts most likely to race) are platform-neutral.
   # Windows-latest can't run -race without a working C toolchain in PATH.
