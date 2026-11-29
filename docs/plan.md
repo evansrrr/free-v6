@@ -238,7 +238,7 @@
 | # | 改进点 | 说明 | 谁来做 | 状态（2026-11-29） |
 |---|---|---|---|---|
 | R5-1 | **官网 `cleanUrls` 修复**（P0） | 唯一 P0：所有子页面直链 404 空体；含协议/隐私/下载/说明 | 用户（官网仓库推送）；本仓库侧已改完 | **已完成**：三条路径实测 200 且有内容 |
-| R5-2 | A2 内核清单 Ed25519 签名（复用应用更新密钥） | 内核以管理员执行，信任模型必须与应用更新对齐 | 跨仓库协调 | **客户端就绪 + f6-core 发布链已加签名**：`core.yml` 在生成清单后签名（缺 secret 直接失败），`compat.json` maxApp → 0.5.7，已推送 `a2fa257`。`v0.3.0` 的 `core.json`/`core.json.sig`/`SHA256SUMS.txt` 已生成并用内置公钥验过，**待上传到 release**（当前 PAT 无 f6-core 写权限）。上传后把 `coreSignatureRequired` 改 true |
+| R5-2 | A2 内核清单 Ed25519 签名（复用应用更新密钥） | 内核以管理员执行，信任模型必须与应用更新对齐 | 跨仓库协调 | **已完成（2026-11-29）**：`core.yml` 发布链签名（缺 secret 失败）、`compat.json` maxApp → 0.5.7（`a2fa257`）；`core-v0.3.0` 已上传 `core.json` + `.sig` 并用内置公钥验签通过；客户端 `coreSignatureRequired = true`，缺签名即拒绝，新增默认严格模式守卫用例 |
 | R5-3 | 协议/隐私补「系统级变更」 | 同意的是「本地配置工具」，实际是系统级网络工具 | 用户审措辞 | **已完成**：协议 v1.3 §2.6（a–e），隐私 v1.4 §四.4 补出口探测；措辞沿用原文风格 |
 | R5-4 | 发 `v0.5.7-beta.3`（原计划正式版，按用户 2026-11-29 决定改为 beta.3） | 官方下载路径的用户拿不到批次 1–3 的全部修复 | 用户打 tag（约定：仅用户明确要求时） | **已准备**：`index.html` = v0.5.7-beta.3、CHANGELOG 改为 `[0.5.7-beta.3]`（安全/性能/变更/修复四段，风格与 beta.1/2 一致）。**未打 tag** |
 | R5-5 | 卸载体验：清计划任务与更新缓存 | 卸载后任务计划程序残留死任务；`%LOCALAPPDATA%` 留 8MB 安装包 | Agent | **已完成**：POSTUNINSTALL 无条件删 `FreeV6 Autostart` 与更新包（nsExec 静默，失败忽略）；被锁内核仍由 `/REBOOTOK` 兜底 |
@@ -293,6 +293,14 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
 | D8 | F2 的适配器匹配规则 | **精确 + `名字 <数字>` + `名字 (<数字>)`**，拒绝宽前缀（会误伤 `FreeV6TUN-old`） |
 
 ## 7. 工作日志（随做随记，最新在上）
+
+- **2026-11-29（R5-2 收尾：严格验签生效）**：用户手动上传了 `core-v0.3.0` 的
+  `core.json`（maxApp 0.5.7）与 `core.json.sig`，并给 f6-core 加了
+  `FREEV6_UPDATE_SIGNING_KEY`。我复核：直接下载两个资产 → `freev6-update-sign
+  -verify` **signature OK (key id 2026-11)**。随后把 `coreSignatureRequired`
+  改为 `true`，新增"默认必须严格"守卫用例。隔离实例（:39311）实测：
+  `/runtime/check` 返回 `latest=core-v0.3.0, available=true, maxApp=0.5.7`，
+  helper.log **没有** unsigned 提示；缓存清单同步到 maxApp 0.5.7。测试环境已清理。
 
 - **2026-11-29（R5-2 跨仓库落地）**：f6-core 仓库（`D:\Project WB\f6-core`）
   `core.yml` 的 release job 增加 `Sign core manifest`：生成 `core.json` 后立刻

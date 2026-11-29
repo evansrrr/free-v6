@@ -101,3 +101,11 @@ func TestCoreManifestMissingSignatureRespectsTheSwitch(t *testing.T) {
 		t.Fatalf("error should say the signature is missing, got %v", err)
 	}
 }
+
+// 默认配置必须是严格模式：f6-core 的发布链从 core-v0.3.0 起就带 core.json.sig，
+// 回退到过渡态会重新打开"镜像把 .sig 摘掉就绕过"的降级通道。
+func TestCoreManifestRequiresSignatureByDefault(t *testing.T) {
+	if !coreSignatureRequired {
+		t.Fatal("coreSignatureRequired must stay true now that f6-core publishes core.json.sig")
+	}
+}

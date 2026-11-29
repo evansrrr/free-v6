@@ -284,9 +284,9 @@ PUT /update/download {url, sha256}
 - 清单：`evansrrr/f6-core` release 里的 `core.json`（6h 缓存；也是同一批镜像前缀）。
 - **签名（R5-2）**：客户端会拉同目录的 `core.json.sig` 并用应用更新那把公钥验签
   （`appupdate.Verify`），顺序是**先验签后解析**。签名存在但校验失败 → 该线路直接
-  拒绝；签名缺失 → 由 `coreSignatureRequired`（当前 `false`）决定，过渡期只记一条
-  `mihomo: core manifest is unsigned`。f6-core 发布签名后把该常量改成 `true`，
-  缺失签名即拒绝——那一刻 A2 才真正生效。
+  拒绝；签名缺失 → 直接拒绝（`coreSignatureRequired` 自 2026-11-29 起为 `true`，
+  f6-core 的 `core-v0.3.0` 起每个 release 都带 `.sig`）。发布侧缺 secret 会直接
+  失败，不会产出未签名清单。
 - 版本比较后下载到 `runtime/cores/f6-core-<os>-<arch>-v3-<version>.exe`，保留上一版为
   回滚位；`MarkVerified` 只标记**本次实际启动成功**的版本，`Prune` 只清理不再需要的。
 - **未接入签名**（A2，见 §12）：内核清单/二进制目前只有 HTTPS + 哈希一致性，没有

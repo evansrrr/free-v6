@@ -211,12 +211,12 @@ func fetchManifestGroup(ctx context.Context, client *http.Client, urls []string)
 
 // coreSignatureRequired 决定"清单没有签名"是不是致命错误。
 //
-// 现在为 false：f6-core 还没有发布 core.json.sig，直接 fail-closed 会让所有
-// 客户端的内核更新与首次安装一起失效。等那边的签名上线后把这一行改成 true，
-// 缺失签名就按"不可信"拒绝——那一刻 A2 才真正生效。
+// 2026-11-29 起为 true：f6-core 的 core-v0.3.0 已带 core.json.sig，发布链也会
+// 给后续每个 release 签名（缺 secret 直接失败）。缺失签名现在按"不可信"拒绝，
+// 不留"镜像把 .sig 摘掉就绕过"的降级通道。
 //
-// 签名**存在**时永远校验：坏签名无论开关都必须拒绝。
-var coreSignatureRequired = false
+// 测试用它验证过渡语义，所以保留变量而不是常量。
+var coreSignatureRequired = true
 
 // verifyCoreManifest 可注入：测试用它断言"验签被调用、失败即拒绝"，
 // 不必为了可测性放宽内置公钥（生产路径仍然只有 appupdate.Verify）。

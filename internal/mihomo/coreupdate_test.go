@@ -48,6 +48,16 @@ func manifestJSON(t *testing.T, version, assetURL, sha string) []byte {
 	return data
 }
 
+// relaxCoreSignature 让"缓存/版本比较"这类与签名无关的用例跳过强制验签。
+// 签名本身的契约（有则必验、缺失即拒、坏签名拒绝）由
+// coreupdate_signature_test.go 在严格模式下单独覆盖。
+func relaxCoreSignature(t *testing.T) {
+	t.Helper()
+	original := coreSignatureRequired
+	coreSignatureRequired = false
+	t.Cleanup(func() { coreSignatureRequired = original })
+}
+
 func TestParseCoreManifest(t *testing.T) {
 	good := manifestJSON(t, "core-v0.2.0", "https://github.com/evansrrr/f6-core/releases/download/core-v0.2.0/core.zip", strings.Repeat("a", 64))
 	manifest, err := parseCoreManifest(good)
@@ -80,10 +90,16 @@ func TestFetchCoreManifestPrefersCacheOnFailure(t *testing.T) {
 	root := t.TempDir()
 	body := manifestJSON(t, "core-v0.2.0", "https://example.com/core.zip", strings.Repeat("b", 64))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 这些用例不针对签名：.sig 一律 404，逼客户端走"缺失"分支。
+		if strings.HasSuffix(r.URL.Path, ".sig") {
+			http.NotFound(w, r)
+			return
+		}
 		_, _ = w.Write(body)
 	}))
+	relaxCoreSignature(t)
 	original := coreManifestURLGroups
-	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL}} }
+	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL + "/core.json"}} }
 	t.Cleanup(func() { coreManifestURLGroups = original })
 
 	first, err := FetchCoreManifest(root, true)
@@ -112,11 +128,17 @@ func TestCheckCoreUpdateComparesVersions(t *testing.T) {
 	}
 	body := manifestJSON(t, "core-v0.2.0", "https://example.com/core.zip", strings.Repeat("c", 64))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 这些用例不针对签名：.sig 一律 404，逼客户端走"缺失"分支。
+		if strings.HasSuffix(r.URL.Path, ".sig") {
+			http.NotFound(w, r)
+			return
+		}
 		_, _ = w.Write(body)
 	}))
 	defer server.Close()
+	relaxCoreSignature(t)
 	original := coreManifestURLGroups
-	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL}} }
+	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL + "/core.json"}} }
 	t.Cleanup(func() { coreManifestURLGroups = original })
 
 	check, err := CheckCoreUpdate(root, true)
@@ -137,11 +159,17 @@ func TestCheckCoreUpdateSeesLegacyCoreAsOutdated(t *testing.T) {
 	writeFile(t, filepath.Join(root, "runtime", "mihomo-"+platformSuffix()+"-v3.exe"), "legacy")
 	body := manifestJSON(t, "core-v0.2.0", "https://example.com/core.zip", strings.Repeat("d", 64))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 这些用例不针对签名：.sig 一律 404，逼客户端走"缺失"分支。
+		if strings.HasSuffix(r.URL.Path, ".sig") {
+			http.NotFound(w, r)
+			return
+		}
 		_, _ = w.Write(body)
 	}))
 	defer server.Close()
+	relaxCoreSignature(t)
 	original := coreManifestURLGroups
-	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL}} }
+	coreManifestURLGroups = func() [][]string { return [][]string{{server.URL + "/core.json"}} }
 	t.Cleanup(func() { coreManifestURLGroups = original })
 
 	check, err := CheckCoreUpdate(root, true)
