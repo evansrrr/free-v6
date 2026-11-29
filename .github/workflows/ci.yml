@@ -31,7 +31,7 @@ jobs:
         # （Go 报 `.out [setup failed]`），bash 不会；Format check 本来就用 bash。
         shell: bash
         run: go test -count=1 -coverprofile=coverage.out ./...
-      # 覆盖率下限只防跌不追高：当前约 63.7%，留 3-4 个点的余量给正常增删。
+      # 覆盖率下限只防跌不追高：CI 实测 64.8%（本地非管理员略低），留 4 个点余量。
       - name: Coverage floor
         shell: bash
         run: |

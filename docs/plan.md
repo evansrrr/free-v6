@@ -361,7 +361,7 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
   持续进展不误杀、停止幂等、外部取消），**0% → 100%**。删除 6 个不可达函数后
   `deadcode -test` 输出为空。API 层 8 类英文错误改中文，401/403 补 `code`，
   前端改用 `error.code` 判别（不再匹配英文串）。CI 的 go job 一次跑出
-  `coverage.out`，新增 **60% 覆盖率下限**（当前 63.7%）。验证：go test/vet/
+  `coverage.out`，新增 **60% 覆盖率下限**（CI 实测 64.8%）。验证：go test/vet/
   staticcheck 全绿、node 66/66、check-fmt 129 文件、cargo check 通过。
 
 - **2026-11-29（R8+R9）**：R8：`go.mod` → `go 1.26.11`（CI 的 `go-version-file`
