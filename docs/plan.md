@@ -181,7 +181,7 @@
 
 **R3 验收**：新增单测（见 R4-5 的 a/b/d/g 四项先行）；真机矩阵记录表；boot-measure p50 不劣化 >10ms。
 
-### R4 · 工程批（吸收原计划批次 4/5；状态：待批准，可穿插）
+### R4 · 工程批（吸收原计划批次 4/5；状态：已完成 2026-11-29）
 
 | # | 改进点 | 原因 | 兼容性 | 风险 | 性价比 |
 |---|---|---|---|---|---|
@@ -217,7 +217,24 @@
 
 ## 7. 工作日志（随做随记，最新在上）
 
-- **2026-11-29（R3-12 真机矩阵）**：用户新构建（含 R2+R3）实装 `D:\app\FreeV6` 后逐项实测：
+- **2026-11-29（R4 工程批）**：R4-1..R4-6 全部落地。R4-1：rust job 接入 cargo test
+  （FREEV6_TEST_MANIFEST=1，旧注释的 740 不可跑前提已被 build.rs 逃逸门推翻）；
+  8 个 action 全部固定 SHA（API 解析当前版本）+ dependabot 三生态；CRLF 免疫
+  格式脚本 scripts/check-fmt.ps1 + 工作树归一化（49 文件假脏根治）。R4-4：更新
+  失败不动指针（下载/自检两路径）、WithSessionLock 超时——实测抓到 x/sys
+  CreateMutex 对已存在互斥量报错致**跨进程锁从未生效**的生产 bug 并修复；回滚
+  拒 Bad / 停止失败不清路由确认已有覆盖。R4-6：前台回切刷新节流 500ms。R4-5：
+  AGENTS/SECURITY/CONTRIBUTING 三文档；E5 internal/mirrors 单源（transport
+  白名单曾与 update 前缀差一台主机）；E6 -short 快速循环 37s→5s。R4-3：
+  internal/fsutil（三处原子写合一，CLI 的 warp.json 改原子写）、
+  internal/backgroundjob（两台下载状态机骨架合一）、startProxy 五阶段拆分
+  （错误形状逐字节不变，chain/shutdown 测试护航）、Rust lib.rs 纯函数迁出
+  （token/本地时间戳/setup 路径，测试随迁）。R4-2 三阶段：lib/api-client.js
+  （token/回落/超时/401，会话状态私有化）、lib/update-decision.js（更新决策）、
+  lib/settings-decisions.js（内核行决策）+ 21 个行为测试，app.js 减重并保
+  DOM 写回。验证：go test 全量 ✓、vet/staticcheck ✓、node 59/59 ✓、cargo 9/9
+  ✓、浏览器冒烟（三模块加载 + 设置页离线渲染）✓。每阶段独立提交并推送，CI
+  逐段验证。- **2026-11-29（R3-12 真机矩阵）**：用户新构建（含 R2+R3）实装 `D:\app\FreeV6` 后逐项实测：
   M0 安装 ✓（无写文件错误）、M1 启动 ×2 ✓（出口探测通过，无降级日志）、M2 停止 ×2 ✓
   （adapter gone=true、零残留路由）、M4a 强杀 f6-core 自愈 ✓、M4b 强杀 helper → 组件异常
   弹窗 + 日志文件夹按钮 ✓、M6 注入假内核 v0.9.9 → 自动回滚 v0.3.0 重试成功 + badSince/

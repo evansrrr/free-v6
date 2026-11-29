@@ -34,6 +34,24 @@
 
 ### 变更
 
+- **R4 工程批**：CI 补全——rust job 新增 `cargo test --locked`
+  （`FREEV6_TEST_MANIFEST=1`，build.rs 把测试二进制清单换成 asInvoker，非提权
+  runner 可跑）；全部 GitHub Actions 固定到完整 commit SHA（悬浮 tag 供应链面
+  收口），新增 dependabot（actions/gomod/cargo，周更）；`scripts/check-fmt.ps1`
+  格式门禁与 CI 同语义（对归一化内容跑 gofmt，旧检出的 CRLF 假脏不再让本地
+  门禁失效，工作树已归一化为 LF）。测试补齐四条生命周期承诺：更新流水线失败
+  不动指针（下载/自检两条路径）、WithSessionLock 超时返回可读错误——顺带修掉
+  x/sys CreateMutex 对已存在互斥量报错导致**跨进程会话锁从未真正生效**的隐患；
+  回滚拒 Bad 与停止失败不清路由已有覆盖确认。`internal/fsutil`（原子写）与
+  `internal/backgroundjob`（后台下载状态机骨架）两处共用实现落地，CLI 的
+  warp.json 写入改原子写；startProxy 拆成五个阶段函数（错误形状不变）；Rust
+  侧纯函数（token/本地时间戳/setup 路径）迁入 `src/lib.rs` 可独立测试。
+  前端拆分三阶段：`lib/api-client.js`（token/端口回落/超时/401 重试，会话
+  状态私有化）、`lib/update-decision.js`（更新决策纯函数）、
+  `lib/settings-decisions.js`（内核行渲染决策）各配行为测试（新增 21 个用例）。
+  visibilitychange 前台回切刷新节流到 500ms 一次。AGENTS.md / SECURITY.md /
+  CONTRIBUTING.md 三份协作文档；镜像清单单一来源 `internal/mirrors`（E5）；
+  `go test -short ./internal/mihomo` 快速循环 37s→5s（E6）。
 - **R3 稳定批**（内核链路/生命周期）：内核下载总预算按清单包大小与最低吞吐动态计算
   （校园网 250KB/s 下也能装完 38MB），单镜像新增 128KB/s 最低平均吞吐闸，
   60s 硬上限改为 10 分钟兑底安全网；动笔前预检磁盘剩余空间，ENOSPC/截断
