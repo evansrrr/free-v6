@@ -25,7 +25,19 @@ jobs:
       - name: Format check
         shell: bash
         run: test -z "$(gofmt -l cmd internal)"
-      - run: go test ./...
+      # 一次跑完顺带出覆盖率：再加一次 `go test` 只为统计会白花 45s。
+      - name: Run go test
+        run: go test -count=1 -coverprofile=coverage.out ./...
+      # 覆盖率下限只防跌不追高：当前约 63.7%，留 3-4 个点的余量给正常增删。
+      - name: Coverage floor
+        shell: bash
+        run: |
+          total=$(go tool cover -func=coverage.out | tail -1 | awk '{print $3}' | tr -d '%')
+          echo "total coverage: ${total}%"
+          if awk "BEGIN { exit !(${total} < 60) }"; then
+            echo "::error::total coverage ${total}% is below the 60% floor"
+            exit 1
+          fi
       - run: go vet ./...
       # The staticcheck-action bundles an old x/tools that no longer compiles
       # against current Go ("invalid array length -delta * delta"); pin the
