@@ -98,18 +98,10 @@ const state = {
 // a mixed build left by a failed in-place update (new shell/UI but an old
 // helper still on 13335). The shell passes the same per-launch token to
 // whichever helper it spawns, so retrying on 13335 stays authenticated.
-const DEFAULT_API_BASE = 'http://127.0.0.1:13335/api/v1';
-let apiBase = null;
-
-async function loadApiBase() {
-  if (!Host.isAvailable()) return null;
-  try {
-    const port = await Host.invoke('get_helper_port');
-    return typeof port === 'number' && port > 0 ? `http://127.0.0.1:${port}/api/v1` : null;
-  } catch (_) {
-    return null;
-  }
-}
+// 本地 API 客户端（lib/api-client.js，R4-2 阶段一）：每启动随机的 bearer
+// token、保留端口回落 13335、分档超时与 401 重试都收进模块内部；app.js
+// 只调 api()，token/base 的会话状态不再出现在这里。
+const { api } = globalThis.FreeV6ApiClient;
 const MAX_LOG = 100;
 const TRAFFIC_POINTS = 60;
 
@@ -171,121 +163,6 @@ function controllerHeaders(extra = {}) {
   return state.controllerSecret
     ? { Authorization: `Bearer ${state.controllerSecret}`, ...extra }
     : extra;
-}
-
-// Per-launch bearer token for the helper API, obtained from the Tauri shell
-// (get_api_token). Outside the webview there is no way to obtain it — the UI
-// then 401s and falls back to the existing "helper offline" handling.
-let apiToken = null;
-
-async function loadApiToken() {
-  if (!Host.isAvailable()) return null;
-  try {
-    const token = await Host.invoke('get_api_token');
-    return typeof token === 'string' && token ? token : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-// 表在 lib/api-timeouts.js（纯函数，node:test 覆盖）。取不到就退到 15s：
-// 宁可保守，也不要让一个加载顺序问题把超时变成"永远"。
-const DEFAULT_API_TIMEOUT_MS = 15000;
-
-function apiTimeoutMs(path) {
-  const table = globalThis.FreeV6ApiTimeouts;
-  if (table && typeof table.timeoutFor === 'function') return table.timeoutFor(path);
-  // 表没加载成功（脚本被删/缓存错乱）：至少别让 start/stop 退回默认值——
-  // 那会让一次正常的长启动被判成超时。
-  return /^\/proxy\/(?:start|stop)\b/.test(String(path || '')) ? 180000 : DEFAULT_API_TIMEOUT_MS;
-}
-
-function apiTimeoutError(path, timeoutMs) {
-  const error = new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）: ${path}`);
-  error.code = 'timeout';
-  return error;
-}
-
-async function api(path, options = {}) {
-  if (apiToken === null) apiToken = await loadApiToken();
-  if (apiBase === null) apiBase = (await loadApiBase()) || DEFAULT_API_BASE;
-
-  // 每个请求自带截止时间：helper 挂死时调用方不能永远等下去（/status 轮询会
-  // 一直排队，节点列表会停在旧数据上）。fetch 与其后的 body 读取共用这个
-  // signal，所以超时不会只截断连接、留下一个永远读不完的响应。
-  const timeoutMs = apiTimeoutMs(path);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const doFetch = (base, token) =>
-    fetch(`${base}${path}`, {
-      ...options,
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(options.headers || {}),
-      },
-    });
-  try {
-    let response;
-    try {
-      response = await doFetch(apiBase, apiToken);
-    } catch (err) {
-      // 超时不是"端口不对"。回落 13335 会让等待翻倍，而且 13335 上的旧 helper
-      // 也不会更快——只对连接失败回落。
-      if (err && err.name === 'AbortError') throw apiTimeoutError(path, timeoutMs);
-      // A dead reserved port means either a not-yet-up helper or a mixed build:
-      // the shell dials a random port but the un-replaced old helper still sits
-      // on 13335. Retry once on the legacy port and remember it for this session
-      // so every later request (status polling, start/stop) reaches the helper.
-      // Both helpers read FREEV6_API_TOKEN from the shell, so the token still
-      // matches — no need to reload it here.
-      const legacy = DEFAULT_API_BASE;
-      if (apiBase !== legacy) {
-        try {
-          response = await doFetch(legacy, apiToken);
-          apiBase = legacy;
-        } catch (_) {
-          throw err; // original error: the reserved port is the expected one
-        }
-      } else {
-        throw err;
-      }
-    }
-    // 401 → the token may be stale (shell reloaded) or was never fetched
-    // (invoke raced startup): re-load once and retry once, never loop.
-    if (response.status === 401) {
-      const fresh = await loadApiToken();
-      if (fresh && fresh !== apiToken) {
-        apiToken = fresh;
-        response = await doFetch(apiBase, apiToken);
-      }
-    }
-    // 204/空体不是错误，但也不能让 JSON.parse 的报错盖住状态码。
-    let payload = {};
-    if (response.status !== 204) {
-      try {
-        payload = await response.json();
-      } catch (err) {
-        if (err && err.name === 'AbortError') throw apiTimeoutError(path, timeoutMs);
-        const parseError = new Error(response.ok ? '响应格式错误' : `HTTP ${response.status}`);
-        if (response.ok) parseError.code = 'bad-json';
-        throw parseError;
-      }
-    }
-    if (!response.ok) {
-      const error = new Error(payload.error || `HTTP ${response.status}`);
-      // 机器可读错误码（如 port-conflict）随错误对象上抛，上层据此给精准提示
-      error.code = payload.code;
-      // 英文原文（port-conflict / warp-register 等）单独放 detail，
-      // 日志里中文 + 原文各一句。
-      error.detail = payload.detail;
-      throw error;
-    }
-    return payload;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 // 停止免流。快照损坏/读不出来时 helper 仍会成功停止、只跳过网络状态还原
