@@ -260,7 +260,7 @@ func main() {
 
 func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	pidPath := filepath.Join(h.root, "state", "mihomo.pid")
@@ -322,7 +322,7 @@ func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 
 func (h *helper) runtime(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	core, err := mihomo.NewCoreStore(h.root).Active()
@@ -346,7 +346,7 @@ func (h *helper) runtime(writer http.ResponseWriter, request *http.Request) {
 // 网络失败不是致命错误：前端据此决定是否提示，不阻塞启动。
 func (h *helper) runtimeCheck(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	check, err := mihomo.CheckCoreUpdate(h.root, request.URL.Query().Get("force") == "1")
@@ -387,7 +387,7 @@ var runtimeDownloadRun = runtimeDownloadRunState{}
 // GET /api/v1/runtime/download/progress 获取（与更新下载同一套模式）。
 func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	// body 可选：{"force": true} 表示重装当前版本（修复损坏的内核）。
@@ -502,7 +502,7 @@ func coreDownloadBudget(manifest mihomo.CoreManifest) time.Duration {
 // runtimeDownloadProgress 供前端在下载期间每 300ms 轮询一次。
 func (h *helper) runtimeDownloadProgress(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	var path, version, previous, warning, sha256Hex string
@@ -532,7 +532,7 @@ func (h *helper) runtimeDownloadProgress(writer http.ResponseWriter, request *ht
 // (if any) is untouched — the frontend warns the user to stop first.
 func (h *helper) resetSettings(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	// 开机自启开着时撤销任务调度：先做有副作用的操作，失败则 500，
@@ -591,15 +591,15 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
-				writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+				writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体过大"})
 				return
 			}
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 			return
 		}
 		var current settings
 		if err := json.Unmarshal(body, &current); err != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 			return
 		}
 		if current.Mode == "" {
@@ -713,7 +713,7 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		}
 		writeJSON(writer, http.StatusOK, current)
 	default:
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 	}
 }
 
@@ -752,14 +752,14 @@ func (h *helper) clearLeftoverTunRoutes(reason string) int {
 
 func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	// Decode and normalize before taking the proxy lock: a slow or oversized
 	// body must never hold the start/stop mutex (start/stop takes minutes).
 	var input proxyRequest
 	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 16<<10)).Decode(&input); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 		return
 	}
 	if input.Mode == "" {
@@ -1392,7 +1392,7 @@ func recoverWinRTHotspot(originalProfile string) error {
 
 func (h *helper) stopProxy(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	h.mu.Lock()
@@ -1425,12 +1425,12 @@ func (h *helper) stopProxy(writer http.ResponseWriter, request *http.Request) {
 
 func (h *helper) registerWarp(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	var input registerRequest
 	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 4<<10)).Decode(&input); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 		return
 	}
 	if strings.TrimSpace(input.Name) == "" {

@@ -26,7 +26,10 @@ func requireAuth(token string, next http.Handler) http.Handler {
 		presented := bearerToken(request.Header.Get("Authorization"))
 		if token == "" || presented == "" ||
 			subtle.ConstantTimeCompare([]byte(token), []byte(presented)) != 1 {
-			writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeJSON(writer, http.StatusUnauthorized, map[string]string{
+				"error": "鉴权失败：本地服务令牌无效（可能有另一个 FreeV6 实例占用了端口）",
+				"code":  "unauthorized",
+			})
 			return
 		}
 		next.ServeHTTP(writer, request)
@@ -53,7 +56,10 @@ func bearerToken(header string) string {
 func guardLocalOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if !allowedHost(request.Host) || !allowedOrigin(request.Header.Get("Origin")) {
-			writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			writeJSON(writer, http.StatusForbidden, map[string]string{
+				"error": "请求来源不被允许",
+				"code":  "forbidden",
+			})
 			return
 		}
 		next.ServeHTTP(writer, request)

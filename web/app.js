@@ -2102,9 +2102,9 @@ async function refreshBackendState() {
     updateSettingsUI();
     // 401 不是"helper 没起来"，而是端口上活着另一个 token 不同的 helper
     // （重复启动/上次遗留的进程，多见于固定端口的老版本壳）。
-    if (error.message === 'unauthorized') {
+    if (error.code === 'unauthorized' || error.message === 'unauthorized') {
       addLog(
-        'helper 不可用: unauthorized（端口被另一个 freev6 实例或遗留的 freev6-helper.exe 占用，请在任务管理器结束后重开）',
+        'helper 不可用：本地服务令牌不匹配（端口被另一个 FreeV6 实例或遗留的 freev6-helper.exe 占用，请在任务管理器结束后重开）',
         true,
       );
     } else {

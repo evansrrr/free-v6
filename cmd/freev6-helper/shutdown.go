@@ -122,13 +122,13 @@ func (h *helper) logStopResult(result lifecycle.Result) {
 // 会回落到 /proxy/stop。
 func (h *helper) shutdown(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	if !h.lockWithin(shutdownLockBudget) {
 		writeJSON(writer, http.StatusConflict, map[string]string{
 			"code":  "proxy-busy",
-			"error": "a start/stop is still running",
+			"error": "启动或停止正在进行，请稍后再试",
 		})
 		return
 	}

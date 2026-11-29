@@ -258,12 +258,12 @@ type updateDownloadRequest struct {
 // GET /api/v1/update/progress while this request returns immediately.
 func (h *helper) updateDownload(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPut {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	var input updateDownloadRequest
 	if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 		return
 	}
 	// 入参本身能判的错误同步返回。旧实现先回 200、再在后台 goroutine 里失败，
@@ -279,7 +279,7 @@ func (h *helper) updateDownload(writer http.ResponseWriter, request *http.Reques
 	dest := updateSetupDest()
 
 	if !updateRun.job.Begin() {
-		writeJSON(writer, http.StatusConflict, map[string]string{"error": "a download is already running"})
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "已有下载在进行，请稍候"})
 		return
 	}
 	updateRun.job.WithLock(func() { updateRun.path = "" })
@@ -316,7 +316,7 @@ func (h *helper) updateDownload(writer http.ResponseWriter, request *http.Reques
 // updateProgress is polled by the frontend every 300ms during a download.
 func (h *helper) updateProgress(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	var path string
@@ -667,7 +667,7 @@ var verifyUpdateSource = func(rawURL, sha string) error {
 //	(offline / private repo / mirror down — never an error, never blocking).
 func (h *helper) updateLatest(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	client := &http.Client{Timeout: updateManifestFetchTimeout}

@@ -76,7 +76,7 @@ func (h *helper) cloudConfig(writer http.ResponseWriter, request *http.Request) 
 	case http.MethodDelete:
 		h.cloudClear(writer)
 	default:
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 	}
 }
 
@@ -137,7 +137,7 @@ func (h *helper) cloudImport(writer http.ResponseWriter, request *http.Request) 
 	}
 	body, err := io.ReadAll(io.LimitReader(request.Body, maxCloudProfileBytes+1))
 	if err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体读取失败"})
 		return
 	}
 	if len(body) > maxCloudProfileBytes {
@@ -150,7 +150,7 @@ func (h *helper) cloudImport(writer http.ResponseWriter, request *http.Request) 
 		PortalHost string `json:"portalHost"`
 	}
 	if err := json.Unmarshal(body, &input); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 		return
 	}
 	stored, loadErr := h.loadSettings()

@@ -47,7 +47,7 @@ func run(args []string) error {
 	case "status":
 		return statusMihomo(args[1:])
 	default:
-		return fmt.Errorf("unknown command %q", args[0])
+		return fmt.Errorf("未知命令 %q（用 freev6 help 查看用法）", args[0])
 	}
 }
 
@@ -127,7 +127,7 @@ func startMihomo(args []string) error {
 			return err
 		}
 		if !isAdmin {
-			return fmt.Errorf("administrator privileges are required to start mihomo TUN")
+			return fmt.Errorf("启动 TUN 需要管理员权限：请以管理员身份重新运行")
 		}
 	}
 	statePathValue := resolveRootPath(*rootPath, *statePath)
@@ -288,7 +288,7 @@ func readDevice(path string) (warp.Device, error) {
 
 func writeJSON(path string, value any) error {
 	if path == "" {
-		return errors.New("state path is empty")
+		return errors.New("state 路径为空")
 	}
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {

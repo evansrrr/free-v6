@@ -340,7 +340,7 @@ func (h *helper) stoppedRecently(window time.Duration) bool {
 // 条件不满足时仍回 200 + error（这是「网络不具备条件」，不是接口错误）。
 func (h *helper) ipv6Probe(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	cleanupStarted := time.Now()

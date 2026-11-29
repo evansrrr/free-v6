@@ -257,7 +257,7 @@ func hslToHex(h, s, l float64) string {
 // Windows accent color as fallback. GET /api/v1/appearance
 func (h *helper) appearance(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	accent, accentErr := accentColor()

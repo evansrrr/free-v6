@@ -337,7 +337,7 @@ func fetchNoticePayload(now time.Time) (noticePayload, error, bool) {
 
 func (h *helper) notice(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
 	now := time.Now()
