@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/yourname/freev6/internal/appupdate"
 	"github.com/yourname/freev6/internal/mirrors"
 )
 
@@ -208,6 +209,58 @@ func fetchManifestGroup(ctx context.Context, client *http.Client, urls []string)
 	return CoreManifest{}, errors.New(strings.Join(failures, "; "))
 }
 
+// coreSignatureRequired 决定"清单没有签名"是不是致命错误。
+//
+// 现在为 false：f6-core 还没有发布 core.json.sig，直接 fail-closed 会让所有
+// 客户端的内核更新与首次安装一起失效。等那边的签名上线后把这一行改成 true，
+// 缺失签名就按"不可信"拒绝——那一刻 A2 才真正生效。
+//
+// 签名**存在**时永远校验：坏签名无论开关都必须拒绝。
+var coreSignatureRequired = false
+
+// verifyCoreManifest 可注入：测试用它断言"验签被调用、失败即拒绝"，
+// 不必为了可测性放宽内置公钥（生产路径仍然只有 appupdate.Verify）。
+var verifyCoreManifest = appupdate.Verify
+
+// coreUnsignedNotice 让"清单未签名"每个进程只提醒一次。
+var coreUnsignedNotice sync.Once
+
+// verifyCoreManifestResponse 拉同目录的 core.json.sig 并验签。
+//
+// 内核以管理员权限执行，清单必须和二进制同源可信：镜像能同时改清单和包，
+// 只比 sha256 等于没有防线。签名缺失时的处理见 coreSignatureRequired。
+func verifyCoreManifestResponse(ctx context.Context, client *http.Client, source string, manifest []byte) error {
+	envelope, err := fetchCoreSignature(ctx, client, source+".sig")
+	if err != nil {
+		if coreSignatureRequired {
+			return fmt.Errorf("内核清单缺少签名: %w", err)
+		}
+		coreUnsignedNotice.Do(func() {
+			fmt.Fprintf(ProcessLog, "mihomo: core manifest is unsigned (%v); A2 signature not published yet\n", err)
+		})
+		return nil
+	}
+	return verifyCoreManifest(manifest, envelope)
+}
+
+func fetchCoreSignature(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("User-Agent", "freev6")
+	request.Header.Set("Cache-Control", "no-cache")
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %s", response.Status)
+	}
+	return io.ReadAll(io.LimitReader(response.Body, 4<<10))
+}
+
 // fetchOneManifest 拉取并解析单个清单地址。
 func fetchOneManifest(ctx context.Context, client *http.Client, source string) (CoreManifest, error) {
 	// Cache-bust：镜像的边缘缓存可能把旧的 latest 钉住。
@@ -228,6 +281,10 @@ func fetchOneManifest(ctx context.Context, client *http.Client, source string) (
 	}
 	if response.StatusCode != http.StatusOK {
 		return CoreManifest{}, fmt.Errorf("%s: HTTP %s", hostOf(source), response.Status)
+	}
+	// 先验签后解析：未签名的字节不能先参与任何解析逻辑。
+	if err := verifyCoreManifestResponse(ctx, client, source, data); err != nil {
+		return CoreManifest{}, fmt.Errorf("%s: %w", hostOf(source), err)
 	}
 	manifest, parseErr := parseCoreManifest(data)
 	if parseErr != nil {
