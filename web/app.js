@@ -1078,6 +1078,9 @@ function guideForced() {
 
 /* ── Update (GitHub release check + in-app install) ──────────── */
 
+// UpdateDecision 是 lib/update-decision.js（阶段二拆出的纯决策核心）。
+const UpdateDecision = globalThis.FreeV6UpdateDecision;
+
 const UPDATE_OWNER_REPO = 'evansrrr/free-v6';
 const SKIP_VERSION_KEY = 'freev6-skip-version';
 
@@ -1131,30 +1134,17 @@ async function checkForUpdate(autoOpen = true) {
       renderUpdateBadge();
       return null;
     }
-    const current = currentAppVersion();
-    const candidates = [];
-    if (res.version) candidates.push({ version: String(res.version).trim(), source: res });
-    if (preview && res.beta?.version) candidates.push({ version: String(res.beta.version).trim(), source: res.beta });
-    // 正式版构建永不采纳预发布：即使某天 latest 指到了 beta 也不升级。
-    const usable = candidates.filter((item) => preview || !/-/.test(item.version));
-    const best = usable.reduce((acc, item) => (
-      !acc || cmpVersion(item.version, acc.version) > 0 ? item : acc
-    ), null);
-    const remote = best ? best.version : '';
-    if (!best || !/^\d+\.\d+\.\d+/.test(remote) || !current || cmpVersion(remote, current) <= 0) {
+    // 决策核心在 lib/update-decision.js（纯函数，node:test 覆盖）：通道
+    // 候选筛选、semver 比较、哈希形状校验与 Release 页链接都在那里。
+    const info = UpdateDecision.decide({ payload: res, currentVersion: currentAppVersion(), preview, ownerRepo: UPDATE_OWNER_REPO });
+    if (!info) {
       state.updateInfo = null;
       renderUpdateBadge();
       return null;
     }
-    state.updateInfo = {
-      version: remote,
-      url: best.source.download,
-      sha: /^[0-9a-f]{64}$/i.test(best.source.sha256 || '') ? best.source.sha256 : '',
-      notes: best.source.notes || '',
-      htmlUrl: `https://github.com/${UPDATE_OWNER_REPO}/releases/tag/${encodeURIComponent(best.source.tag || `v${remote}`)}`,
-    };
+    state.updateInfo = info;
     renderUpdateBadge();
-    if (autoOpen && localStorage.getItem(SKIP_VERSION_KEY) !== remote) openUpdateDialog();
+    if (autoOpen && localStorage.getItem(SKIP_VERSION_KEY) !== info.version) openUpdateDialog();
     return state.updateInfo;
   } catch (err) {
     // 手动检查（autoOpen=false）要把失败说清楚，不能误报“已是最新”。
@@ -2951,6 +2941,9 @@ function renderCidrs() {
   });
 }
 
+// SettingsDecisions 是 lib/settings-decisions.js（阶段三拆出的纯决策核心）。
+const SettingsDecisions = globalThis.FreeV6SettingsDecisions;
+
 function updateSettingsUI() {
   // Mode segmented chips (md-filter-chip)
   $$('#settingsModeGroup .setting-seg').forEach(seg => {
@@ -2982,47 +2975,42 @@ function updateSettingsUI() {
   // download button when the core was not detected, '--' while unknown
   const pill = $('#runtimePill');
   const dlBtn = $('#downloadCore');
-  const checked = state.helperOnline && state.runtimeChecked;
+  // 决策核心在 lib/settings-decisions.js（阶段三拆出的纯函数，node:test
+  // 覆盖）：pill 显隐与文案、按钮显隐与标签、兼容区间拦截分类都在那里；
+  // 这里只做 DOM 写回与一次性日志。
+  const row = SettingsDecisions.decideCoreRow({
+    helperOnline: state.helperOnline,
+    runtimeChecked: state.runtimeChecked,
+    runtimePresent: state.runtimePresent,
+    runtimeVersion: state.runtimeVersion,
+    coreUpdate: state.coreUpdate,
+    appVersion: currentAppVersion(),
+  });
   const update = state.coreUpdate;
-  const hasUpdate = Boolean(update);
-  // 内核和客户端是成对发布的：内核可能要求更新的客户端（砍了协议、换了 TUN
-  // 栈），也可能只验证到某个客户端版本为止。落在区间外都不提示更新。
-  const appVersion = currentAppVersion() || '0.0.0';
-  const tooOld = Boolean(update?.minApp) && cmpVersion(appVersion, update.minApp) < 0;
-  const tooNew = Boolean(update?.maxApp) && cmpVersion(appVersion, update.maxApp) > 0;
-  const blockedByApp = Boolean(update) && (tooOld || tooNew);
   // R3-2：被抑制的更新只提醒一次；更新按钮仍可用（手动强制重试）。
   if (update?.suppressed && !state.coreUpdateSuppressedLogged) {
     state.coreUpdateSuppressedLogged = true;
     const when = update.suppressedSince ? new Date(update.suppressedSince).toLocaleString() : '此前';
     addLog(`内核 ${update.latest} 曾在本机启动失败（${when}${update.suppressedReason ? `：${update.suppressedReason}` : ''}），已暂停自动更新；点「更新」可强制重试`, true);
   }
-  if (blockedByApp && !state.coreUpdateBlockedLogged) {
+  if (row.blockedByApp && !state.coreUpdateBlockedLogged) {
     state.coreUpdateBlockedLogged = true;
     // tooOld 是可操作错误（去更新客户端）；tooNew 只是“暂不提示”——客户端比内核
     // 验证范围还新时，把话说成“请更新客户端”语义正好颠倒，且不该用错误级别。
-    addLog(tooOld
-      ? `新内核需要 FreeV6 ${update.minApp} 或更高版本，请先更新软件`
-      : `客户端版本已超出内核 ${update.latest} 的验证范围（验证至 FreeV6 ${update.maxApp}），暂不提示该内核更新`, tooOld);
+    addLog(row.blockedLog.message, row.blockedLog.isError);
   }
   if (pill) {
-    if (checked && !state.runtimePresent) {
-      pill.hidden = true;
-    } else {
-      pill.hidden = false;
-      // 装上之后 pill 显示内核版本，比"已安装"信息量大得多；被抑制时
-      // 附加标记，让"为什么一直不提示更新"有处可查。
-      pill.textContent = checked ? (state.runtimeVersion || '已安装') : '--';
-      pill.className = checked ? 'setting-pill ready' : 'setting-pill';
-      if (update?.suppressed) pill.textContent += ' · 曾启动失败';
+    pill.hidden = !row.pillVisible;
+    if (row.pillVisible) {
+      pill.textContent = row.pillText;
+      pill.className = row.pillReady ? 'setting-pill ready' : 'setting-pill';
     }
   }
   if (dlBtn) {
-    const showButton = checked && (!state.runtimePresent || (hasUpdate && !blockedByApp));
-    dlBtn.hidden = !showButton;
+    dlBtn.hidden = !row.showButton;
     if (!dlBtn.hidden) {
       dlBtn.disabled = false;
-      dlBtn.textContent = state.runtimePresent ? '更新' : '下载';
+      dlBtn.textContent = row.buttonLabel;
     }
   }
 
