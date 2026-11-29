@@ -152,3 +152,16 @@ test('resetSession drops the session token/base so the next call re-resolves', a
   await client.api('/status');
   assert.deepEqual(seen, ['Bearer tok-1', 'Bearer tok-2']);
 });
+
+// R6-4：超时表加载失败时的兜底必须覆盖真实的最长接口。以前是 180s，
+// 而表里的 start 档已到 425s——一次正常的长启动会被兜底误判超时。
+test('the fallback tier still covers a long start when the table is missing', () => {
+  const saved = globalThis.FreeV6ApiTimeouts;
+  delete globalThis.FreeV6ApiTimeouts;
+  const client = loadClient();
+  assert.equal(client.apiTimeoutMs('/proxy/start'), 425000);
+  assert.equal(client.apiTimeoutMs('/proxy/stop'), 425000);
+  assert.equal(client.apiTimeoutMs('/status'), 15000);
+  if (saved === undefined) delete globalThis.FreeV6ApiTimeouts;
+  else globalThis.FreeV6ApiTimeouts = saved;
+});

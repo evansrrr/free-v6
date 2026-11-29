@@ -56,8 +56,9 @@
     const table = root.FreeV6ApiTimeouts;
     if (table && typeof table.timeoutFor === 'function') return table.timeoutFor(path);
     // 表没加载成功（脚本被删/缓存错乱）：至少别让 start/stop 退回默认值——
-    // 那会让一次正常的长启动被判成超时。
-    return /^\/proxy\/(?:start|stop)\b/.test(String(path || '')) ? 180000 : DEFAULT_API_TIMEOUT_MS;
+    // 那会让一次正常的长启动被判成超时。425s 与 lib/api-timeouts.js 的
+    // start 档一致（含启动后的出口探测），改档位时两处一起改。
+    return /^\/proxy\/(?:start|stop)\b/.test(String(path || '')) ? 425000 : DEFAULT_API_TIMEOUT_MS;
   }
 
   function apiTimeoutError(path, timeoutMs) {
