@@ -1045,8 +1045,9 @@ fn append_helper_log(path: &std::path::Path, line: &str) {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > MAX_LOG_BYTES {
             if let Ok(body) = std::fs::read(path) {
+                // R9-2：按行/UTF-8 边界截断，别让首行变成乱码。
                 let keep = (body.len() / 2).max(1);
-                let _ = std::fs::write(path, &body[body.len() - keep..]);
+                let _ = std::fs::write(path, freev6_desktop::log_tail(&body, keep));
             }
         }
     }

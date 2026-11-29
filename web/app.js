@@ -102,6 +102,9 @@ const state = {
 // token、保留端口回落 13335、分档超时与 401 重试都收进模块内部；app.js
 // 只调 api()，token/base 的会话状态不再出现在这里。
 const { api } = globalThis.FreeV6ApiClient;
+// 状态轮询的单飞（R9-1）：helper 半死时 3s 的 interval 不会把 /status 与
+// /runtime 越叠越多（各 10s 超时），晚到的旧响应也不会再覆盖新状态。
+const { createSingleFlight } = globalThis.FreeV6SingleFlight;
 const MAX_LOG = 100;
 const TRAFFIC_POINTS = 60;
 
@@ -4043,7 +4046,10 @@ function init() {
   // 首次启动显示欢迎引导（已同意过，或未带强制参数时不显示）
   if (guideForced() || !guideSeen()) setTimeout(openGuide, 400);
 
-  setInterval(pollStatus, 3000);
+  // pollStatus 本身做一次完整的状态同步（/status + /runtime）；外面再包一层
+  // 单飞，保证同一时刻只有一份在飞。
+  const pollStatusSingle = createSingleFlight(pollStatus);
+  setInterval(pollStatusSingle, 3000);
   setInterval(pollTraffic, 1000);
   setInterval(fetchProxies, 5000);
   refreshMemory();
@@ -4069,7 +4075,7 @@ function init() {
     const now = Date.now();
     if (now - lastVisibilityRefresh < 500) return;
     lastVisibilityRefresh = now;
-    pollStatus();
+    pollStatusSingle();
     pollTraffic();
     refreshMemory();
   });

@@ -71,6 +71,26 @@ pub fn update_setup_path() -> Option<std::path::PathBuf> {
     if temp.is_file() { Some(temp) } else { None }
 }
 
+/// log_tail 返回日志文件的后半段，切点对齐到 UTF-8 字符与行边界（R9-2）。
+///
+/// 直接按字节切会把多字节字符和行拦腰截断，日志抽屉首行就成了乱码，排障时
+/// 会被误当成"日志损坏"。这里先退到字符边界，再跳到下一个换行之后；整段都
+/// 没有换行（极端的长行）时保留对齐后的内容，至少不会是半个字符。
+pub fn log_tail(body: &[u8], keep: usize) -> &[u8] {
+    if keep == 0 || body.len() <= keep {
+        return body;
+    }
+    let mut start = body.len() - keep;
+    // UTF-8 续字节形如 10xxxxxx：往回退到字符起点。
+    while start < body.len() && (body[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    match body[start..].iter().position(|&byte| byte == b'\n') {
+        Some(offset) => &body[start + offset + 1..],
+        None => &body[start..],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +122,45 @@ mod tests {
         assert!(stamp.chars().take(4).all(|c| c.is_ascii_digit()), "year must be numeric: {stamp}");
         let year: u32 = stamp[..4].parse().expect("year parses");
         assert!(year >= 2026, "implausible clock: {stamp}");
+    }
+
+    // 截断必须从完整行开始：否则日志抽屉第一行是半行，看起来像文件损坏。
+    #[test]
+    fn log_tail_starts_at_a_line_boundary() {
+        let body = "line-1\nline-2\nline-3\n".as_bytes();
+        let tail = log_tail(body, 8);
+        assert_eq!(tail, b"line-3\n", "must drop the partial line");
+    }
+
+    // 切点落在多字节字符中间时要退到字符边界，结果必须仍是合法 UTF-8。
+    #[test]
+    fn log_tail_never_splits_a_utf8_char() {
+        // 每行 4 个汉字 + 换行；keep 故意落在某个汉字的三字节中间。
+        let body = "第一行内容\n第二行内容\n第三行内容\n".as_bytes();
+        for keep in 1..body.len() {
+            let tail = log_tail(body, keep);
+            assert!(
+                std::str::from_utf8(tail).is_ok(),
+                "keep={keep} produced invalid UTF-8"
+            );
+            assert!(!tail.starts_with(b"\n"), "keep={keep} left a leading newline");
+        }
+    }
+
+    // 没有换行的极端长行：保留对齐后的内容，至少不切半个字符。
+    #[test]
+    fn log_tail_handles_a_single_huge_line() {
+        let body = "无换行的一整行".as_bytes();
+        // keep=4 落在「整」的第三个字节上：退回字符边界后从「行」开始。
+        let tail = log_tail(body, 4);
+        assert_eq!(std::str::from_utf8(tail).unwrap(), "行");
+        assert!(body.ends_with(tail), "tail must stay a suffix of the original");
+    }
+
+    // 文件还没超限时原样返回。
+    #[test]
+    fn log_tail_keeps_everything_when_under_the_limit() {
+        let body = "short\n".as_bytes();
+        assert_eq!(log_tail(body, 4096), body);
     }
 }
