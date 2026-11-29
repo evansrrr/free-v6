@@ -91,6 +91,45 @@
 
 ---
 
+### 2.5 R1–R4 验收（2026-11-29，Agent 第一手）
+
+门禁复跑：`go build/test/vet`、`staticcheck v0.8.2`、`node --check` + `node --test`
+**59/59**、`cargo check` + `cargo test` **9/9**、`check-fmt.ps1`（124 文件）、
+`check-icons`（45）、boot-measure **p50=24ms**。CI 在 `43cac7c`（R4 收尾）与
+`1398c8e`（当前）均为绿；中间的 `6c6d993` 红是 dependabot 的 setup-go v7
+（强制 `GOTOOLCHAIN=local`）撞上 x/sys 把 `go.mod` 抬到 1.26，与 R1–R4 无关。
+
+实测（隔离 helper :39011 + 临时 root，未碰运行实例）：
+
+| 项 | 证据 |
+|---|---|
+| 日志时间戳/banner | 运行实例 `helper.log` 每条带 `[YYYY-MM-DD HH:MM:SS]`；`helper: starting root=… api=… pid=…` 与进程 StartTime 03:10:32/33 逐秒对齐 |
+| 端口冲突文案 | `409` + 中文 `error` + 英文 `detail` |
+| 内核下载（R1-2/R3-4 后） | 12,417,380 字节、`core-v0.3.0`、SHA `c6d0b070…`，落盘正确 |
+| 应用更新（E5 镜像单源后） | `beta 0.5.7-beta.2` 正常 |
+| `/runtime/check` | `suppressed/minApp/maxApp` 字段齐备；`/status` 带 `tunnelDegraded/admin` |
+| 官网 P0（R5-1） | `/download`、`/about/agreement`、`/` 均 **200 且有内容** |
+| startProxy 拆分 | 98 行 + 5 个阶段函数（resolve/preflight/render/baseline/tunnel） |
+
+验收发现（编号 F1–F9，后续批次引用）：
+
+| # | 严重度 | 问题 | 位置 |
+|---|---|---|---|
+| F1 | P2（回归，R2-6 引入） | `PUT /settings` 把合并结果在第二次事务里整体覆盖写：T1 读到 `merged` → 释放锁 → 跑 schtasks（≤15s）→ `*s = merged`。窗口内的链式/备用导入会被静默回滚（旧实现是在写入事务内 `mergeSettingsOnto`） | `cmd/freev6-helper/main.go` settings PUT 分支 |
+| F2 | P2（待确认，R3-10 引入） | `adapterIndex` 收紧为"精确或 `name + " ("`"，但 `AdapterPresent/WaitAdapterGone` 仍是宽前缀；Windows 重名连接是 `FreeV6TUN 2` 形式，残留重名适配器会"等到超时却清不掉" | `internal/network/adapter_windows.go` |
+| F3 | P3 | api-client 的兜底档位仍是 180s，表里已是 start 425s / stop 200s（仅表加载失败时生效） | `web/lib/api-client.js` |
+| F4 | P3 | 新抽出的 `internal/fsutil`、`internal/backgroundjob` 无测试文件 | 两个包 |
+| F5 | P3 | `PUT /settings` 非法 mode 仍回英文 `mode must be rule, global or direct`（违反 AGENTS §6） | `main.go:598` |
+| F6 | 文档 | `docs/handover.md` 已被 R1–R4 抛下：main.go 1457→1676、app.js 4079→4084、lib 列表缺 3 个模块、start 420→425s、Go 1.25→1.26、批次表仍写"4/5 待做" | `docs/handover.md` |
+| F7 | 口径 | 计划里"app.js 减重"不成立（4079→4084 行）；拆分收益是 21 个行为测试 | 本文件 §5 R4-2 |
+| F8 | 提示 | dependabot 合并 actions 大版本会改变工具链语义（setup-go v7），需一次一个、看 CI | — |
+| F9 | 外部 | `core.json` 的 `maxApp=0.5.6`，0.5.7 客户端永不提示内核更新；发正式版前要 f6-core 清单更新 | 跨仓库 |
+
+未覆盖：`/proxy/start|stop` 全路径、热点共享、`tunnelDegraded` 实触发、NSIS 安装
+（需提权或会断网，留给 R3-12 那类真机矩阵）。
+
+---
+
 ## 3. 问题总览（按主题，详证见子报告）
 
 严重度：P0=用户主路径中断/安全；P1=真实缺陷有复现路径；P2=工程债/明显困惑；P3=顺手。
@@ -116,6 +155,8 @@
 | **R3 稳定批** | 内核链路/生命周期强化 | 2–3 天 + 真机 | 中（需设计+测试） | R2 |
 | **R4 工程批** | CI 门禁 + 代码结构 + 测试债（吸收原批次 4/5） | 2 天 | 低-中 | 任意 |
 | **R5 跨仓/发布批** | 官网、A2 签名、协议、发 0.5.7 | 视协调 | 需拍板 | 建议 R1–R2 后 |
+| **R6 正确性批** | 验收发现 F1/F2/F3/F5（数据不丢、自愈可靠、文案） | 0.5 天 | 低-中（涉及 settings PUT 锁序） | 无 |
+| **R7 工程质量批** | F4 共用件单测 + F6 交接文档同步 + F7 口径 | 0.5–1 天 | 低 | 无 |
 
 排序理由：R1 全部是「当天可做、当天可验、不可能破坏现有行为」的项，先把性价比最高的落袋；R2 聚焦用户每次使用都会碰到的报错与反馈；R3 涉及锁序/超时预算设计，必须在前两批的绿基线上做；R4 与 R3 无依赖可穿插；R5 需要用户决策与外部仓库协调。
 
@@ -205,6 +246,39 @@
 
 ---
 
+### R6 · 正确性批（状态：**待批准** 2026-11-29）
+
+来自 §2.5 的验收发现。目标是"用户不会莫名丢配置、自愈路径真的自愈、错误文案不
+再透传英文"，全部是小面积改动 + 单测，不碰发布链路。
+
+| # | 改进点 | 原因（用户可感知） | 兼容性 | 风险 | 性价比 |
+|---|---|---|---|---|---|
+| R6-1 | 设置保存改回"写入事务内合并"（F1）：把 `mergeSettingsOnto(&current, *s, body)` 放回最终 `updateSettings` 闭包；`PUT /settings` 与 `reset` 共用一把 `settingsPutMu` 串行化（副作用仍在锁外，保留 15s 超时） | 现在导入链式/备用后，若在"保存设置且切换开机自启"的窗口（≤15s）内发生并发，导入会被整体回滚，表现为"出口自己变回裸 WARP"。旧实现没有这个问题 | API 与 `settings.json` 格式不变；两个设置写入串行（GUI 是唯一写入方，导入走 `configMu` 不受影响） | 低-中：新增一把锁，锁序固定 `settingsPutMu → configMu → settingsMu`（reset）与 `settingsPutMu → settingsMu`（PUT），需写进注释与 AGENTS | ★★★★★ |
+| R6-2 | 适配器名匹配统一（F2）：抽出纯函数 `matchesAdapterName(friendly, want)`，接受"精确 / `名字 2` / `名字 (2)`"，`adapterIndex` 与 `AdapterPresent` 共用 | 崩溃残留的重名适配器（`FreeV6TUN 2`）现在会被"等到超时"却永远找不到索引，`ClearTunRoutes` 返回 0——正好卡在"有 IPv6 地址但什么都连不上"的自愈路径上 | 只放宽到"名字+空格数字 / 名字+(数字)"，不回到会误伤 `FreeV6TUN-old` 的宽前缀 | 低：纯函数 + 表驱动单测，不改调用方语义 | ★★★★☆ |
+| R6-3 | `PUT /settings` 非法 mode 文案中文化（F5）：`mode 只能是 rule、global 或 direct` | 唯一还在透传英文的 API 错误；违反 AGENTS §6 | 无（GUI 不会发送非法 mode） | 无 | ★★★☆☆ |
+| R6-4 | api-client 兜底档位 180s → 425s（F3），并在 `api-client.test.js` 断言 | `lib/api-timeouts.js` 加载失败时，一次正常的长启动会被误判超时 | 无（仅兜底路径） | 无 | ★★★☆☆ |
+
+**R6 验收**：
+1. 新增单测：写入时合并（并发导入不被回滚）、适配器名表驱动（含 `FreeV6TUN-old` 必须为 false）、兜底档位断言。
+2. 门禁全绿：`go test ./...`、`go vet`、`staticcheck`、`node --check` + `node --test`、`check-fmt.ps1`、`cargo check`（未改 Rust，回归）。
+3. 隔离实例真机复跑：导入链式 → 触发一次带 `autoStart` 翻转的设置保存 → `GET /settings` 仍 `chainEnabled=true`；非法 mode 返回中文；改完 `PUT` 两次并发不再互相覆盖。
+4. 只读观察运行实例 `helper.log`，不应出现新告警。
+
+**R6 回滚**：四个独立提交，逐条可 revert；无数据格式迁移。
+
+### R7 · 工程质量批（状态：**待批准** 2026-11-29）
+
+| # | 改进点 | 原因 | 兼容性 | 风险 | 性价比 |
+|---|---|---|---|---|---|
+| R7-1 | `internal/fsutil`、`internal/backgroundjob` 补单测（F4） | 前者承载全部原子写（settings/config/CLI warp.json），后者是两台下载状态机的骨架，目前只有 handler 的间接覆盖 | 无 | 无 | ★★★☆☆ |
+| R7-2 | `docs/handover.md` 同步 R1–R4（F6）：代码地图/行数、lib 模块清单、start 425s、Go 1.26、批次表并入 R1–R7 | 交接文档已与仓库脱节，接手人按它读会找错文件 | 纯文档 | 无 | ★★★★☆ |
+| R7-3 | 修正本文件 §5 R4-2 的"app.js 减重"口径（F7） | 实际 4079→4084 行；收益是 21 个行为测试，不纠正会误导后续判断 | 纯文档 | 无 | ★★☆☆☆ |
+
+**R7 验收**：`go test ./...` 全绿且新增用例覆盖 Begin 重入/Finish/Snapshot、原子写失败路径；
+handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
+
+---
+
 ## 6. 待拍板决策（批内已含推荐，开工前确认）
 
 | # | 决策 | 推荐 |
@@ -214,8 +288,22 @@
 | D3 | 官网修复（R5-1）由谁何时做 | 用户尽快（5 分钟）；不阻塞本仓库各批 |
 | D4 | 发版节奏：R1+R2 后发 beta.3，还是攒到 R3 后发 0.5.7 正式 | R1+R2 后发一版 beta 验证文案类改动，R3 后发正式 |
 | D5 | `/status` 的 admin 字段：利用 or 删除（R3-11） | 利用（非管理员前置提示比删除多一点价值） |
+| D6 | R6 是否按 F1+F2+F3+F5 整批做（0.5 天） | **整批做**：F1 影响数据不丢，其余三项都是同一轮顺手可验的小修 |
+| D7 | F1 的锁方案 | **PUT 串行 + 写入时合并**（推荐）：既消除导入被回滚，又保证"自启副作用"与文件里的值一致；备选"只做写入时合并"仍留两个 PUT 互相覆盖 |
+| D8 | F2 的适配器匹配规则 | **精确 + `名字 <数字>` + `名字 (<数字>)`**，拒绝宽前缀（会误伤 `FreeV6TUN-old`） |
 
 ## 7. 工作日志（随做随记，最新在上）
+
+- **2026-11-29（R1–R4 验收 + R6/R7 规划）**：复跑全部门禁（go test/vet/staticcheck、
+  node 59/59、cargo 9/9、check-fmt 124 文件、check-icons 45、boot p50=24ms），
+  隔离实例实测内核下载（12,417,380 字节 / v0.3.0 / SHA 一致）、端口冲突中文+detail、
+  更新检查、`/runtime/check` 与 `/status` 新字段；只读核对运行实例日志的时间戳与
+  banner（与进程 StartTime 逐秒对齐）；官网三条子路径均 200。**结论：R1–R4 通过**，
+  另记 9 条发现（F1–F9，见 §2.5）。其中 F1 是 R2-6 引入的真实回归（设置保存把
+  并发导入整体回滚），F2 是 R3-10 收紧匹配后与 `AdapterPresent` 不一致。
+  已把 R6（F1/F2/F3/F5）与 R7（F4/F6/F7）写入 §5，**等用户批准后开工**。
+  CI 在 `43cac7c` 与 `1398c8e` 为绿；中途 `6c6d993` 红是 setup-go v7 的
+  `GOTOOLCHAIN=local` 撞上 go.mod 1.26，已由用户修复（F8 记录为经验）。
 
 - **2026-11-29（R4 工程批）**：R4-1..R4-6 全部落地。R4-1：rust job 接入 cargo test
   （FREEV6_TEST_MANIFEST=1，旧注释的 740 不可跑前提已被 build.rs 逃逸门推翻）；
