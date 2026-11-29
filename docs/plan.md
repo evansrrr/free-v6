@@ -266,7 +266,7 @@
 
 **R6 回滚**：四个独立提交，逐条可 revert；无数据格式迁移。
 
-### R7 · 工程质量批（状态：**待批准** 2026-11-29）
+### R7 · 工程质量批（状态：**已完成** 2026-11-29）
 
 | # | 改进点 | 原因 | 兼容性 | 风险 | 性价比 |
 |---|---|---|---|---|---|
@@ -293,6 +293,16 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
 | D8 | F2 的适配器匹配规则 | **精确 + `名字 <数字>` + `名字 (<数字>)`**，拒绝宽前缀（会误伤 `FreeV6TUN-old`） |
 
 ## 7. 工作日志（随做随记，最新在上）
+
+- **2026-11-29（R7 工程质量批）**：F4/F6/F7 落地。新增 `internal/fsutil` 与
+  `internal/backgroundjob` 单测（原子写的父目录创建/覆盖/中文错误包装/无残留临时
+  文件/读写并发不撕裂；状态机的 idle→downloading→done|error、重入拒绝、计数器
+  重置、并发进度与快照）。**两条关键用例都做了负向验证**：把 `WriteFileAtomic`
+  改成直接 `os.WriteFile` 后并发用例必红；`settings` 回归用例去掉写入时合并后
+  必红。`docs/handover.md` 按 R1–R6 全面同步（代码地图/行数/lib 清单/425s 档位/
+  Go 1.26/CI 已跑 cargo test/新增 dependabot 陷阱/批次表并入 R6/R7）。修正 R4 的
+  "app.js 减重"口径。验证：go test 全量 ✓、vet/staticcheck ✓、node 60/60 ✓、
+  check-fmt ✓；CI 待推送后确认。
 
 - **2026-11-29（R6 正确性批）**：F1/F2/F3/F5 四项落地，三个提交（helper /
   network / web）。F1：`PUT /settings` 与 `reset` 共用 `settingsPutMu`，最终合并
@@ -333,8 +343,9 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
   （错误形状逐字节不变，chain/shutdown 测试护航）、Rust lib.rs 纯函数迁出
   （token/本地时间戳/setup 路径，测试随迁）。R4-2 三阶段：lib/api-client.js
   （token/回落/超时/401，会话状态私有化）、lib/update-decision.js（更新决策）、
-  lib/settings-decisions.js（内核行决策）+ 21 个行为测试，app.js 减重并保
-  DOM 写回。验证：go test 全量 ✓、vet/staticcheck ✓、node 59/59 ✓、cargo 9/9
+  lib/settings-decisions.js（内核行决策）+ 21 个行为测试；app.js 仍是 4084 行
+  （拆分后略有增长：纯逻辑搬走约 260 行，UI 编排与注释补回同量），真正的收益是
+  这 21 个用例把决策与 DOM 解耦，而不是体积。验证：go test 全量 ✓、vet/staticcheck ✓、node 59/59 ✓、cargo 9/9
   ✓、浏览器冒烟（三模块加载 + 设置页离线渲染）✓。每阶段独立提交并推送，CI
   逐段验证。- **2026-11-29（R3-12 真机矩阵）**：用户新构建（含 R2+R3）实装 `D:\app\FreeV6` 后逐项实测：
   M0 安装 ✓（无写文件错误）、M1 启动 ×2 ✓（出口探测通过，无降级日志）、M2 停止 ×2 ✓

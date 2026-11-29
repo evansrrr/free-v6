@@ -1,6 +1,6 @@
 # FreeV6 项目交接文档
 
-> 对应代码：`main` @ `f609889`（2026-11-28）
+> 对应代码：`main` @ `3420a2b`（2026-11-29，R6 完成；R7 只补测试与本文件）
 > 已发布版本：`v0.5.7-beta.2`（预发布，beta 通道指针指向它）
 > 读者：接手维护的开发者。读完应能独立完成「改代码 → 跑门禁 → 发版 → 排障」。
 > **本文件不含任何密钥**。私钥、Secret 的交接见 §13。
@@ -45,7 +45,7 @@ cd src-tauri ; cargo check --locked ; $env:FREEV6_TEST_MANIFEST=1 ; cargo test -
 | 项 | 值 |
 |---|---|
 | 目标系统 | Windows 10 x64（需 WebView2）/ Windows 11 x64 |
-| Go | `go.mod` = 1.25.0；CI 用 `1.25.x`；本机 1.26.3 也可 |
+| Go | `go.mod` = **1.26.0**；CI 用 `go-version-file: go.mod` 自动跟随；本机 1.26.3 |
 | Rust | stable（`dtolnay/rust-toolchain@stable`） |
 | tauri-cli | `2.11.4`（`release.yml` 的 `TAURI_CLI_VERSION`） |
 | Node | 20（仅测试与语法检查，不参与打包） |
@@ -68,8 +68,10 @@ UI 只认 loopback HTTP + Bearer token。
 
 ```text
 cmd/
-  freev6-helper/          助手（生产主体）：main.go 1457 行 + 20 余个模块
-    main.go               路由注册、startProxy/stopProxy、鉴权/守卫、settings
+  freev6-helper/          助手（生产主体）：main.go 1701 行 + 20 余个模块
+    main.go               路由注册、鉴权/守卫、settings、startProxy 的五个阶段函数
+                          （resolveStartOutlets / preflightStart / renderStartConfig /
+                          prepareNetworkBaseline / startTunnel）
     update.go / update_test.go   应用更新清单、镜像候选、验签、下载（771 行）
     cloudconfig.go        备用配置导入/清除/门禁
     chain.go              链式代理导入/清除/订阅拉取
@@ -86,23 +88,29 @@ internal/
   network/                TUN、ICS 热点、快照/还原、残留路由、权限检测
   lifecycle/              StopSession：唯一停止顺序（GUI/CLI/退出共用）
   warp/                   WARP 注册 + MASQUE 凭据（x25519）
+  fsutil/                 原子写（settings/config/CLI warp.json 唯一实现）
+  backgroundjob/          后台下载状态机骨架（内核下载 / 应用更新共用）
+  mirrors/                镜像我族与 GitHub 主机唯一来源（E5）
   stallhttp/              停滞检测的 HTTP 包装
 web/                      前端（无打包器）
-  app.js                  4079 行，全部业务逻辑
-  lib/{version,palette,host,api-timeouts}.js   UMD 小模块（node:test 可测）
-  index.html              815 行，单页 + CSP
+  app.js                  4084 行，UI 编排（纯逻辑已拆到 lib）
+  lib/api-client.js       token / 端口回落 / 分层超时 / 401 重试（会话状态私有）
+  lib/{update-decision,settings-decisions}.js    更新与内核行的纯决策
+  lib/{version,palette,host,api-timeouts}.js     UMD 小模块（node:test 可测）
+  index.html              826 行，单页 + CSP
   traffic.js / ipv6gate.js / halloween.js     经典脚本
 src-tauri/
-  src/main.rs             1253 行：窗口/托盘/热键/单实例/helper 生命周期/update_apply
+  src/main.rs             1266 行：窗口/托盘/热键/单实例/helper 生命周期/update_apply
+  src/lib.rs              106 行：可独立测试的纯函数（token / 本地时间戳 / setup 路径）
   src/helper_client.rs    最小 HTTP 客户端（只发一个 POST /shutdown）
   nsis-hooks.nsh          安装前检查「应用/助手是否还在跑」
   windows-app-manifest.xml  requireAdministrator（测试构建替换为 asInvoker）
 scripts/                  boot-measure（启动基准）、check-icons.py、subset-icons.py
-tests/                    node:test（38 个用例）
+tests/                    node:test（60 个用例）
 docs/                     见 §12 的文档索引
 ```
 
-规模：Go 112 个文件 / 269 个 `Test*` 函数 / 约 2.4 万行（含测试）。
+规模：Go 127 个文件 / 297 个 `Test*` 函数 / 约 2.6 万行（含测试）；前端 60 个用例。
 
 ---
 
@@ -162,7 +170,7 @@ docs/                     见 §12 的文档索引
 | GET | `/runtime/check` | 检查内核更新 | 30s |
 | GET/PUT | `/settings` | 读/写设置（部分字段可省略） | 10s |
 | POST | `/settings/reset` | 恢复默认（能修损坏的 settings.json） | 10s |
-| POST | `/proxy/start` | 启动免流 | **420s** |
+| POST | `/proxy/start` | 启动免流（含 ≤5s 出口探测） | **425s** |
 | POST | `/proxy/stop` | 停止免流 | **200s** |
 | POST | `/shutdown` | 收尾并退出（壳退出/更新用） | 6s（壳侧） |
 | POST | `/warp/register` | 注册 WARP 设备 | 35s |
@@ -226,7 +234,7 @@ docs/                     见 §12 的文档索引
 6. 热点共享：探测（30s）→ 切换（120s）→ 失败回滚（60s）；失败**不阻断**免流。
 7. 返回 `{running:true, hotspot, controllerSecret, core, network}`。
 
-> 最坏耗时 ≈ 400s（各阶段之和）。前端档位 420s 由此而来；把某一阶段预算调大时，
+> 最坏耗时 ≈ 405s（各阶段之和 + 出口探测）。前端档位 425s 由此而来；把某一阶段预算调大时，
 > 必须同步 `api-timeouts.js` 与 `tests/api-timeouts.test.js`。
 
 ### 5.2 停止（唯一顺序）
@@ -339,21 +347,21 @@ cargo tauri build
 
 | 目的 | 命令 |
 |---|---|
-| Go 测试 | `go test -count=1 ./...`（约 39s） |
+| Go 测试 | `go test -count=1 ./...`（约 46s；快速循环 `go test -short ./internal/mihomo` ≈ 5s） |
 | 竞态 | `go test -race ./internal/... ./cmd/freev6-helper`（**本机需 gcc**，见 §11.2） |
 | 静态检查 | `go vet ./...`；`go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...` |
-| 格式 | `gofmt -l cmd internal`（本机 CRLF 会误报，见 §11.1） |
+| 格式 | `powershell -File scripts/check-fmt.ps1`（CRLF 免疫，与 CI 同语义） |
 | 前端语法 | `for f in web/*.js web/lib/*.js; do node --check "$f"; done` |
-| 前端测试 | `node --test tests/*.test.js`（38 个） |
+| 前端测试 | `node --test tests/*.test.js`（60 个） |
 | 图标子集 | `python3 scripts/check-icons.py` |
-| Rust | `cargo check --locked`；`$env:FREEV6_TEST_MANIFEST=1; cargo test --locked`（8 个用例） |
+| Rust | `cargo check --locked`；`$env:FREEV6_TEST_MANIFEST=1; cargo test --locked`（9 个用例） |
 
 ### 7.4 Rust 测试为什么要那个环境变量
 
 生产清单是 `requireAdministrator`，测试二进制继承它 → 不提权运行会 `os error 740`。
 `src-tauri/build.rs` 在 `FREEV6_TEST_MANIFEST=1` 时把清单换成 `asInvoker`，于是
-`cargo test` 可以正常跑（8 个用例，0.6s）。**CI 目前只跑 `cargo check`**，把测试接进
-CI 是批次 5 的一项（见 §12）。
+`cargo test` 可以正常跑（9 个用例，约 0.6s，分 lib 2 个 + bin 7 个）。**CI 已经用同一个
+环境变量跑这组测试**（`.github/workflows/ci.yml` 的 rust job），不需要再手工补。
 
 ### 7.5 真机调试技巧（不打扰正在运行的实例）
 
@@ -438,7 +446,7 @@ go run ./cmd/freev6-update-sign -verify -in version.json -sig version.json.sig
 |---|---|---|
 | `ci.yml` `go` | push / PR | gofmt 检查、`go test`、`go vet`、staticcheck v0.8.2（windows） |
 | `ci.yml` `go-race` | 同上 | `go test -race ./internal/... ./cmd/freev6-helper`（ubuntu） |
-| `ci.yml` `rust` | 同上 | 版本一致性（三处）、构建 sidecar、`cargo check --locked` |
+| `ci.yml` `rust` | 同上 | 版本一致性（三处）、构建 sidecar、`cargo check --locked`、`cargo test`（FREEV6_TEST_MANIFEST=1，9 个用例） |
 | `ci.yml` `web` | 同上 | 所有脚本 `node --check`、`node --test`、图标子集 |
 | `release.yml` | 推 `v*` tag | 17 步：校验版本 → 构建 → 改名 → 清单 → 签名 → attestation → 上传 → 回验 |
 | `beta-channel.yml` | release published / 定时 / 手动 | 验签 → 校验资产名存在 → 幂等比对 → 传 `.sig` 与清单 → 回验 |
@@ -475,8 +483,9 @@ go run ./cmd/freev6-update-sign -verify -in version.json -sig version.json.sig
 
 ## 11. 已知限制与陷阱
 
-1. **本机 `gofmt -l` 会误报一片**：工作区可能是 CRLF，而 `gofmt` 只认 LF。判断格式要看
-   LF 副本或用 CI 结果；`.gitattributes` 已设 `* text=auto eol=lf`，提交后仓库里是 LF。
+1. **本机 `gofmt -l` 会误报一片**：工作区可能是 CRLF，而 `gofmt` 只认 LF。用
+   `scripts/check-fmt.ps1`（把内容归一化为 LF 后再比）判断，它和 CI 同语义；
+   `.gitattributes` 已设 `* text=auto eol=lf`，提交后仓库里是 LF。
 2. **本机不能跑 `-race`**：没有 gcc（cgo 不可用）。CI 的 `go-race` job 覆盖。
 3. **`cargo test` 需要 `FREEV6_TEST_MANIFEST=1`**：否则测试二进制带 requireAdministrator，
    不提权直接 740；CI 目前没接这一步。
@@ -494,6 +503,9 @@ go run ./cmd/freev6-update-sign -verify -in version.json -sig version.json.sig
    `tests/api-timeouts.test.js`；「相等即错」（客户端与预算相等必然先超时）。
 10. **安装包命名**：见 §8.3，别手工改名。
 11. **release 事件不可靠**：beta 指针有定时兜底，文档站没有。
+12. **dependabot 合并 actions 大版本要一次一个**：setup-go v7 会把 `GOTOOLCHAIN`
+    强制成 `local`，撞上 `go.mod` 的 `go 1.26.0` 时整个 Go CI 直接红（已踩过一次）。
+    工作流统一用 `go-version-file: go.mod`，不要再写 `go-version: '1.2x.x'`。
 
 ---
 
@@ -509,13 +521,17 @@ go run ./cmd/freev6-update-sign -verify -in version.json -sig version.json.sig
 | 2.1 | 安装包命名规则、`go-race` 修复、stopping 复位、快照缺失 | 完成，`0.5.7-beta.2` |
 | 3 | 配置一致性、分层超时、节点列表韧性、公告门禁 | 完成 |
 | 3.1 | clear/start 进配置事务、start 420s/stop 200s、父监视锁预算、`updatedAt` | 完成 |
-| 4 | 前端 UMD 拆分 + `api()` 抽取与行为测试 + Rust 纯用例 lib 化 | **待做** |
-| 5 | CI 门禁：Actions 固定 SHA、`cargo test` 接入、格式脚本、dependabot | **待做** |
+| 4 | 前端 UMD 拆分 + `api()` 抽取与行为测试 + Rust 纯用例 lib 化 | 完成（R4） |
+| 5 | CI 门禁：Actions 固定 SHA、`cargo test` 接入、格式脚本、dependabot | 完成（R4） |
+| R6 | 设置保存写入时合并 + 设置写入串行化、适配器名统一、文案与兜底档位 | 完成（2026-11-29） |
+| R7 | `fsutil`/`backgroundjob` 单测、交接文档同步 | 完成（2026-11-29） |
+| R5 | 官网、`f6-core` 签名与 maxApp、协议补充、发正式版 | 待拍板 |
 | A2 | 内核清单/二进制签名（`f6-core` 仓库） | 待做，跨仓库 |
 
 文档索引：
 
 ```text
+docs/plan.md                            改进计划唯一事实源（§5 批次、§7 工作日志）
 docs/release.md                         发版清单 + 签名密钥运维
 docs/handover.md                        本文件
 docs/design/2026-11-28-improvement-plan-v2.md     总计划与批次状态（从这里开始）
@@ -559,7 +575,7 @@ docs/agreement.md / docs/privacy.md     用户协议与隐私政策（打包进�
 3. 读 `docs/design/2026-11-28-improvement-plan-v2.md` 的 §2（复核结论）与 §5（预算表）。
 4. 做一次不改代码的发布演练：只 bump 版本 + 改 CHANGELOG，打一个 beta tag，看 17 步
    是否全绿、草稿资产名是否等于清单 `setup`。
-5. 再动代码。优先级建议：批次 5 的 `cargo test` 接入（1 行）+ 批次 4 的前端拆分。
+5. 再动代码。优先级建议：R5 的 `f6-core` 清单（maxApp/签名）与发正式版。
 
 ---
 
