@@ -246,7 +246,7 @@
 
 ---
 
-### R6 · 正确性批（状态：**待批准** 2026-11-29）
+### R6 · 正确性批（状态：**已完成** 2026-11-29）
 
 来自 §2.5 的验收发现。目标是"用户不会莫名丢配置、自愈路径真的自愈、错误文案不
 再透传英文"，全部是小面积改动 + 单测，不碰发布链路。
@@ -293,6 +293,20 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
 | D8 | F2 的适配器匹配规则 | **精确 + `名字 <数字>` + `名字 (<数字>)`**，拒绝宽前缀（会误伤 `FreeV6TUN-old`） |
 
 ## 7. 工作日志（随做随记，最新在上）
+
+- **2026-11-29（R6 正确性批）**：F1/F2/F3/F5 四项落地，三个提交（helper /
+  network / web）。F1：`PUT /settings` 与 `reset` 共用 `settingsPutMu`，最终合并
+  回到写入事务内（`mergeSettingsOnto(&current, *s, body)`），自启副作用仍在锁外；
+  新增回归用例 `TestSettingsPutKeepsImportLandedDuringSideEffect`——用可注入的
+  `applyAutoStart` 在副作用阶段插入一次链式导入，**把写入时合并去掉该用例必红**
+  （已实测 FAIL），恢复后 PASS。F2：`matchesAdapterName`（精确 / `名字 N` /
+  `名字 (N)`）成为唯一判定，`adapterIndex` 与 `AdapterPresent` 共用，表驱动 14 例
+  （含 `FreeV6TUN-old`、`FreeV6TUN2` 必须为 false）。F3：api-client 兜底
+  180s→425s 并加断言。F5：非法 mode 文案中文化。
+  验证：`go test` 全量 ✓、vet/staticcheck ✓、`node --test` **60/60** ✓、
+  `check-fmt` ✓、`cargo check` ✓；隔离实例（:39111）导入链式 → 保存设置（body
+  省略链式字段）→ `chainEnabled` 仍 true、非法 mode 返回中文；8 个并发 PUT 全
+  200、终态一致、`settings.json` 可解析。运行实例未动。
 
 - **2026-11-29（R1–R4 验收 + R6/R7 规划）**：复跑全部门禁（go test/vet/staticcheck、
   node 59/59、cargo 9/9、check-fmt 124 文件、check-icons 45、boot p50=24ms），
