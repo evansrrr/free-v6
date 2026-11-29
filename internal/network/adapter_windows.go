@@ -20,19 +20,17 @@ import (
 // 几个前缀删，并且只删 TUN 那张网卡 ifIndex 上的条目，不碰别的接口。
 var tunRoutePrefixes = []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}
 
-// adapterIndex 返回名字与 name 精确匹配的适配器 ifIndex。Windows 在适配器
-// 重名时会给新适配器自动加 " (2)" 后缀——幽灵 FreeV6TUN 存在时新内核的
-// 适配器会被改名，所以同样接受 "name (N)" 形态。除此以外的模糊前缀一律
-// 不认（R3-10：不能把不相干的网卡当成 TUN 清路由）。
+// adapterIndex 返回名字与 name 匹配的适配器 ifIndex。重名适配器（Windows 会
+// 加 " 2" 或 " (2)" 后缀）也算——幽灵 FreeV6TUN 存在时新内核的适配器会被
+// 改名。判定规则与 AdapterPresent 共用 matchesAdapterName：两边各写一套时，
+// 一边认为"还在"、另一边找不到索引，残留路由就永远清不掉（R6-2）。
 func adapterIndex(name string) (int, bool) {
 	adapters, err := getAdaptersAddresses()
 	if err != nil {
 		return 0, false
 	}
-	collision := name + " ("
 	for adapter := adapters; adapter != nil; adapter = adapter.Next {
-		friendly := windows.UTF16PtrToString(adapter.FriendlyName)
-		if friendly == name || strings.HasPrefix(friendly, collision) {
+		if matchesAdapterName(windows.UTF16PtrToString(adapter.FriendlyName), name) {
 			return int(adapter.IfIndex), true
 		}
 	}
@@ -133,9 +131,9 @@ func ipPrefixString(prefix windows.IpAddressPrefix) string {
 	}
 }
 
-// AdapterPresent 报告名字以 name 开头的网络适配器是否还在系统里。
-// 按前缀匹配：内核被强杀过一次之后 Windows 可能留下 "FreeV6TUN 2" 这样的
-// 同名副本，两者都要算"还在"。
+// AdapterPresent 报告我们那张（或它的重名副本）网络适配器是否还在系统里。
+// 内核被强杀过一次之后 Windows 可能留下 "FreeV6TUN 2" 这样的同名副本，两者
+// 都要算"还在"；判定用 matchesAdapterName，与 adapterIndex 同一套规则。
 func AdapterPresent(name string) bool {
 	adapters, err := getAdaptersAddresses()
 	if err != nil {
@@ -143,7 +141,7 @@ func AdapterPresent(name string) bool {
 		return false
 	}
 	for adapter := adapters; adapter != nil; adapter = adapter.Next {
-		if strings.HasPrefix(windows.UTF16PtrToString(adapter.FriendlyName), name) {
+		if matchesAdapterName(windows.UTF16PtrToString(adapter.FriendlyName), name) {
 			return true
 		}
 	}
