@@ -58,6 +58,6 @@ powershell -File scripts/check-fmt.ps1
 
 ## CI 门禁（push 即跑，全绿才算完）
 
-gofmt（LF）· go test ./... · go vet · staticcheck · go-race（ubuntu，
+gofmt（LF）· go test ./... · go vet · staticcheck · govulncheck · go-race（ubuntu，
 Windows 专属代码不在内）· cargo check + cargo test · node --check 全部
 脚本 · node --test 38+ · check-icons。

@@ -45,7 +45,7 @@ cd src-tauri ; cargo check --locked ; $env:FREEV6_TEST_MANIFEST=1 ; cargo test -
 | 项 | 值 |
 |---|---|
 | 目标系统 | Windows 10 x64（需 WebView2）/ Windows 11 x64 |
-| Go | `go.mod` = **1.26.0**；CI 用 `go-version-file: go.mod` 自动跟随；本机 1.26.3 |
+| Go | `go.mod` = **1.26.11**（含标准库 CVE 修复）；CI 用 `go-version-file: go.mod` 自动跟随；CN 环境需 `GOPROXY=https://goproxy.cn,direct` 才能取到新工具链 |
 | Rust | stable（`dtolnay/rust-toolchain@stable`） |
 | tauri-cli | `2.11.4`（`release.yml` 的 `TAURI_CLI_VERSION`） |
 | Node | 20（仅测试与语法检查，不参与打包） |
@@ -355,6 +355,7 @@ cargo tauri build
 | Go 测试 | `go test -count=1 ./...`（约 46s；快速循环 `go test -short ./internal/mihomo` ≈ 5s） |
 | 竞态 | `go test -race ./internal/... ./cmd/freev6-helper`（**本机需 gcc**，见 §11.2） |
 | 静态检查 | `go vet ./...`；`go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...` |
+| 漏洞扫描 | `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...`（应为 0 可达漏洞） |
 | 格式 | `powershell -File scripts/check-fmt.ps1`（CRLF 免疫，与 CI 同语义） |
 | 前端语法 | `for f in web/*.js web/lib/*.js; do node --check "$f"; done` |
 | 前端测试 | `node --test tests/*.test.js`（60 个） |
@@ -449,7 +450,7 @@ go run ./cmd/freev6-update-sign -verify -in version.json -sig version.json.sig
 
 | workflow | 触发 | 内容 |
 |---|---|---|
-| `ci.yml` `go` | push / PR | gofmt 检查、`go test`、`go vet`、staticcheck v0.8.2（windows） |
+| `ci.yml` `go` | push / PR | gofmt 检查、`go test`、`go vet`、staticcheck v0.8.2、govulncheck v1.10.0（windows） |
 | `ci.yml` `go-race` | 同上 | `go test -race ./internal/... ./cmd/freev6-helper`（ubuntu） |
 | `ci.yml` `rust` | 同上 | 版本一致性（三处）、构建 sidecar、`cargo check --locked`、`cargo test`（FREEV6_TEST_MANIFEST=1，9 个用例） |
 | `ci.yml` `web` | 同上 | 所有脚本 `node --check`、`node --test`、图标子集 |
