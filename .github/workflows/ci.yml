@@ -31,6 +31,13 @@ jobs:
       # against current Go ("invalid array length -delta * delta"); pin the
       # toolchain by module instead so it tracks the runner's Go version.
       - name: Staticcheck
+        env:
+          # setup-go v7 (PR #9) forces GOTOOLCHAIN=local, but
+          # staticcheck@v0.8.2's go.mod declares go >= 1.26 — with "local"
+          # the downloaded module refuses to run (that is what made PR #9's
+          # go job red). "auto" restores the toolchain switching that this
+          # step was written against.
+          GOTOOLCHAIN: auto
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
   # The Windows-only network tests skip on Linux, but the handler and
