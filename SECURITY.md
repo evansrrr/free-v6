@@ -45,3 +45,19 @@ Report a vulnerability）。开洞报告请勿公开 issue；我们会先私下�
   下载的内核哈希必须与清单一致。
 - 壳与助手同 Job 运行；停止序列在跨进程会话锁内完成（见
   `internal/mihomo/sessionlock_windows.go`）。
+
+## 按设计的抓取面（Code scanning 告警处置说明）
+
+Code scanning 会把"从用户可控 URL 发起 HTTP 请求"标记为 SSRF
+（`go/request-forgery`）。本软件有三处这样的设计使然功能，2026-11-29 经
+维护者确认后 dismiss（won't fix）：
+
+| 告警 | 功能 | 为什么是按设计 |
+| --- | --- | --- |
+| #9 | 应用更新下载 | URL 只能落在 GitHub/镜像白名单（`validateUpdateURL` + `redirectGuard`），内容必须匹配官方签发 SHA256 才会被执行；loopback http 豁免仅服务测试环境 |
+| #8 | 备用配置拉取 | 从用户提供的校园门户地址拉取：限校园网可达、专用直连 client、响应只进解析器不回显、上限 2MB |
+| #7 | 链式订阅导入 | 用户从自己的提供方导入任意 https 订阅：token 门禁 + 上限 1MB + 响应只进解析器 |
+
+三处的共同点：请求发起者与数据消费者是同一人（配置者本人），不存在
+"诱骗服务器访问内部地址再回读"的跨边界面。若未来新增类似功能，请在
+实现时保留上述缓解并在本节登记。
