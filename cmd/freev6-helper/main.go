@@ -74,10 +74,17 @@ type helper struct {
 	// points at it" transactions (chain proxy / cloud profile), including the
 	// check that the other mode is off.
 	//
-	// 锁序固定为 configMu → settingsMu，反向（持 settingsMu 再取 configMu）
-	// 会死锁：updateSettings 在持 settingsMu 时调 fn，而 fn 里若取 configMu，
-	// 另一条导入路径正持 configMu 等 settingsMu。新增代码不得破坏这个方向。
+	// 锁序固定为 settingsPutMu → configMu → settingsMu。反向（持 settingsMu
+	// 再取另一把）会死锁：updateSettings 在持 settingsMu 时调 fn，而 fn 里若
+	// 取 configMu，另一条导入路径正持 configMu 等 settingsMu。新增代码不得
+	// 破坏这个方向。
 	configMu sync.Mutex
+	// settingsPutMu 把"保存设置"整段串行化：阶段 1 判断（要不要动自启）、
+	// 阶段 2 副作用（schtasks/reg，最长 15s）、阶段 3 写入，必须属于同一个
+	// 事务。副作用移出 settingsMu 是为了不卡住导入与启动，但没有这把锁时
+	// 两个 PUT /settings（或一个 reset）会在中间插进来：阶段 1 的判断会对
+	// 不上文件，阶段 3 也会覆盖对方的写入。
+	settingsPutMu sync.Mutex
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
@@ -544,6 +551,10 @@ func (h *helper) resetSettings(writer http.ResponseWriter, request *http.Request
 	// 而 reset 恰恰是那条错误信息让用户点的按钮（"请在设置中重置"）。走 RMW
 	// 会让损坏文件永远修不好，恢复入口变成闭环。先写设置还让"删文件失败"变成
 	// 无害状态：开关已经关了，残留文件不再被任何人引用。
+	// 与 PUT /settings 互斥：两者都整份写 settings，交错会让 reset 被一次
+	// 保存覆盖（或反过来）。锁序 settingsPutMu → configMu → settingsMu。
+	h.settingsPutMu.Lock()
+	defer h.settingsPutMu.Unlock()
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
 	defaults := defaultSettings()
@@ -595,7 +606,7 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 			current.Mode = mihomo.ModeRule
 		}
 		if current.Mode != mihomo.ModeRule && current.Mode != mihomo.ModeGlobal && current.Mode != mihomo.ModeDirect {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "mode must be rule, global or direct"})
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "mode 只能是 rule、global 或 direct"})
 			return
 		}
 		if current.CampusCIDRs == nil {
@@ -637,8 +648,16 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		// startup (the lock-order comment at the top of this file). Side effects
 		// run after the lock is released, then the file is persisted; a failed
 		// persist rolls the side effect back.
+		// 整个请求串行化：阶段 1 的判断、阶段 2 的副作用、阶段 3 的写入必须
+		// 属于同一个事务。只把副作用移出 settingsMu 是不够的——两个 PUT
+		// （或一个 reset）会在中间插进来，阶段 3 就把对方的写入覆盖掉了。
+		h.settingsPutMu.Lock()
+		defer h.settingsPutMu.Unlock()
+
+		// 阶段 1（只判断，不落盘）：拿存储里的 autoStart 与本次请求比，决定
+		// 要不要动计划任务。probe 是副本，真正的合并留到阶段 3 按当时最新
+		// 的存储再做一次。
 		var autoStartFlipped bool
-		var merged settings
 		if err := func() error {
 			h.settingsMu.Lock()
 			defer h.settingsMu.Unlock()
@@ -649,14 +668,16 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 			if err != nil {
 				stored = defaultSettings()
 			}
-			mergeSettingsOnto(&current, stored, body)
-			autoStartFlipped = stored.AutoStart != current.AutoStart
-			merged = current
+			probe := current
+			mergeSettingsOnto(&probe, stored, body)
+			autoStartFlipped = stored.AutoStart != probe.AutoStart
 			return nil
 		}(); err != nil {
 			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": err.Error(), "code": "settings-corrupt"})
 			return
 		}
+		// 阶段 2：副作用在锁外跑（schtasks 在域控机上可能挂十几秒，不能占着
+		// settingsMu）；settingsPutMu 保证这期间没有第二个设置写入。
 		if autoStartFlipped {
 			var syncErr error
 			if current.AutoStart {
@@ -670,8 +691,12 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 				return
 			}
 		}
+		// 阶段 3：在写入事务里按**最新**存储重新合并。阶段 1 之后可能已经有
+		// 导入落地（它们只拿 configMu → settingsMu），整体覆盖写会把那些改动
+		// 静默回滚。
 		if err := h.updateSettings(func(s *settings) error {
-			*s = merged
+			mergeSettingsOnto(&current, *s, body)
+			*s = current
 			return nil
 		}); err != nil {
 			// Side effect landed but the file did not: undo the task/registry

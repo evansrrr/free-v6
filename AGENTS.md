@@ -50,8 +50,9 @@ powershell -File scripts/check-fmt.ps1
    `git checkout-index -f -a` 再改。gofmt 判断用 `scripts/check-fmt.ps1`。
 5. **镜像清单只改 `internal/mirrors`**（E5 单一来源），两处消费方都从它初始化。
 6. 错误文案面向用户的必须是中文；英文/系统原文放 `detail` 字段给日志排障。
-7. 锁序固定 `configMu → settingsMu`；`h.mu` 保护启停关键段，内核更新的指针
-   切换（staged commit）必须等在它后面。
+7. 锁序固定 `settingsPutMu → configMu → settingsMu`；`settingsPutMu` 串行化
+   整个「保存设置」请求（判断自启 → 副作用 → 写入），`h.mu` 保护启停关键段，
+   内核更新的指针切换（staged commit）必须等在它后面。
 8. 涉及网络/系统状态的真实机测试先征求用户同意（会短暂断网），用
    `docs/design/*-record.md` 记录。
 

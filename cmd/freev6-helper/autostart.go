@@ -75,7 +75,9 @@ func runTimed(timeout time.Duration, name string, args ...string) ([]byte, error
 // entry, so upgrades migrate in place and the two mechanisms can never
 // double-launch. Both command lines are passed as single arguments (no
 // shell), so quoted exe paths survive install dirs containing spaces.
-func applyAutoStart(root string) error {
+// applyAutoStart 是变量而不是函数：单测需要在"保存设置"的副作用阶段插入
+// 一次并发导入，验证最终写入仍按最新存储合并（R6-1）。生产路径只赋值一次。
+var applyAutoStart = func(root string) error {
 	if runtime.GOOS != "windows" {
 		return fmt.Errorf("autostart is only supported on windows")
 	}

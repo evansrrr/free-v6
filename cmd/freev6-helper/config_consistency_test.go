@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -317,5 +318,51 @@ func TestCloudImportReturnsFreshUpdatedAt(t *testing.T) {
 	}
 	if payload.UpdatedAt != stored.CloudUpdatedAt {
 		t.Fatalf("response updatedAt %q != persisted %q", payload.UpdatedAt, stored.CloudUpdatedAt)
+	}
+}
+
+// R6-1：保存设置的「副作用阶段」若有导入落地，最终写入必须按最新存储重新
+// 合并。修复前是 `*s = merged`（阶段 1 的快照），导入会被整体回滚——用户
+// 表现为"刚导入的出口自己变回去了"。
+//
+// 用可注入的 applyAutoStart 把这个窗口变成确定性的：副作用里插一次链式导入，
+// 不靠 sleep 撞时序。
+func TestSettingsPutKeepsImportLandedDuringSideEffect(t *testing.T) {
+	h := &helper{root: t.TempDir()}
+	original := applyAutoStart
+	imported := false
+	applyAutoStart = func(string) error {
+		rec := chainRequest(t, h, http.MethodPut, `{"content":"`+jsonEscape(chainTestYAML)+`"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("import inside the side effect failed: %s", rec.Body.String())
+		}
+		imported = true
+		return nil
+	}
+	t.Cleanup(func() { applyAutoStart = original })
+
+	put := httptest.NewRequest(http.MethodPut, "/api/v1/settings",
+		strings.NewReader(`{"mode":"global","campusCidrs":["edu.cn"],"autoStart":true}`))
+	rec := httptest.NewRecorder()
+	h.settings(rec, put)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("settings PUT status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !imported {
+		t.Fatal("the test never entered the side-effect window")
+	}
+
+	loaded, err := h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.ChainEnabled {
+		t.Fatal("a chain import that landed during the settings write was rolled back")
+	}
+	if !loaded.AutoStart {
+		t.Fatal("autoStart from the request body must be persisted")
+	}
+	if loaded.Mode != "global" {
+		t.Fatalf("mode from the request body must win, got %q", loaded.Mode)
 	}
 }
