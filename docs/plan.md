@@ -130,6 +130,35 @@
 
 ---
 
+### 2.6 第二轮全面审查（2026-11-29 晚，Agent）
+
+触发：R1–R7 收尾后按用户要求"全面 review 与提升"。方法：门禁复跑、覆盖率、
+`govulncheck`、`deadcode`、定长函数扫描、只读采样；**未改动任何产品代码**。
+
+| 维度 | 实测 | 结论 |
+|---|---|---|
+| 覆盖率 | helper 59.1% · mihomo 74.0% · network 56.6% · fsutil 64.0% · lifecycle 76.9% · appupdate 73.7% · warp 73.2% · backgroundjob 100% · **cmd/freev6 0%** · **stallhttp 0%** | CLI 与停滞检测是两块空白 |
+| 依赖漏洞 | `govulncheck`：**19 个可达的标准库 CVE**（net/http、crypto/x509、crypto/tls、net/url、encoding/asn1、net/textproto），修复版本 1.26.6–**1.26.11**；本机 1.26.3，CI 按 `go.mod` 装的是 **1.26.0** | 工具链落后最多 11 个补丁版本 |
+| 死代码 | `deadcode -test`：6 个不可达函数（`appupdate.PublicKey`/`KeyIDs`、`mihomo.WaitHealthy`/`JobActive`、`Job.Close`、`RuntimeDir`） | 可清理 |
+| CI | 最近三次 109s / 124s / 125s；Dependabot 开放告警 **0** | 健康 |
+| 启动 | boot-measure p50 **30ms**（n=8；上轮 24ms，同量级） | 无回归 |
+| 前端轮询 | `fetchTraffic` / `fetchProxies` 都有单飞标志，**`pollStatus` 没有**：helper 半死时每 3s 再叠一次 `/status`+`/runtime`（各 10s 超时），旧响应还可能把 `helperOnline` 拨回去 | 请求可叠加 |
+| 日志截断 | `append_helper_log` 超过 256KB 时按**字节**保留后半段，可能切在多字节字符/行中间 | 首行可能乱码 |
+| 文案 | `method not allowed` / `unauthorized` / `forbidden` / `invalid body` 仍是英文（API 层，GUI 一般不触发） | 与 AGENTS §6 有出入 |
+
+发现编号（G1–G6，供批次引用）：
+
+| # | 严重度 | 问题 |
+|---|---|---|
+| G1 | **P1** | 19 个可达的标准库 CVE；构建工具链 1.26.3（本地）/1.26.0（CI），修复需 1.26.11 |
+| G2 | P2 | `pollStatus` 无单飞，helper 挂死时请求叠加、状态可能被旧响应覆盖 |
+| G3 | P2 | 日志截断按字节切，可能产生半个 UTF-8 字符或半行 |
+| G4 | P2 | `cmd/freev6`（CLI）与 `internal/stallhttp` 零测试 |
+| G5 | P3 | 6 个不可达函数 |
+| G6 | P3 | 4 类英文 API 错误文案 |
+
+---
+
 ## 3. 问题总览（按主题，详证见子报告）
 
 严重度：P0=用户主路径中断/安全；P1=真实缺陷有复现路径；P2=工程债/明显困惑；P3=顺手。
@@ -279,6 +308,35 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
 
 ---
 
+### R8 · 安全基线批（状态：**待批准** 2026-11-29）
+
+| # | 改进点 | 原因 | 兼容性 | 风险 | 性价比 |
+|---|---|---|---|---|---|
+| R8-1 | Go 工具链 1.26.0/1.26.3 → **1.26.11**（改 `go.mod` 的 `go` 指令；CI 的 `go-version-file` 自动跟随） | govulncheck 报 19 个**可达**的标准库 CVE（net/http 解析、x509 校验、tls、url、asn1、textproto）。内核/更新下载全部走 net/http，镜像返回畸形响应即可触发 | 代码无需改动；本机能取到 1.26.11（已实测 `GOTOOLCHAIN=go1.26.11 go version`）。**注意**：CN 环境默认 `GOPROXY=proxy.golang.org` 取不到工具链，需要换 `goproxy.cn` 或预装 | 低：只升补丁版本；回归靠全量门禁 | ★★★★★ |
+| R8-2 | CI 增加 `govulncheck`（上传 SARIF 或直接失败） | 本轮之前没人跑过它，19 个 CVE 是"沉默"的；工具链再漂移会立刻红 | CI-only | 低：扫描 ~40s；误报可用 `#nosec`/allowlist 处理（本项目暂无） | ★★★★★ |
+
+**R8 验收**：`govulncheck ./...` 输出 0 个可达漏洞；全量门禁绿；CI 绿；`go version` 在 CI 日志里为 1.26.11。
+
+### R9 · 前端与日志健壮性批（状态：**待批准** 2026-11-29）
+
+| # | 改进点 | 原因 | 兼容性 | 风险 | 性价比 |
+|---|---|---|---|---|---|
+| R9-1 | `pollStatus` 加单飞标志（与 `fetchTraffic`/`fetchProxies` 同款），并丢弃过期响应 | helper 挂死/半死时每 3s 叠一次 `/status`+`/runtime`；旧响应回来后还可能把 `helperOnline`、`proxy.running` 拨回旧值 | 无 | 低：改 10 行，配一条 node 行为测试 | ★★★★☆ |
+| R9-2 | `append_helper_log` 按**行边界**截断（并保证 UTF-8 边界） | 现在 `body[len-keep..]` 可能切在多字节字符中间，日志抽屉首行是乱码，排障时容易被当成"日志坏了" | 日志格式不变 | 低：Rust 纯函数 + 单测 | ★★★☆☆ |
+
+**R9 验收**：node 测试覆盖"慢响应期间的第二次 tick 被跳过"；Rust 单测覆盖"截断点落在多字节字符/行中间"；隔离实例里制造一次慢响应（`/status` 挂起）确认不叠加。
+
+### R10 · 工程补齐批（状态：**待批准** 2026-11-29）
+
+| # | 改进点 | 原因 | 兼容性 | 风险 | 性价比 |
+|---|---|---|---|---|---|
+| R10-1 | `cmd/freev6`（CLI）补测试：参数解析、`status` 输出、`stop` 走 `lifecycle` | 0% 覆盖，但它是无 GUI 环境下唯一能停掉会话的入口；改错就是"停不掉" | 无 | 低：注入假 lifecycle（已有 `runStopSession` 模式） | ★★★★☆ |
+| R10-2 | `internal/stallhttp` 补表驱动测试（停滞判定、进度重置、取消） | 所有下载都靠它换线，0% 覆盖 | 无 | 低 | ★★★☆☆ |
+| R10-3 | 删除 6 个不可达函数；英文 API 文案中文化（`method not allowed` 等） | 减少误读面；AGENTS §6 的一致性 | 删除的是未引用符号；文案仅 API 层 | 低 | ★★☆☆☆ |
+| R10-4 | CI 增加覆盖率报告与下限（先设 55%，只防跌不追高） | 覆盖率目前只能人工跑；加下限防止新代码把整体拉低 | CI-only | 低：首次统计≈65%，55% 有余量 | ★★★☆☆ |
+
+**R10 验收**：`go test -cover ./...` 中 CLI 与 stallhttp 非 0；`deadcode -test` 输出为空；`go test -cover` 汇总 ≥55%；门禁绿。
+
 ## 6. 待拍板决策（批内已含推荐，开工前确认）
 
 | # | 决策 | 推荐 |
@@ -291,8 +349,20 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
 | D6 | R6 是否按 F1+F2+F3+F5 整批做（0.5 天） | **整批做**：F1 影响数据不丢，其余三项都是同一轮顺手可验的小修 |
 | D7 | F1 的锁方案 | **PUT 串行 + 写入时合并**（推荐）：既消除导入被回滚，又保证"自启副作用"与文件里的值一致；备选"只做写入时合并"仍留两个 PUT 互相覆盖 |
 | D8 | F2 的适配器匹配规则 | **精确 + `名字 <数字>` + `名字 (<数字>)`**，拒绝宽前缀（会误伤 `FreeV6TUN-old`） |
+| D9 | R8 范围 | **整批做**：G1 是唯一 P1，且修复只是改版本号 + 加一条 CI |
+| D10 | R9 是否一起做 | 建议一起：两项都小，且都在"异常路径"上（helper 半死 / 日志截断） |
+| D11 | R10 的覆盖率下限 | 先 55%（当前≈65%），只防跌；不设"必须上涨" |
 
 ## 7. 工作日志（随做随记，最新在上）
+
+- **2026-11-29（第二轮全面审查，未改代码）**：门禁复跑全绿（go test/vet/
+  staticcheck、node 60/60、check-fmt、cargo check）；测得覆盖率（CLI 0%、
+  stallhttp 0%、network 56.6%、helper 59.1%、mihomo 74.0%）；`govulncheck`
+  发现 **19 个可达的标准库 CVE**（修复到 Go 1.26.11，本机 1.26.3、CI 1.26.0）；
+  `deadcode` 找到 6 个不可达函数；CI 时长 109–125s；Dependabot 开放告警 0；
+  boot p50 30ms。前端走读确认 `pollStatus` 缺少单飞保护、日志截断按字节切。
+  产出 G1–G6 与 R8/R9/R10 三批（§5），等用户批准。运行实例已被用户关闭，
+  未做启停类实测。
 
 - **2026-11-29（R5-2 收尾：严格验签生效）**：用户手动上传了 `core-v0.3.0` 的
   `core.json`（maxApp 0.5.7）与 `core.json.sig`，并给 f6-core 加了
