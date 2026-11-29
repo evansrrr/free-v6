@@ -19,6 +19,3 @@ func InitProcessJob() error { return nil }
 
 // AssignProcess 在非 Windows 平台总是返回不支持。
 func (j *Job) AssignProcess(int) error { return ErrJobUnsupported }
-
-// Close 在非 Windows 平台是空操作。
-func (j *Job) Close() error { return nil }

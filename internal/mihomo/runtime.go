@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 var ErrBinaryNotFound = errors.New("mihomo runtime binary not found")
@@ -32,12 +31,4 @@ func ResolveBinary(explicit, root string) (string, error) {
 		return explicit, nil
 	}
 	return DiscoverBinary(root)
-}
-
-// RuntimeDir 返回内核目录（安装布局）。
-func RuntimeDir(root string) string {
-	if root == "" {
-		root = "."
-	}
-	return filepath.Join(root, "runtime")
 }

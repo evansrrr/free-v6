@@ -101,18 +101,3 @@ func Fingerprint(pub ed25519.PublicKey) string {
 	sum := sha256.Sum256(pub)
 	return hex.EncodeToString(sum[:8])
 }
-
-// PublicKey 按 id 查内置公钥。
-func PublicKey(keyID string) (ed25519.PublicKey, bool) {
-	pub, ok := keys[keyID]
-	return pub, ok
-}
-
-// KeyIDs 返回内置公钥的全部 id（排障与发布自检用；0 个表示本构建拒绝一切更新）。
-func KeyIDs() []string {
-	out := make([]string, 0, len(keys))
-	for id := range keys {
-		out = append(out, id)
-	}
-	return out
-}

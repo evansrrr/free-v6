@@ -16,10 +16,6 @@ var ProcessLog io.Writer = io.Discard
 // 桌面壳配合，混合版本也不会因为"拿不到 Job 名"而启动失败。
 var processJob *Job
 
-// JobActive 报告当前是否有可用的 Job。false 表示核心不会随 helper 退出
-// （非 Windows，或自加入与兜底挂接都失败）。
-func JobActive() bool { return processJob != nil }
-
 // assignCoreToJob 把刚启动的核心挂进进程级 Job。
 //
 // 正常情况下 helper 已经自加入，核心作为子进程会自动成为成员，这一步是

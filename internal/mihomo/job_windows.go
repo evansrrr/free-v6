@@ -74,13 +74,3 @@ func (j *Job) AssignProcess(pid int) error {
 	}
 	return nil
 }
-
-// Close 关闭 Job：所有成员进程会被立刻终止。
-func (j *Job) Close() error {
-	if j == nil || j.handle == 0 {
-		return nil
-	}
-	handle := j.handle
-	j.handle = 0
-	return windows.CloseHandle(handle)
-}

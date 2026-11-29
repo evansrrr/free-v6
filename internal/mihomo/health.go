@@ -79,25 +79,6 @@ func CheckController(ctx context.Context, address, secret string) (ControllerSta
 	return status, nil
 }
 
-func WaitHealthy(ctx context.Context, address, secret string, interval time.Duration) (ControllerStatus, error) {
-	if interval <= 0 {
-		interval = 100 * time.Millisecond
-	}
-	var lastErr error
-	for {
-		status, err := CheckController(ctx, address, secret)
-		if err == nil {
-			return status, nil
-		}
-		lastErr = err
-		select {
-		case <-ctx.Done():
-			return ControllerStatus{}, fmt.Errorf("mihomo controller health failed: %w (last error: %v)", ctx.Err(), lastErr)
-		case <-time.After(interval):
-		}
-	}
-}
-
 func ProbeIPv6Egress(ctx context.Context, url string, proxyAddr string) (EgressStatus, error) {
 	if url == "" {
 		return EgressStatus{}, fmt.Errorf("IPv6 egress URL is empty")
