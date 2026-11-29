@@ -238,7 +238,7 @@
 | # | 改进点 | 说明 | 谁来做 | 状态（2026-11-29） |
 |---|---|---|---|---|
 | R5-1 | **官网 `cleanUrls` 修复**（P0） | 唯一 P0：所有子页面直链 404 空体；含协议/隐私/下载/说明 | 用户（官网仓库推送）；本仓库侧已改完 | **已完成**：三条路径实测 200 且有内容 |
-| R5-2 | A2 内核清单 Ed25519 签名（复用应用更新密钥） | 内核以管理员执行，信任模型必须与应用更新对齐 | 跨仓库协调 | **客户端已就绪**：`core.json.sig` 存在即强制校验，坏签名拒绝；缺失时过渡放行并记日志。**待 f6-core 发布签名**，之后把 `coreSignatureRequired` 改为 true（一行） |
+| R5-2 | A2 内核清单 Ed25519 签名（复用应用更新密钥） | 内核以管理员执行，信任模型必须与应用更新对齐 | 跨仓库协调 | **客户端就绪 + f6-core 发布链已加签名**：`core.yml` 在生成清单后签名（缺 secret 直接失败），`compat.json` maxApp → 0.5.7，已推送 `a2fa257`。`v0.3.0` 的 `core.json`/`core.json.sig`/`SHA256SUMS.txt` 已生成并用内置公钥验过，**待上传到 release**（当前 PAT 无 f6-core 写权限）。上传后把 `coreSignatureRequired` 改 true |
 | R5-3 | 协议/隐私补「系统级变更」 | 同意的是「本地配置工具」，实际是系统级网络工具 | 用户审措辞 | **已完成**：协议 v1.3 §2.6（a–e），隐私 v1.4 §四.4 补出口探测；措辞沿用原文风格 |
 | R5-4 | 发 `v0.5.7-beta.3`（原计划正式版，按用户 2026-11-29 决定改为 beta.3） | 官方下载路径的用户拿不到批次 1–3 的全部修复 | 用户打 tag（约定：仅用户明确要求时） | **已准备**：`index.html` = v0.5.7-beta.3、CHANGELOG 改为 `[0.5.7-beta.3]`（安全/性能/变更/修复四段，风格与 beta.1/2 一致）。**未打 tag** |
 | R5-5 | 卸载体验：清计划任务与更新缓存 | 卸载后任务计划程序残留死任务；`%LOCALAPPDATA%` 留 8MB 安装包 | Agent | **已完成**：POSTUNINSTALL 无条件删 `FreeV6 Autostart` 与更新包（nsExec 静默，失败忽略）；被锁内核仍由 `/REBOOTOK` 兜底 |
@@ -293,6 +293,19 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
 | D8 | F2 的适配器匹配规则 | **精确 + `名字 <数字>` + `名字 (<数字>)`**，拒绝宽前缀（会误伤 `FreeV6TUN-old`） |
 
 ## 7. 工作日志（随做随记，最新在上）
+
+- **2026-11-29（R5-2 跨仓库落地）**：f6-core 仓库（`D:\Project WB\f6-core`）
+  `core.yml` 的 release job 增加 `Sign core manifest`：生成 `core.json` 后立刻
+  `openssl pkeyutl -sign`（Ed25519，与应用更新同一把钥匙），用导出的公钥回验，
+  再写 `v1.2026-11.<base64>` 信封；`FREEV6_UPDATE_SIGNING_KEY` 缺失时直接失败，
+  绝不发未签名清单。`compat.json` 的 `maxApp` 0.5.6 → **0.5.7**（0.5.7 客户端
+  从 beta.2 起就在跑 0.3.0，旧的 ceiling 让它们永远看不到内核更新）。已推送
+  `a2fa257`，CI 的 compile check 通过（同时证明工作流 YAML 合法）。
+  **openssl 与 Go 工具的签名逐字节一致**（同为 99 字节信封，仅行尾空白差），
+  所以流水线里不引 Go 工具也能对上客户端。`v0.3.0` 的签名资产已生成到
+  `D:\Project WB\f6-core-sign-out\`，用内置公钥 `-verify` 通过；**上传被
+  当前 PAT 的仓库范围挡住（403）**，需用户上传或用带 f6-core Contents:write 的
+  token。上传后我才把 `coreSignatureRequired` 改 true。
 
 - **2026-11-29（R5 实施批）**：按用户决定落地 R5-1/2/3/4/5，R5-6 延期。
   R5-2：`internal/mihomo` 拉 `core.json.sig` 并调 `appupdate.Verify`（复用应用更新
