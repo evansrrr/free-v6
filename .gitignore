@@ -14,15 +14,6 @@ state/
 *.local.json
 mihomo.yaml
 
-.agents/
-docs/agent/
-skills-lock.json
-.mimocode/
-.worktrees/
-.playwright-mcp/
-.workbuddy/
-.zwork/
-
 .vscode/
 .idea/
 .DS_Store
