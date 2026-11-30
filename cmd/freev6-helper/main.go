@@ -253,8 +253,7 @@ func main() {
 }
 
 func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodGet) {
 		return
 	}
 	pidPath := filepath.Join(h.root, "state", "mihomo.pid")
@@ -308,8 +307,7 @@ func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (h *helper) runtime(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodGet) {
 		return
 	}
 	core, err := mihomo.NewCoreStore(h.root).Active()
@@ -336,8 +334,7 @@ var checkCoreUpdate = mihomo.CheckCoreUpdate
 // runtimeCheck 比对发布清单，回答"有没有新内核"。带 ?force=1 时绕过缓存。
 // 网络失败不是致命错误：前端据此决定是否提示，不阻塞启动。
 func (h *helper) runtimeCheck(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodGet) {
 		return
 	}
 	check, err := checkCoreUpdate(h.root, request.URL.Query().Get("force") == "1")
@@ -377,8 +374,7 @@ var runtimeDownloadRun = runtimeDownloadRunState{}
 // downloadRuntime 触发后台下载并立即返回；进度由前端轮询
 // GET /api/v1/runtime/download/progress 获取（与更新下载同一套模式）。
 func (h *helper) downloadRuntime(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
 	// body 可选：{"force": true} 表示重装当前版本（修复损坏的内核）。
@@ -492,8 +488,7 @@ func coreDownloadBudget(manifest mihomo.CoreManifest) time.Duration {
 
 // runtimeDownloadProgress 供前端在下载期间每 300ms 轮询一次。
 func (h *helper) runtimeDownloadProgress(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodGet) {
 		return
 	}
 	var path, version, previous, warning, sha256Hex string
@@ -522,8 +517,7 @@ func (h *helper) runtimeDownloadProgress(writer http.ResponseWriter, request *ht
 // settings.json is overwritten with defaultSettings(). The running mihomo
 // (if any) is untouched — the frontend warns the user to stop first.
 func (h *helper) resetSettings(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
 	// 开机自启开着时撤销任务调度：先做有副作用的操作，失败则 500，
@@ -578,14 +572,8 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		}
 		writeJSON(writer, http.StatusOK, current)
 	case http.MethodPut:
-		body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 256<<10))
-		if err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体过大"})
-				return
-			}
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		body, ok := readBodyLimited(writer, request, 256<<10)
+		if !ok {
 			return
 		}
 		var current settings
@@ -603,13 +591,10 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		if current.CampusCIDRs == nil {
 			current.CampusCIDRs = defaultCampusCIDRs()
 		}
-		entries := make([]string, 0, len(current.CampusCIDRs))
-		for _, entry := range current.CampusCIDRs {
-			if err := mihomo.ValidateCampusTarget(entry); err != nil {
-				writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
-				return
-			}
-			entries = append(entries, strings.ToLower(strings.TrimSpace(entry)))
+		entries, err := normalizeValidatedEntries(current.CampusCIDRs, mihomo.ValidateCampusTarget)
+		if err != nil {
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
 		}
 		current.CampusCIDRs = entries
 		persisted, loadErr := h.loadSettings()
@@ -624,13 +609,10 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		// (possibly hand-edited) blacklist. The authoritative merge + persist
 		// happens under the settings write lock below.
 		mergeSettingsOnto(&current, persisted, body)
-		blacklistEntries := make([]string, 0, len(current.Blacklist))
-		for _, entry := range current.Blacklist {
-			if err := mihomo.ValidateDomain(entry); err != nil {
-				writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
-				return
-			}
-			blacklistEntries = append(blacklistEntries, strings.ToLower(strings.TrimSpace(entry)))
+		blacklistEntries, err := normalizeValidatedEntries(current.Blacklist, mihomo.ValidateDomain)
+		if err != nil {
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
 		}
 		current.Blacklist = blacklistEntries
 		// Re-merge against the freshest settings under the write lock, but do NOT
@@ -742,15 +724,13 @@ func (h *helper) clearLeftoverTunRoutes(reason string) int {
 }
 
 func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
 	// Decode and normalize before taking the proxy lock: a slow or oversized
 	// body must never hold the start/stop mutex (start/stop takes minutes).
 	var input proxyRequest
-	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 16<<10)).Decode(&input); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+	if !readJSONBody(writer, request, 16<<10, &input) {
 		return
 	}
 	if input.Mode == "" {
@@ -1337,8 +1317,7 @@ func recoverWinRTHotspot(originalProfile string) error {
 }
 
 func (h *helper) stopProxy(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
 	h.mu.Lock()
@@ -1368,13 +1347,11 @@ func (h *helper) stopProxy(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (h *helper) registerWarp(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
 	var input registerRequest
-	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 4<<10)).Decode(&input); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+	if !readJSONBody(writer, request, 4<<10, &input) {
 		return
 	}
 	if strings.TrimSpace(input.Name) == "" {
@@ -1642,4 +1619,20 @@ func readFileTail(path string, maxBytes int64) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(data)), nil
+}
+
+// normalizeValidatedEntries 把一组需要校验的目标统一转小写、去空格；任何一项
+// 非法就返回其校验错误。与 mihomo 的 normalizeCampusTargets / normalizeBlacklist
+// 不同：这里**不静默丢弃空项**——用户在设置里留空应该得到提示，而不是被悄悄
+// 忽略（去重与去空留给渲染阶段）。
+func normalizeValidatedEntries(values []string, validate func(string) error) ([]string, error) {
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		entry := strings.ToLower(strings.TrimSpace(value))
+		if err := validate(entry); err != nil {
+			return nil, err
+		}
+		result = append(result, entry)
+	}
+	return result, nil
 }

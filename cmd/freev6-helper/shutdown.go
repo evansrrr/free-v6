@@ -121,8 +121,7 @@ func (h *helper) logStopResult(result lifecycle.Result) {
 // TerminateProcess 会把一次热点还原切成半截。旧 helper 没有这个路由，壳侧
 // 会回落到 /proxy/stop。
 func (h *helper) shutdown(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodPost {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
 	if !h.lockWithin(shutdownLockBudget) {

@@ -257,13 +257,11 @@ type updateDownloadRequest struct {
 // updateDownload starts a background download; progress is polled through
 // GET /api/v1/update/progress while this request returns immediately.
 func (h *helper) updateDownload(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodPut {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodPut) {
 		return
 	}
 	var input updateDownloadRequest
-	if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+	if !readJSONBody(writer, request, 16<<10, &input) {
 		return
 	}
 	// 入参本身能判的错误同步返回。旧实现先回 200、再在后台 goroutine 里失败，
@@ -315,8 +313,7 @@ func (h *helper) updateDownload(writer http.ResponseWriter, request *http.Reques
 
 // updateProgress is polled by the frontend every 300ms during a download.
 func (h *helper) updateProgress(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodGet) {
 		return
 	}
 	var path string
@@ -666,8 +663,7 @@ var verifyUpdateSource = func(rawURL, sha string) error {
 //	{ok:true, update:false} when nothing newer exists or nothing is reachable
 //	(offline / private repo / mirror down — never an error, never blocking).
 func (h *helper) updateLatest(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodGet {
-		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
+	if !requireMethod(writer, request, http.MethodGet) {
 		return
 	}
 	client := &http.Client{Timeout: updateManifestFetchTimeout}
