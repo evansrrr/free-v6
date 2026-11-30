@@ -240,7 +240,7 @@
 | R3-2 | `MarkBad` 带时间戳与失败归因；被抑制的更新在 UI 显式提示「该版本曾启动失败，可强制重试」 | 一次环境性失败（杀软首扫>15s）= 该内核永久沉默 | `bad []string` 保留、新增 `badSince`，旧索引可读 | 中 | ★★★★☆ |
 | R3-3 | `publishSecret` 补非 NTFS 回退（`O_EXCL` + 读回校验，按注释本意） | 装到 exFAT/U 盘的用户的「永远无法启动」 | NTFS 行为不变 | 低 | ★★★☆☆ |
 | R3-4 | 内核下载：60s 单镜像硬上限→「最低吞吐阈值 + 总预算」；磁盘剩余空间预检；ENOSPC/截断分类文案 | 校园网限速 250–640KB/s 以下用户永远装不上；磁盘满提示「检查网络」 | 放宽上限会让蠕动镜像占满 4 分钟——用首 N 秒吞吐阈值规避 | 中 | ★★★★☆ |
-| R3-5 | 启动成功后隧道出口探测（复用闲置的 `ProbeIPv6Egress`，≤5s，失败不回滚，`/status` 回传 `tunnelDegraded`） | 现在「启动成功」只证明 9090 应答；WARP 凭据失效=静默假成功 | 前端 start 超时预算 +5s（api-timeouts 同步） | 中 | ★★★★☆ |
+| R3-5 | ~~启动成功后隧道出口探测~~（**2026-11-30 已移除，见 R11**：`api6.ipify.org` 在部分网络不可达，误报"免流可能无法访问公网"） | 现在「启动成功」只证明 9090 应答；WARP 凭据失效=静默假成功 | 前端 start 超时预算 +5s（api-timeouts 同步） | 中 | ★★★★☆ |
 | R3-6 | `core.json` 12 候选串行→并发（对齐应用更新的做法） | 前 2 个镜像黑洞时检查从 1.1s→13s | 并发压力可用「latest 组先行」缓解 | 低 | ★★★☆☆ |
 | R3-7 | `StopSession` 读快照/删快照进会话锁（或 CAS） | 跨进程（GUI+CLI）并发停止可能删掉新会话基线 | 锁持有仅 +几 ms | 低 | ★★★☆☆ |
 | R3-8 | 启动清理 `.incoming-*` 与 `%TEMP%/freev6-core-*`（按 mtime>1h） | 中断的更新各留 ~38MB 直到下次成功 | 与并发 ApplyUpdate 用 mtime 条件规避 | 低 | ★★★☆☆ |
@@ -337,6 +337,15 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
 
 **R10 验收**：`go test -cover ./...` 中 CLI 与 stallhttp 非 0；`deadcode -test` 输出为空；`go test -cover` 汇总 ≥55%；门禁绿。
 
+### R11 · 移除启动后的出口探测（状态：**已完成** 2026-11-30，用户要求）
+
+| # | 改动 | 原因 | 兼容性 | 风险 |
+|---|---|---|---|---|
+| R11-1 | 删除启动成功后的 `ProbeIPv6Egress` 探测：`/proxy/start` 不再返回 `egress`，`/status` 不再返回 `tunnelDegraded`/`tunnelError`，前端不再记红色日志；`internal/mihomo` 的 `ProbeIPv6Egress`/`EgressStatus` 一并删除 | 探测目标 `api6.ipify.org` 在部分网络（校园网/被墙/仅 v4 出口）不可达，5s 超时后必报"隧道出口探测失败，免流可能无法访问公网"——用户看到的是误报，反而以为软件坏了 | 前端对缺失字段用可选链，旧 UI + 新 helper 也不会报错；`/proxy/start` 只少一个字段 | 低（纯删除，保留 `/ipv6/probe` 的独立探测） |
+| R11-2 | start 超时档位 425s → **420s**（`api-timeouts`、`api-client` 兜底、测试断言同步） | 425s 是"最坏 405s + 5s 探测"；探测移除后 420s 仍有 15s 余量 | 无 | 无 |
+
+**R11 验收**：`go test ./...`、`node --test`、`go vet`、`staticcheck` 全绿；隔离实例启动后 `/proxy/start` 响应不含 `egress`、`/status` 不含 `tunnelDegraded`。
+
 ## 6. 待拍板决策（批内已含推荐，开工前确认）
 
 | # | 决策 | 推荐 |
@@ -354,6 +363,15 @@ handover 的每条数字与命令重新核对；`check-fmt.ps1` 绿；CI 绿。
 | D11 | R10 的覆盖率下限 | 先 55%（当前≈65%），只防跌；不设"必须上涨" |
 
 ## 7. 工作日志（随做随记，最新在上）
+
+- **2026-11-30（R11，用户要求）**：去掉启动成功后的出口探测。起因是实机日志
+  反复出现「隧道出口探测失败，免流可能无法访问公网（IPv6 egress probe timed
+  out … api6.ipify.org）」——目标是 IPv6-only 回显服务，校园网/仅 v4 出口下
+  必然超时，属误报。改动：`/proxy/start` 去掉 `egress`、`/status` 去掉
+  `tunnelDegraded`/`tunnelError`、前端删掉那条红色日志、`ProbeIPv6Egress` 与
+  `EgressStatus` 随之删除（`/ipv6/probe` 的独立探测保留）；start 档位
+  425s → 420s（探测那 5s 不再需要）。隐私 §四.4 的 ipify 说明与协议 2.6(e)
+  的"出口地址探测"同步撤掉，隐私版本回 v1.3（v1.4 的唯一改动就是这句）。
 
 - **2026-11-30（R10）**：`cmd/freev6` 新增 12 个用例（用法/版本/未知命令、干净
   root 的 status 与 stop、脏 pid、路径解析、原子写、坏 WARP 状态），覆盖率

@@ -170,7 +170,7 @@ docs/                     见 §12 的文档索引
 | GET | `/runtime/check` | 检查内核更新 | 30s |
 | GET/PUT | `/settings` | 读/写设置（部分字段可省略） | 10s |
 | POST | `/settings/reset` | 恢复默认（能修损坏的 settings.json） | 10s |
-| POST | `/proxy/start` | 启动免流（含 ≤5s 出口探测） | **425s** |
+| POST | `/proxy/start` | 启动免流 | **420s** |
 | POST | `/proxy/stop` | 停止免流 | **200s** |
 | POST | `/shutdown` | 收尾并退出（壳退出/更新用） | 6s（壳侧） |
 | POST | `/warp/register` | 注册 WARP 设备 | 35s |
@@ -234,7 +234,7 @@ docs/                     见 §12 的文档索引
 6. 热点共享：探测（30s）→ 切换（120s）→ 失败回滚（60s）；失败**不阻断**免流。
 7. 返回 `{running:true, hotspot, controllerSecret, core, network}`。
 
-> 最坏耗时 ≈ 405s（各阶段之和 + 出口探测）。前端档位 425s 由此而来；把某一阶段预算调大时，
+> 最坏耗时 ≈ 400s（各阶段之和）。前端档位 420s 由此而来；把某一阶段预算调大时，
 > 必须同步 `api-timeouts.js` 与 `tests/api-timeouts.test.js`。
 
 ### 5.2 停止（唯一顺序）
