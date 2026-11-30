@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// 公告板：唯一发布入口是仓库根目录的 notice.json（见 docs/notice.md），
+// 公告板：唯一发布入口是仓库根目录的 notice.json（说明见维护者本地 docs/notice.md），
 // 客户端不直连 GitHub——helper 承担拉取、解析、过期过滤与本机缓存，
 // 与更新检查共用同一套「镜像前缀 + 直连兜底 + 静默失败」策略：
 // api.github.com 有 60 次/小时/IP 的共享配额且大陆经常不可达，

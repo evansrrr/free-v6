@@ -217,7 +217,7 @@ jobs:
           SIGNING_KEY: ${{ secrets.FREEV6_UPDATE_SIGNING_KEY }}
         run: |
           if (-not $env:SIGNING_KEY) {
-            throw '缺少 Secret FREEV6_UPDATE_SIGNING_KEY：拒绝产出未签名版本（新客户端会拒绝这类清单）。见 docs/release.md「签名密钥运维」。'
+            throw '缺少 Secret FREEV6_UPDATE_SIGNING_KEY：拒绝产出未签名版本（新客户端会拒绝这类清单）。见维护者本地 docs/release.md「签名密钥运维」（不入库）。'
           }
           # 客户端按原始字节验签，也必须能按 UTF-8 直接解析：BOM 会让首字节不是 '{'。
           $bytes = [IO.File]::ReadAllBytes('version.json')

@@ -5,7 +5,7 @@ package mihomo
 import "errors"
 
 // Job 在非 Windows 平台没有等价物：进程退出后核心会成为孤儿，这是已知限制
-// （见 docs/design 的批次 2 计划）。
+// （见维护者本地的批次 2 计划）。
 type Job struct{}
 
 // ErrJobUnsupported 表示当前平台没有 Job Object。
