@@ -505,7 +505,7 @@ mod process_memory {
         let estimate = counters.WorkingSetSize / PAGE_SIZE as usize + 8192;
         let bytes = std::mem::size_of::<usize>()
             + estimate * std::mem::size_of::<PSAPI_WORKING_SET_BLOCK>();
-        let mut buf: Vec<u64> = vec![0; (bytes + 7) / 8];
+        let mut buf: Vec<u64> = vec![0; bytes.div_ceil(8)];
         let info = buf.as_mut_ptr() as *mut PSAPI_WORKING_SET_INFORMATION;
         if QueryWorkingSet(handle, info as *mut std::ffi::c_void, bytes as u32) == 0 {
             // 缓冲区不足（期间工作集暴涨）→ 退回总工作集，宁可偏高也不报 0
@@ -658,6 +658,10 @@ fn set_background(app: tauri::AppHandle, mode: String, dark: Option<bool>) -> Re
                 "default"
             }
         }
+        // blur 同属「模糊背后内容」，样式并入亚克力，所以两个分支返回同一个值。
+        // clippy 建议把它塌成 match guard，但那会把两个副作用调用写进 guard——
+        // 可读性更差，显式 allow 更诚实。
+        #[allow(clippy::if_same_then_else)]
         "acrylic" => {
             if window_vibrancy::apply_acrylic(&window, Some(tint)).is_ok() {
                 "acrylic"
@@ -905,15 +909,14 @@ const SW_SHOW: i32 = 5;
 fn warn_helper_blocked(detail: &str, log_path: Option<&std::path::Path>) {
     let to_wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let title: Vec<u16> = to_wide("FreeV6 组件异常");
-    let mut body = format!(
-        "freev6 的核心组件（freev6-helper.exe）没有正常运行。\n\n\
+    let mut body = "freev6 的核心组件（freev6-helper.exe）没有正常运行。\n\n\
         常见原因：\n\
         1. 已经有一个 freev6（或上次没退干净的 freev6-helper.exe）占着本地端口；\n\
         2. 杀毒软件把未签名的组件误判并隔离；\n\
         3. 安装目录被移动，组件文件缺失。\n\n\
         可以先试：任务管理器里结束所有 freev6-helper.exe，再重新打开软件。\n\
         仍不行就把下面的详细信息发给我们。"
-    );
+        .to_string();
     // 日志位置按钮：弹窗已列 3 条原因，但用户不知道日志在哪。有路径时把
     // 「确定」变成“打开日志文件夹”，取消仍是关闭。
     let can_open_logs = log_path.is_some();

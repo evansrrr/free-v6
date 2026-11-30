@@ -112,6 +112,11 @@ jobs:
           workspaces: src-tauri
       # --locked: Cargo.lock is tracked; never re-resolve upstream crates in CI.
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+      # 与 check 复用同一份编译缓存；-D warnings 让机械问题（div_ceil、同块 if、
+      # 无参 format!）不再堆积。工具链是 stable，新的 lint 可能带来新警告——那时
+      # 修掉，而不是放宽门禁。
+      - name: Clippy
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       # FREEV6_TEST_MANIFEST swaps requireAdministrator for asInvoker in the TEST
       # binary only (build.rs): without it the suite dies unelevated with os error
       # 740 before the first test runs. Production builds keep the UAC prompt.
