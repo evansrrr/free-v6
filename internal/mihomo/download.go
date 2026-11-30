@@ -246,7 +246,8 @@ func extractArchive(archivePath, destPath string) error {
 }
 
 func writeLimited(source io.Reader, destPath string) error {
-	output, err := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o700)
+	// 0700 是有意的：这是要被执行的内核二进制（gosec 规则按普通数据文件判 G302）。
+	output, err := os.OpenFile(destPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o700) // #nosec G302 -- executable payload
 	if err != nil {
 		if isDiskFull(err) {
 			return fmt.Errorf("磁盘空间不足，无法写入内核文件: %w", err)

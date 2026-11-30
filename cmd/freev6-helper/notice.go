@@ -274,11 +274,11 @@ func (h *helper) saveNoticeCache(payload noticePayload, now time.Time) {
 		return
 	}
 	path := h.noticeCachePath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return
 	}
 	temp := path + ".tmp"
-	if err := os.WriteFile(temp, data, 0o644); err != nil {
+	if err := os.WriteFile(temp, data, 0o600); err != nil {
 		return
 	}
 	if err := os.Rename(temp, path); err != nil {
