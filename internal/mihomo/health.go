@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
-	netURL "net/url"
 	"strings"
 	"time"
 )
@@ -22,10 +20,6 @@ type ControllerStatus struct {
 type ProxyStatus struct {
 	Type string `json:"type"`
 	Now  string `json:"now"`
-}
-
-type EgressStatus struct {
-	Address string
 }
 
 func WaitReady(ctx context.Context, address string, interval time.Duration) error {
@@ -77,71 +71,6 @@ func CheckController(ctx context.Context, address, secret string) (ControllerSta
 		return ControllerStatus{}, fmt.Errorf("mihomo proxy group %q is missing", NodeSelectionGroup)
 	}
 	return status, nil
-}
-
-func ProbeIPv6Egress(ctx context.Context, url string, proxyAddr string) (EgressStatus, error) {
-	if url == "" {
-		return EgressStatus{}, fmt.Errorf("IPv6 egress URL is empty")
-	}
-	transport := &http.Transport{}
-	if proxyAddr != "" {
-		proxyURL, err := netURL.Parse("http://" + proxyAddr)
-		if err != nil {
-			return EgressStatus{}, fmt.Errorf("parse proxy address %q: %w", proxyAddr, err)
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
-	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
-	var lastErr error
-	for attempt := 0; attempt < 12; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return EgressStatus{}, fmt.Errorf("IPv6 egress probe timed out: %w (last: %v)", ctx.Err(), lastErr)
-			case <-time.After(3 * time.Second):
-			}
-		}
-		status, err := probeIPv6EgressOnce(ctx, client, url)
-		if err == nil {
-			return status, nil
-		}
-		lastErr = err
-	}
-	return EgressStatus{}, fmt.Errorf("IPv6 egress probe failed after retries: %w", lastErr)
-}
-
-func probeIPv6EgressOnce(ctx context.Context, client *http.Client, url string) (EgressStatus, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return EgressStatus{}, err
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return EgressStatus{}, fmt.Errorf("request IPv6 egress URL: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return EgressStatus{}, fmt.Errorf("IPv6 egress URL returned HTTP %s", response.Status)
-	}
-	var body struct {
-		Address string `json:"ip"`
-	}
-	if strings.Contains(response.Header.Get("Content-Type"), "application/json") {
-		if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
-			return EgressStatus{}, fmt.Errorf("decode IPv6 egress response: %w", err)
-		}
-	} else {
-		data, err := io.ReadAll(io.LimitReader(response.Body, 256))
-		if err != nil {
-			return EgressStatus{}, fmt.Errorf("read IPv6 egress response: %w", err)
-		}
-		body.Address = strings.TrimSpace(string(data))
-	}
-	address := net.ParseIP(strings.TrimSpace(body.Address))
-	if address == nil || address.To4() != nil {
-		return EgressStatus{}, fmt.Errorf("egress response is not an IPv6 address: %q", body.Address)
-	}
-	return EgressStatus{Address: address.String()}, nil
 }
 
 func getControllerJSON(ctx context.Context, client *http.Client, url, secret string, target any) error {

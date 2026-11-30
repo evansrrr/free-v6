@@ -88,12 +88,6 @@ type helper struct {
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
-	// 隧道出口探测结果（R3-5）：启动成功后 ≤5s 探测一次公网 IPv6 回显，
-	// 失败不回滚也不阻断启动，只作为 tunnelDegraded 暴露给 /status。
-	tunnelMu          sync.Mutex
-	tunnelDegraded    bool
-	tunnelEgressError string
-	tunnelEgressIP    string
 }
 
 type settings struct {
@@ -299,10 +293,6 @@ func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 			hotspot = map[string]any{"shared": true, "active": network.HotspotActive(snap.Hotspot), "path": snap.Hotspot.Path}
 		}
 	}
-	// R3-5：出口降级状态在锁内读，避免与启动线程的探测写入竞争。
-	h.tunnelMu.Lock()
-	tunnelDegraded, tunnelError := h.tunnelDegraded, h.tunnelEgressError
-	h.tunnelMu.Unlock()
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok":               true,
 		"root":             h.root,
@@ -314,9 +304,6 @@ func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 		"settingsError":    settingsError,
 		"hotspot":          hotspot,
 		"controllerSecret": controllerSecret,
-		// R3-5：隧道出口降级状态（启动时探测，停止时清除）。
-		"tunnelDegraded": tunnelDegraded,
-		"tunnelError":    tunnelError,
 	})
 }
 
@@ -843,10 +830,7 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	if baseline.leftoverWarning != "" {
 		networkNotice = map[string]any{"warning": baseline.leftoverWarning, "failed": baseline.leftoverFailed}
 	}
-	// R3-5：启动成功后探测一次隧道出口（≤5s，失败不回滚不阻断）——
-	// 此前"启动成功"只证明 9090 应答，WARP 凭据失效=静默假成功。
-	egress := h.probeTunnelEgress()
-	writeJSON(writer, http.StatusOK, map[string]any{"running": true, "hotspot": hotspotResult, "controllerSecret": rendered.controllerSecret, "core": core.Version, "network": networkNotice, "egress": egress})
+	writeJSON(writer, http.StatusOK, map[string]any{"running": true, "hotspot": hotspotResult, "controllerSecret": rendered.controllerSecret, "core": core.Version, "network": networkNotice})
 }
 
 // startOutlets 汇集阶段一（出口解析）的结果。
@@ -1177,48 +1161,6 @@ func (h *helper) startTunnel(request *http.Request, rendered *renderedStart) (mi
 	return core, nil
 }
 
-// tunnelEgressURL 是隧道出口探测目标（IPv6-only 回显服务）。var 便于测试注入。
-var tunnelEgressURL = "https://api6.ipify.org/?format=json"
-
-// tunnelEgressBudget 是出口探测的硬预算：失败不回滚，不能把启动拖长太多。
-const tunnelEgressBudget = 5 * time.Second
-
-// probeTunnelEgress 探测一次公网 IPv6 出站并记录结论。探测走 TUN 路由
-// （直连即过隧道），rule 模式下公网目标命中 MATCH 走 WARP；direct/全局
-// 模式或目标被直连规则放行时是假阴性——字段只作提示，不参与控制流。
-// 客户端断开也不能把探测留在半路：ctx 用 WithoutCancel（R3-9 同口径）。
-func (h *helper) probeTunnelEgress() map[string]any {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), tunnelEgressBudget)
-	defer cancel()
-	status, err := mihomo.ProbeIPv6Egress(ctx, tunnelEgressURL, "")
-	result := map[string]any{"degraded": err != nil}
-	h.tunnelMu.Lock()
-	if err != nil {
-		h.tunnelDegraded = true
-		h.tunnelEgressError = err.Error()
-		h.tunnelEgressIP = ""
-		result["error"] = err.Error()
-		fmt.Fprintf(os.Stderr, "helper: tunnel egress probe failed: %v\n", err)
-	} else {
-		h.tunnelDegraded = false
-		h.tunnelEgressError = ""
-		h.tunnelEgressIP = status.Address
-		result["ip"] = status.Address
-	}
-	h.tunnelMu.Unlock()
-	return result
-}
-
-// clearTunnelEgress 停止免流时清掉上一次的探测结论：隧道已经不存在，
-// "降级"不再有意义。
-func (h *helper) clearTunnelEgress() {
-	h.tunnelMu.Lock()
-	h.tunnelDegraded = false
-	h.tunnelEgressError = ""
-	h.tunnelEgressIP = ""
-	h.tunnelMu.Unlock()
-}
-
 // applyHotspotShare 执行移动热点上游切换（ICS 拓扑方案）。开关关 → disabled；
 // 热点未运行 → not-running；切换失败 → 回滚基线并返回 failed。成功时把
 // Hotspot 元数据写回快照，供 /status 探测与停止免流时还原。任何失败都只
@@ -1409,8 +1351,6 @@ func (h *helper) stopProxy(writer http.ResponseWriter, request *http.Request) {
 	}
 	// 记下停止完成的时刻：紧接着的 IPv6 前置检查据此判断"还在过渡态"。
 	h.markStopped()
-	// R3-5：隧道已经不存在，上一次的出口探测结论不再有意义。
-	h.clearTunnelEgress()
 	// 不论热点还原成败都回 200：否则前端会把"已停止"读成"还在运行"。失败
 	// 通过结构化字段回传，快照保留给下次启动自愈。
 	response := map[string]any{"running": false}

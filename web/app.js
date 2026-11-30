@@ -8,8 +8,6 @@ const state = {
   // 提前禁用 FAB 并说明原因。null = 未知（helper 未连上或非 Windows）。
   isAdmin: null,
   adminFabWarned: false,
-  // R3-5：最近一次启动的隧道出口降级标记（来自 /status）。
-  tunnelDegraded: false,
   mode: 'rule',
   cidrs: [],
   devMode: false,
@@ -451,11 +449,6 @@ async function startProxyFlow(auto = false) {
     if (typeof started.controllerSecret === 'string') state.controllerSecret = started.controllerSecret;
     reportHotspotResult(started?.hotspot, auto);
     reportNetworkNotice(started?.network);
-    // R3-5：出口探测结论只记日志——降级说明隧道公网出站失败（典型：WARP
-    // 凭据失效），但免流本身已启动，回滚只会更糟。
-    if (started?.egress?.degraded) {
-      addLog(`隧道出口探测失败，免流可能无法访问公网（${started.egress.error || '超时'}）。免流已启动，可稍后在日志中复查。`, true);
-    }
     addLog(auto ? '自动启动免流成功' : '免流模式已启动');
     autoDelayTestAfterStart();
     return { ok: true };
@@ -2310,9 +2303,7 @@ async function pollStatus() {
     const isRunning = Boolean(status.proxy?.running);
     // R3-11：helper 每轮都探测管理员态；非管理员 + 未运行时提前禁用 FAB
     // （启动必被 403 admin-required 拒绝，与其让用户点了再失败，不如先说。
-    // R3-5：隧道降级标记随 /status 回灌，仅在运行时有意义。
     state.isAdmin = typeof status.admin === 'boolean' ? status.admin : null;
-    state.tunnelDegraded = Boolean(status.tunnelDegraded && isRunning);
     syncFabAdmin();
     // 启停操作期间（opGen 变化）不回灌 running：见 proxyOpGen 声明处的说明。
     if (opGenAtStart === proxyOpGen && wasRunning !== isRunning) {

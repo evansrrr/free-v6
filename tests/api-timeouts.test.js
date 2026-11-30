@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { timeoutFor, DEFAULT_TIMEOUT_MS } = require('../web/lib/api-timeouts.js');
 
 test('long server budgets get the long client tier', () => {
-  assert.equal(timeoutFor('/proxy/start'), 425000);
+  assert.equal(timeoutFor('/proxy/start'), 420000);
   assert.equal(timeoutFor('/proxy/stop'), 200000);
   assert.equal(timeoutFor('/chain'), 45000);
   assert.equal(timeoutFor('/chain/refresh'), 45000);
@@ -60,8 +60,7 @@ test('start timeout covers the stacked stage budgets', () => {
     30000 + // DNS 修复
     15000 + // 链式/备用配置自检
     10000 + // 网络快照
-    5000 + // 权限检查
-    5000; // 隧道出口探测（R3-5，启动成功后 ≤5s）
+    5000; // 权限检查
   assert.ok(
     timeoutFor('/proxy/start') >= worst + 10000,
     `start timeout ${timeoutFor('/proxy/start')}ms must cover the ${worst}ms worst case plus 10s`

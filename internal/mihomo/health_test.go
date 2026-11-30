@@ -108,35 +108,3 @@ func TestCheckControllerRequiresNodeSelectionGroup(t *testing.T) {
 		t.Fatalf("expected missing proxy group error, got %v", err)
 	}
 }
-
-func TestProbeIPv6Egress(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		writer.Header().Set("Content-Type", "text/plain")
-		_, _ = writer.Write([]byte("2001:db8::42\n"))
-	}))
-	defer server.Close()
-
-	status, err := ProbeIPv6Egress(context.Background(), server.URL, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.Address != "2001:db8::42" {
-		t.Fatalf("unexpected IPv6 address %q", status.Address)
-	}
-}
-
-func TestProbeIPv6EgressRejectsIPv4(t *testing.T) {
-	if testing.Short() {
-		// 12 次尝试 × 3s 间隔的真实预算重试环（~33s，占包耗时的大头）：
-		// 本地快速循环用 -short 跳过；CI 不带 -short 照常跑。
-		t.Skip("real-budget retry loop (~33s); CI runs it without -short")
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		_, _ = writer.Write([]byte("192.0.2.42\n"))
-	}))
-	defer server.Close()
-
-	if _, err := ProbeIPv6Egress(context.Background(), server.URL, ""); err == nil {
-		t.Fatal("expected IPv4 egress to be rejected")
-	}
-}
