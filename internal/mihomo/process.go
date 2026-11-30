@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -241,7 +242,10 @@ func readPID(path string) (int, error) {
 		return 0, err
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 {
+	// Windows 的 PID 是 DWORD：超过 32 位的值转 uint32 会回绕，后续
+	// OpenProcess / processImagePath 会去查另一个进程（image 校验能兜住不误杀，
+	// 但会把"核心在跑"判成没跑）。损坏或手改的 pid 文件必须在这里就拒绝。
+	if err != nil || pid <= 0 || pid > math.MaxUint32 {
 		return 0, fmt.Errorf("invalid pid file %q", path)
 	}
 	return pid, nil

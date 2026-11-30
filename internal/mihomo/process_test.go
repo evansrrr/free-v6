@@ -155,3 +155,56 @@ func TestCoreMetaRoundTrip(t *testing.T) {
 		t.Fatal("meta must be gone after removeCoreMeta")
 	}
 }
+
+// Windows 的 PID 是 DWORD：pid 文件里的值超过 32 位时，uint32(pid) 会回绕，
+// 后续 OpenProcess / processImagePath 会去查另一个进程。损坏或手改的 pid
+// 文件必须在校验处就被拒绝，而不是让它回绕后误判"核心还在跑"。
+func TestReadPIDRejectsValuesThatWouldWrap(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		content string
+		wantPID int
+		wantOK  bool
+	}{
+		{"normal", "4321\n", 4321, true},
+		{"zero", "0", 0, false},
+		{"negative", "-7", 0, false},
+		{"one_over_uint32", "4294967296", 0, false},
+		{"huge", "99999999999", 0, false},
+		{"garbage", "abc", 0, false},
+		{"empty", "", 0, false},
+	}
+	for _, c := range cases {
+		path := filepath.Join(dir, c.name+".pid")
+		if err := os.WriteFile(path, []byte(c.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pid, err := readPID(path)
+		if c.wantOK {
+			if err != nil || pid != c.wantPID {
+				t.Fatalf("%s: pid=%d err=%v, want %d/nil", c.name, pid, err, c.wantPID)
+			}
+			continue
+		}
+		if err == nil {
+			t.Fatalf("%s: expected rejection, got pid %d", c.name, pid)
+		}
+	}
+}
+
+// 越界的 pid 文件等同于"上次没写干净"：Status 应当把文件删掉并报"没在跑"，
+// 而不是把回绕后的 PID 当成一个真实进程去查。
+func TestStatusDiscardsAnOutOfRangePidFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mihomo.pid")
+	if err := os.WriteFile(path, []byte("99999999999"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pid, running, err := Status(path)
+	if err != nil || running || pid != 0 {
+		t.Fatalf("pid=%d running=%v err=%v, want 0/false/nil", pid, running, err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("invalid pid file must be removed, stat err = %v", statErr)
+	}
+}
