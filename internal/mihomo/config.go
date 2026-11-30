@@ -178,20 +178,11 @@ func Render(w warp.Device) (string, error) {
 
 func RenderWithOptions(w warp.Device, options RenderOptions) (string, error) {
 	cloud := len(options.CloudNodes) > 0
-	// 校园模式下设备凭据完全用不上：网关由云端节点自己带，本地不需要
-	// WARP 注册结果。空 Device 在校验阶段必须放行，否则学生永远启不了。
-	if !cloud {
-		for name, value := range map[string]string{"private key": w.PrivateKey, "peer public key": w.PeerPublicKey, "IPv4": w.IPv4, "IPv6": w.IPv6} {
-			if strings.TrimSpace(value) == "" {
-				return "", fmt.Errorf("missing %s", name)
-			}
-		}
-	}
 	if options.Mode == "" {
 		options.Mode = ModeRule
 	}
-	if options.Mode != ModeRule && options.Mode != ModeGlobal && options.Mode != ModeDirect {
-		return "", fmt.Errorf("unsupported mihomo mode %q", options.Mode)
+	if err := validateRenderOptions(w, options, cloud); err != nil {
+		return "", err
 	}
 	campusTargets, err := normalizeCampusTargets(options.CampusCIDRs)
 	if err != nil {
@@ -204,100 +195,141 @@ func RenderWithOptions(w warp.Device, options RenderOptions) (string, error) {
 
 	var b strings.Builder
 	b.WriteString(configHeader)
-	if options.ControllerSecret != "" {
-		// Top-level YAML key: placement is irrelevant to mihomo, keeping it
-		// next to external-controller in the header would require splitting
-		// the const template for no functional gain.
-		fmt.Fprintf(&b, "secret: %q\n\n", options.ControllerSecret)
+	writeRenderHeader(&b, options)
+	names := writeRenderProxies(&b, w, options, cloud)
+	writeRenderGroups(&b, options, names)
+	writeRenderRules(&b, options, cloud, campusTargets, blacklist)
+	return b.String(), nil
+}
+
+// validateRenderOptions 校验渲染入参。校园模式下设备凭据完全用不上：网关由
+// 云端节点自己带，本地不需要 WARP 注册结果——空 Device 必须放行，否则学生
+// 永远启不了。其余模式缺任何一项都直接失败。
+func validateRenderOptions(w warp.Device, options RenderOptions, cloud bool) error {
+	if !cloud {
+		for name, value := range map[string]string{
+			"private key":     w.PrivateKey,
+			"peer public key": w.PeerPublicKey,
+			"IPv4":            w.IPv4,
+			"IPv6":            w.IPv6,
+		} {
+			if strings.TrimSpace(value) == "" {
+				return fmt.Errorf("missing %s", name)
+			}
+		}
 	}
-	// device: 固定 TUN 适配器显示名，供 ICS 热点共享（internal/network/ics）
-	// 按名识别 FreeV6 的虚拟网卡，不依赖 mihomo 默认名。
-	// TUN 用 system 栈：内核不再带 with_gvisor，mixed/gvisor 起不来；
-	// system 由 sing-tun 自己的 gtcpip 实现，TCP 路径与原来的 mixed 完全一致。
-	fmt.Fprintf(&b, "mode: %s\n\ntun:\n  enable: true\n  device: FreeV6TUN\n  stack: system\n  auto-route: true\n  auto-detect-interface: true\n  strict-route: true\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n\nproxies:\n", options.Mode)
+	if options.Mode != ModeRule && options.Mode != ModeGlobal && options.Mode != ModeDirect {
+		return fmt.Errorf("unsupported mihomo mode %q", options.Mode)
+	}
+	return nil
+}
+
+// writeRenderHeader 输出 secret 与 mode/tun 段。secret 是顶层键，位置对 mihomo
+// 无意义，放在 external-controller 旁就得拆 const 模板，不划算。
+//
+// device 固定为 FreeV6TUN：供 ICS 热点共享（internal/network/ics）按名识别
+// FreeV6 的虚拟网卡，不依赖 mihomo 默认名。TUN 用 system 栈：内核不再带
+// with_gvisor，mixed/gvisor 起不来；system 由 sing-tun 自己的 gtcpip 实现，
+// TCP 路径与原来的 mixed 完全一致。
+func writeRenderHeader(b *strings.Builder, options RenderOptions) {
+	if options.ControllerSecret != "" {
+		fmt.Fprintf(b, "secret: %q\n\n", options.ControllerSecret)
+	}
+	fmt.Fprintf(b, "mode: %s\n\ntun:\n  enable: true\n  device: FreeV6TUN\n  stack: system\n  auto-route: true\n  auto-detect-interface: true\n  strict-route: true\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n\nproxies:\n", options.Mode)
+}
+
+// writeRenderProxies 输出 proxies 段并返回全部出口名。校园模式只渲染云端节点
+// ——两种模式改的是同一个出口，叠加只会让"到底走的哪条"不可解释。
+func writeRenderProxies(b *strings.Builder, w warp.Device, options RenderOptions, cloud bool) []string {
 	var names []string
 	if cloud {
-		// 校园模式：云端节点即出口，不渲染内置接入点，也不叠链式代理
-		// （两种模式改的是同一个出口，叠加只会让"到底走的哪条"不可解释）。
 		for _, node := range options.CloudNodes {
 			names = append(names, node.Name)
-			writeChainProxyBlock(&b, node.YAML)
+			writeChainProxyBlock(b, node.YAML)
 		}
-	} else {
-		for _, endpoint := range endpoints {
-			name := endpointName(endpoint.Server, endpoint.Port)
-			names = append(names, name)
-			fmt.Fprintf(&b, "  - name: %s\n    type: masque\n    server: \"%s\"\n    port: %d\n    private-key: %s\n    public-key: %s\n    ip: %s\n    ipv6: %s\n    mtu: 1280\n    udp: true\n    remote-dns-resolve: true\n    dns: [1.1.1.1, 2606:4700:4700::1111]\n", name, endpoint.Server, endpoint.Port, w.PrivateKey, w.PeerPublicKey, w.IPv4, w.IPv6)
-		}
-		// 链式代理：自带 dialer-proxy 的重发射块追加进同一 proxies 列表
-		// （缩进对齐既有 2 空格项，混缩进是 YAML 解析错误）
-		for _, chain := range options.ChainProxies {
-			writeChainProxyBlock(&b, chain.YAML)
-		}
+		return names
 	}
+	for _, endpoint := range endpoints {
+		name := endpointName(endpoint.Server, endpoint.Port)
+		names = append(names, name)
+		fmt.Fprintf(b, "  - name: %s\n    type: masque\n    server: \"%s\"\n    port: %d\n    private-key: %s\n    public-key: %s\n    ip: %s\n    ipv6: %s\n    mtu: 1280\n    udp: true\n    remote-dns-resolve: true\n    dns: [1.1.1.1, 2606:4700:4700::1111]\n", name, endpoint.Server, endpoint.Port, w.PrivateKey, w.PeerPublicKey, w.IPv4, w.IPv6)
+	}
+	// 链式代理：自带 dialer-proxy 的重发射块追加进同一 proxies 列表
+	// （缩进对齐既有 2 空格项，混缩进是 YAML 解析错误）
+	for _, chain := range options.ChainProxies {
+		writeChainProxyBlock(b, chain.YAML)
+	}
+	return names
+}
 
+// writeRenderGroups 输出 proxy-groups 段。手动/自动/故障转移三组都指向同一批
+// 出口名；链式启用时额外追加链式分组。
+func writeRenderGroups(b *strings.Builder, options RenderOptions, names []string) {
 	b.WriteString("\nproxy-groups:\n")
 	b.WriteString("  - name: 🚀 节点选择\n    type: select\n    proxies:\n      - ♻️ 自动选择\n      - 🔄 故障转移\n      - ☑️ 手动切换\n\n")
 	b.WriteString("  - name: GLOBAL\n    type: select\n    proxies:\n      - ♻️ 自动选择\n      - 🔄 故障转移\n      - ☑️ 手动切换\n\n")
-	writeProxyGroup(&b, "☑️ 手动切换", "select", "", names)
-	writeProxyGroup(&b, "♻️ 自动选择", "url-test", "    url: http://www.gstatic.com/generate_204\n    interval: 600\n    tolerance: 50\n    lazy: false\n", names)
-	writeProxyGroup(&b, "🔄 故障转移", "fallback", "    url: http://www.gstatic.com/generate_204\n    interval: 600\n", names)
+	writeProxyGroup(b, "☑️ 手动切换", "select", "", names)
+	writeProxyGroup(b, "♻️ 自动选择", "url-test", "    url: http://www.gstatic.com/generate_204\n    interval: 600\n    tolerance: 50\n    lazy: false\n", names)
+	writeProxyGroup(b, "🔄 故障转移", "fallback", "    url: http://www.gstatic.com/generate_204\n    interval: 600\n", names)
 	if len(options.ChainProxies) > 0 {
-		writeChainGroup(&b, options.ChainProxies)
+		writeChainGroup(b, options.ChainProxies)
 	}
 	b.WriteString("  - name: 🛑 全球拦截\n    type: select\n    proxies:\n      - REJECT\n\n")
 	b.WriteString("  - name: 🐟 漏网之鱼\n    type: select\n    proxies:\n      - 🚀 节点选择\n      - ♻️ 自动选择\n\n")
+}
 
-	// 链式模式 = 全流量经自有代理：国内规则集原来只通向接入点（WARP
-	// 出口），与 MATCH→链式 形成“国内走 WARP、其他走自有代理”的出口
-	// 分裂，且规则集后台拉取还会绕链外联。链式启用时整体不渲染
-	// providers 与 RULE-SET 规则，非豁免流量统一 MATCH→🔗。
+// writeRenderRules 输出 rule-providers 与 rules 段。
+//
+// 链式模式 = 全流量经自有代理：国内规则集原来只通向接入点（WARP 出口），
+// 与 MATCH→链式 形成"国内走 WARP、其他走自有代理"的出口分裂，且规则集后台
+// 拉取还会绕链外联。链式启用时整体不渲染 providers 与 RULE-SET 规则，
+// 非豁免流量统一 MATCH→🔗。
+func writeRenderRules(b *strings.Builder, options RenderOptions, cloud bool, campusTargets, blacklist []string) {
 	if len(options.ChainProxies) == 0 {
 		b.WriteString("rule-providers:\n")
 		for _, ruleSet := range ruleSets {
-			fmt.Fprintf(&b, "  %s:\n    type: http\n    behavior: classical\n    format: text\n    interval: 86400\n    url: %s\n    path: ./ruleset/%s.list\n", ruleSet.Name, ruleSet.URL, ruleSet.Name)
+			fmt.Fprintf(b, "  %s:\n    type: http\n    behavior: classical\n    format: text\n    interval: 86400\n    url: %s\n    path: ./ruleset/%s.list\n", ruleSet.Name, ruleSet.URL, ruleSet.Name)
 		}
 	}
 	b.WriteString("\nrules:\n")
 	if !options.DevMode {
 		// Blacklist wins: block external domains before any bypass/proxy rules
 		for _, domain := range blacklist {
-			fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,%s,REJECT\n", domain)
+			fmt.Fprintf(b, "  - DOMAIN-SUFFIX,%s,REJECT\n", domain)
 		}
 	}
 	for _, target := range campusTargets {
 		if !strings.Contains(target, "/") {
 			// Domain entry: bypass WARP for the domain and all of its subdomains
-			fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,%s,DIRECT\n", target)
+			fmt.Fprintf(b, "  - DOMAIN-SUFFIX,%s,DIRECT\n", target)
 			continue
 		}
 		kind := "IP-CIDR"
 		if strings.Contains(target, ":") {
 			kind = "IP-CIDR6"
 		}
-		fmt.Fprintf(&b, "  - %s,%s,DIRECT,no-resolve\n", kind, target)
+		fmt.Fprintf(b, "  - %s,%s,DIRECT,no-resolve\n", kind, target)
 	}
 	if len(options.ChainProxies) == 0 {
 		for _, ruleSet := range ruleSets {
-			fmt.Fprintf(&b, "  - RULE-SET,%s,%s\n", ruleSet.Name, ruleSet.Group)
+			fmt.Fprintf(b, "  - RULE-SET,%s,%s\n", ruleSet.Name, ruleSet.Group)
 		}
 	}
 	// 内网直连：以前是 GEOIP,LAN，为这一条规则要背一个 15.7MB 的 geoip.dat。
 	// 私网就是这十几个段，写死更省事，也免得启动时还要准备地理数据。
 	// 注意不要加入 198.18.0.0/15：那是本配置自己的 fake-ip 段。
 	for _, cidr := range lanCIDRs {
-		fmt.Fprintf(&b, "  - IP-CIDR,%s,DIRECT,no-resolve\n", cidr)
+		fmt.Fprintf(b, "  - IP-CIDR,%s,DIRECT,no-resolve\n", cidr)
 	}
 	for _, cidr := range lanCIDRs6 {
-		fmt.Fprintf(&b, "  - IP-CIDR6,%s,DIRECT,no-resolve\n", cidr)
+		fmt.Fprintf(b, "  - IP-CIDR6,%s,DIRECT,no-resolve\n", cidr)
 	}
-	// 链式启用时全部流量（白名单/黑名单除外）先过自有代理；
-	// 未启用保持原状。
+	// 链式启用时全部流量（白名单/黑名单除外）先过自有代理；未启用保持原状。
 	matchTarget := "🚀 节点选择"
 	if len(options.ChainProxies) > 0 {
 		matchTarget = ChainGroup
 	}
-	fmt.Fprintf(&b, "  - MATCH,%s\n", matchTarget)
+	fmt.Fprintf(b, "  - MATCH,%s\n", matchTarget)
 	if len(options.ChainProxies) > 0 || cloud {
 		// UDP 泄露兜底（能力自适应，依赖 mihomo match() 的 skip-continue 语义）：
 		// 命中 MATCH 后，若所选节点不支持 UDP（如 VLESS+WS，备用配置下发的
@@ -308,13 +340,10 @@ func RenderWithOptions(w warp.Device, options RenderOptions) (string, error) {
 		//     （兼容 hysteria/tuic 等支持 UDP 的节点）；
 		//   · 节点不支持 UDP → MATCH 被跳过 → 此处 REJECT 干净拒绝，浏览器
 		//     QUIC 失败自动回落 TCP 走节点 —— 底线：绝不直连泄露。
-		// REJECT 适配器本身支持 UDP，不会再被 skip。
-		//
 		// 校园/备用配置同样需要这条：没有它，Chrome 对 CF 系站点的 HTTP/3
 		// 请求会绕过节点直连，用户看到的就是"开了免流但出口还是本机 IP"。
 		b.WriteString("  - NETWORK,UDP,REJECT\n")
 	}
-	return b.String(), nil
 }
 
 // ValidateCampusTarget accepts either an IP CIDR (10.0.0.0/8, 2001:db8::/48)
