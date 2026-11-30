@@ -329,6 +329,10 @@ func (h *helper) runtime(writer http.ResponseWriter, request *http.Request) {
 	})
 }
 
+// checkCoreUpdate 可注入：单测用它覆盖 /runtime/check 的字段形状与网络失败
+// 分支，不必真的去打 GitHub。
+var checkCoreUpdate = mihomo.CheckCoreUpdate
+
 // runtimeCheck 比对发布清单，回答"有没有新内核"。带 ?force=1 时绕过缓存。
 // 网络失败不是致命错误：前端据此决定是否提示，不阻塞启动。
 func (h *helper) runtimeCheck(writer http.ResponseWriter, request *http.Request) {
@@ -336,7 +340,7 @@ func (h *helper) runtimeCheck(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 		return
 	}
-	check, err := mihomo.CheckCoreUpdate(h.root, request.URL.Query().Get("force") == "1")
+	check, err := checkCoreUpdate(h.root, request.URL.Query().Get("force") == "1")
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok":               err == nil,
 		"installed":        check.Installed,
