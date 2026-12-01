@@ -321,9 +321,11 @@ a { color: var(--md-primary); text-decoration: none; }
   /* 常驻滚动条槽位：滚动条出现/消失时内容宽度不再跳动 */
   scrollbar-gutter: stable;
 }
-/* 切换页面时锁住纵向滚动：新旧视图有约 40ms 同时占位，内容高度翻倍
-   会让滚动条闪一下。gutter 已预留槽位，锁定不会引起宽度变化。 */
-.main-content.switching { overflow-y: hidden; }
+/* 切换页面时只把滑块画成透明，**不锁滚动**：overflow 保持 auto，切到设置页
+   立刻就能滚。槽位由 scrollbar-gutter 预留，新旧视图短暂同时占位也不会引起
+   宽度抖动；滑块在新旧视图交叠的 ~160ms 内不可见，所以不会"闪"一下。 */
+.main-content.switching::-webkit-scrollbar-thumb,
+.main-content.switching::-webkit-scrollbar-thumb:hover { background: transparent; }
 
 /* ── Custom Title Bar ── */
 

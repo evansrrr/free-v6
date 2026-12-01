@@ -253,13 +253,14 @@ function showView(view) {
     if (v !== oldView && v !== newView) v.classList.remove('active', 'exiting');
   });
 
-  // 切换期间锁住滚动条：新旧视图会短暂同时占位（约 40ms），内容高度
-  // 翻倍会让滚动条闪现。scrollbar-gutter 已预留槽位，锁定不引起宽度抖动。
+  // 切换期间只把滑块画成透明，**不锁滚动**：新旧视图会短暂同时占位（约
+  // 160ms），内容高度翻倍会让滚动条闪现；overflow 保持 auto，所以切到设置页
+  // 立刻就能滚，不用等滚动条"出来"。240ms ≈ 退场 160ms + 入场动画余量。
   const main = $('#mainContent');
   if (main) {
     main.classList.add('switching');
     clearTimeout(showView._unlockTimer);
-    showView._unlockTimer = setTimeout(() => main.classList.remove('switching'), 420);
+    showView._unlockTimer = setTimeout(() => main.classList.remove('switching'), 240);
   }
 
   // Exit animation on the previous view. The timeout is generation-guarded so
