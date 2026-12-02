@@ -42,6 +42,26 @@ test('preview build picks the higher of the two channels', () => {
   assert.equal(info2.htmlUrl, 'https://github.com/evansrrr/free-v6/releases/tag/v1.3.0-rc.1');
 });
 
+// 预发布客户端必须能升级到同号的正式版：0.5.7-beta.3 → 0.5.7。
+// 反过来不行——正式版客户端永远不采纳 beta（即使 beta-channel 上有更新的）。
+test('a beta build upgrades to the final release of the same core version', () => {
+  const info = decide({
+    payload: payload({ version: '0.5.7', tag: 'v0.5.7', beta: payload({ version: '0.5.7-beta.3', tag: 'v0.5.7-beta.3' }) }),
+    currentVersion: '0.5.7-beta.3',
+    preview: true,
+  });
+  assert.equal(info.version, '0.5.7');
+});
+
+test('a final release never downgrades to a beta of the same core version', () => {
+  const info = decide({
+    payload: payload({ version: '0.5.7', tag: 'v0.5.7', beta: payload({ version: '0.5.7-beta.4', tag: 'v0.5.7-beta.4' }) }),
+    currentVersion: '0.5.7',
+    preview: false,
+  });
+  assert.equal(info, null);
+});
+
 test('equal or older remote is not an update', () => {
   assert.equal(decide({ payload: payload({ version: '1.0.0' }), currentVersion: '1.0.0', preview: false }), null);
   assert.equal(decide({ payload: payload({ version: '0.9.0' }), currentVersion: '1.0.0', preview: false }), null);
