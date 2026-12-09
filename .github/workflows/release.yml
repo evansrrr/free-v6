@@ -245,7 +245,7 @@ jobs:
             version.json.sig
 
       - name: Create draft release and upload the setup.exe
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
           # 任何带后缀的 tag 都是预发布：只认 -beta / -alpha 时，v0.5.7-rc.1
