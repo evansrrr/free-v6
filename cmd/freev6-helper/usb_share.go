@@ -33,13 +33,24 @@ type usbResolveADBFunc func(configured string) (string, error)
 // without spawning adb on every poll.
 type usbShareState struct {
 	applied bool
-	reason  string
-	message string
+	// profileApplied records that sendUSBShare created the FlClash profile
+	// reverse mapping (17892). It is tracked separately from applied so stop
+	// can clean 17892 even when the main tunnel was never applied or USB share
+	// was disabled before the stop.
+	profileApplied bool
+	reason         string
+	message        string
 }
 
 func (h *helper) setUSBShareState(state usbShareState) {
 	h.usbMu.Lock()
 	h.usbState = state
+	h.usbMu.Unlock()
+}
+
+func (h *helper) setUSBProfileApplied(applied bool) {
+	h.usbMu.Lock()
+	h.usbState.profileApplied = applied
 	h.usbMu.Unlock()
 }
 
@@ -50,7 +61,7 @@ func (h *helper) usbShareInfo(stored settings) map[string]any {
 		"enabled": stored.USBShare,
 		"port":    usbshare.Port,
 	}
-	if usbshare.ValidUUID(stored.USBShareUUID) {
+	if stored.USBShare && usbshare.ValidUUID(stored.USBShareUUID) {
 		info["vlessLink"] = usbshare.Link(stored.USBShareUUID)
 	}
 	h.usbMu.Lock()
@@ -93,7 +104,7 @@ func detectUSBDevices(ctx context.Context, adb string) ([]string, error) {
 }
 
 // removeReverseRetry 移除反向端口，失败再试一次（停止时 adb 也可能正抖动）。
-func removeReverseRetry(ctx context.Context, adb string, port int) error {
+func removeReverseRetry(ctx context.Context, adb, serial string, port int) error {
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
@@ -103,11 +114,21 @@ func removeReverseRetry(ctx context.Context, adb string, port int) error {
 			case <-time.After(300 * time.Millisecond):
 			}
 		}
-		if err = usbshare.RemoveReverse(ctx, adb, usbRunner, port); err == nil {
+		if err = usbshare.RemoveReverse(ctx, adb, usbRunner, serial, port); err == nil {
 			return nil
 		}
 	}
 	return err
+}
+
+// selectUSBDevice picks the single authorized device to operate on. With two
+// phones attached adb rejects unqualified reverse/shell commands as ambiguous,
+// and guessing one could target the wrong phone, so ask for a single device.
+func selectUSBDevice(devices []string) (string, error) {
+	if len(devices) == 1 {
+		return devices[0], nil
+	}
+	return "", fmt.Errorf("检测到多台已授权的 USB 设备（%s），请只保留一台手机连接后重试", strings.Join(devices, "、"))
 }
 
 // applyUSBShare sets up the USB sharing tunnel after the core is ready:
@@ -145,7 +166,11 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 	if len(devices) == 0 {
 		return fail("no-device", "未检测到已授权的 USB 调试设备，请检查数据线并确认手机上已允许 USB 调试")
 	}
-	if err := usbshare.Reverse(ctx, adb, usbRunner, usbshare.Port); err != nil {
+	serial, selectErr := selectUSBDevice(devices)
+	if selectErr != nil {
+		return fail("failed", selectErr.Error())
+	}
+	if err := usbshare.Reverse(ctx, adb, usbRunner, serial, usbshare.Port); err != nil {
 		return fail("failed", "adb reverse 失败: "+err.Error())
 	}
 	h.setUSBShareState(usbShareState{applied: true})
@@ -163,9 +188,9 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 func (h *helper) clearUSBShare() {
 	stored, err := h.loadSettings()
 	h.usbMu.Lock()
-	applied := h.usbState.applied
+	applied, profileApplied := h.usbState.applied, h.usbState.profileApplied
 	h.usbMu.Unlock()
-	if !applied && (err != nil || !stored.USBShare) {
+	if !applied && !profileApplied && (err != nil || !stored.USBShare) {
 		h.setUSBShareState(usbShareState{})
 		return
 	}
@@ -175,13 +200,23 @@ func (h *helper) clearUSBShare() {
 	}
 	if adb, resolveErr := usbResolveADB(adbPath); resolveErr == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
-		if removeErr := removeReverseRetry(ctx, adb, usbshare.Port); removeErr != nil {
-			fmt.Fprintf(os.Stderr, "helper: usb share remove reverse failed: %v\n", removeErr)
-		} else {
-			fmt.Fprintf(os.Stderr, "helper: usb share tunnel removed\n")
+		// adb reverse mappings are per-device, so clean every attached phone:
+		// the main tunnel and the temporary FlClash profile port are removed
+		// by serial (works with multiple devices and leaves nothing behind
+		// when the main tunnel was never applied but 17892 was created).
+		devices, detectErr := detectUSBDevices(ctx, adb)
+		if detectErr != nil {
+			fmt.Fprintf(os.Stderr, "helper: usb share list devices for cleanup failed: %v\n", detectErr)
 		}
-		// 导入阶段给 FlClash 拉配置用的临时反向端口也一起清掉（不存在时静默）。
-		_ = removeReverseRetry(ctx, adb, usbshare.ProfilePort)
+		for _, serial := range devices {
+			for _, port := range []int{usbshare.Port, usbshare.ProfilePort} {
+				if removeErr := removeReverseRetry(ctx, adb, serial, port); removeErr != nil {
+					fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed: %v\n", port, serial, removeErr)
+				} else {
+					fmt.Fprintf(os.Stderr, "helper: usb share reverse tcp:%d removed on %s\n", port, serial)
+				}
+			}
+		}
 		cancel()
 	}
 	h.setUSBShareState(usbShareState{})
@@ -287,21 +322,32 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "未检测到已授权的 USB 调试设备，请检查数据线并确认手机上已允许 USB 调试"})
 		return
 	}
+	serial, selectErr := selectUSBDevice(devices)
+	if selectErr != nil {
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": selectErr.Error()})
+		return
+	}
 	switch client {
 	case "v2rayng":
-		if err := usbshare.SendImport(ctx, adb, usbRunner, usbshare.Link(stored.USBShareUUID)); err != nil {
+		if err := usbshare.SendImport(ctx, adb, usbRunner, serial, usbshare.Link(stored.USBShareUUID)); err != nil {
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到 v2rayNG 失败: " + err.Error()})
 			return
 		}
 		writeJSON(writer, http.StatusOK, map[string]any{"sent": true, "client": client})
 	case "flclash":
-		if err := usbshare.ReverseTo(ctx, adb, usbRunner, usbshare.ProfilePort, helperAPIPort()); err != nil {
+		if err := usbshare.ReverseTo(ctx, adb, usbRunner, serial, usbshare.ProfilePort, helperAPIPort()); err != nil {
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "建立配置订阅端口失败: " + err.Error()})
 			return
 		}
+		h.setUSBProfileApplied(true)
 		profileURL := usbshare.ProfileURL(stored.USBShareUUID)
 		deepLink := usbshare.ClashDeepLink(profileURL)
-		if err := usbshare.OpenDeepLink(ctx, adb, usbRunner, "com.follow.clash", deepLink); err != nil {
+		if err := usbshare.OpenDeepLink(ctx, adb, usbRunner, serial, "com.follow.clash", deepLink); err != nil {
+			if removeErr := removeReverseRetry(ctx, adb, serial, usbshare.ProfilePort); removeErr != nil {
+				fmt.Fprintf(os.Stderr, "helper: usb share rollback profile reverse failed: %v\n", removeErr)
+			} else {
+				h.setUSBProfileApplied(false)
+			}
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到 FlClash 失败: " + err.Error()})
 			return
 		}

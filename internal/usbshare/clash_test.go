@@ -59,10 +59,10 @@ func TestReverseToMapsDistinctPorts(t *testing.T) {
 		got = append([]string{name}, args...)
 		return "17892\n", nil
 	}
-	if err := ReverseTo(context.Background(), "adb.exe", runner, ProfilePort, 19999); err != nil {
+	if err := ReverseTo(context.Background(), "adb.exe", runner, "3e6c7564", ProfilePort, 19999); err != nil {
 		t.Fatalf("ReverseTo: %v", err)
 	}
-	want := []string{"adb.exe", "reverse", "tcp:17892", "tcp:19999"}
+	want := []string{"adb.exe", "-s", "3e6c7564", "reverse", "tcp:17892", "tcp:19999"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("args = %v, want %v", got, want)
 	}
@@ -75,11 +75,11 @@ func TestOpenDeepLinkTargetsPackage(t *testing.T) {
 		return "Starting: Intent { act=android.intent.action.VIEW dat=clash://install-config?... }\n", nil
 	}
 	link := ClashDeepLink(ProfileURL(testUUID))
-	if err := OpenDeepLink(context.Background(), "adb", runner, "com.follow.clash", link); err != nil {
+	if err := OpenDeepLink(context.Background(), "adb", runner, "3e6c7564", "com.follow.clash", link); err != nil {
 		t.Fatalf("OpenDeepLink: %v", err)
 	}
 	joined := strings.Join(got, " ")
-	for _, want := range []string{"shell am start", "android.intent.action.VIEW", "-d '" + link + "'", "-p com.follow.clash"} {
+	for _, want := range []string{"-s 3e6c7564 shell am start", "android.intent.action.VIEW", "-d '" + link + "'", "-p com.follow.clash"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("intent args missing %q: %v", want, got)
 		}
@@ -87,7 +87,7 @@ func TestOpenDeepLinkTargetsPackage(t *testing.T) {
 	bad := func(context.Context, string, ...string) (string, error) {
 		return "Error: Activity not started, unable to resolve Intent\n", nil
 	}
-	if err := OpenDeepLink(context.Background(), "adb", bad, "com.follow.clash", link); err == nil {
+	if err := OpenDeepLink(context.Background(), "adb", bad, "3e6c7564", "com.follow.clash", link); err == nil {
 		t.Fatal("am start error output must be surfaced")
 	}
 }

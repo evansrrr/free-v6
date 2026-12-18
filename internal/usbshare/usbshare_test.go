@@ -81,30 +81,32 @@ func TestDevicesOnlyCountsAuthorizedDevices(t *testing.T) {
 	}
 }
 
-func TestReverseBuildsPortMapping(t *testing.T) {
+func TestReverseBuildsPortMappingForSelectedDevice(t *testing.T) {
 	var gotArgs []string
 	runner := func(_ context.Context, name string, args ...string) (string, error) {
 		gotArgs = append([]string{name}, args...)
 		return "17891\n", nil
 	}
-	if err := Reverse(context.Background(), "adb.exe", runner, Port); err != nil {
+	if err := Reverse(context.Background(), "adb.exe", runner, "3e6c7564", Port); err != nil {
 		t.Fatalf("Reverse: %v", err)
 	}
-	want := []string{"adb.exe", "reverse", "tcp:17891", "tcp:17891"}
+	want := []string{"adb.exe", "-s", "3e6c7564", "reverse", "tcp:17891", "tcp:17891"}
 	if !reflect.DeepEqual(gotArgs, want) {
 		t.Fatalf("args = %v, want %v", gotArgs, want)
 	}
 }
 
-func TestReverseFailsOnEmptyOutputOrError(t *testing.T) {
+func TestReverseAcceptsEmptyOutputAndPropagatesError(t *testing.T) {
+	// adb reports reverse success through the exit status only; empty stdout
+	// is the normal successful result.
 	empty := func(context.Context, string, ...string) (string, error) { return "", nil }
-	if err := Reverse(context.Background(), "adb", empty, Port); err == nil {
-		t.Fatal("empty adb reverse output must fail")
+	if err := Reverse(context.Background(), "adb", empty, "3e6c7564", Port); err != nil {
+		t.Fatalf("empty adb reverse output must be accepted: %v", err)
 	}
 	failing := func(context.Context, string, ...string) (string, error) {
 		return "error: no devices/emulators found\n", errors.New("exit status 1")
 	}
-	if err := Reverse(context.Background(), "adb", failing, Port); err == nil {
+	if err := Reverse(context.Background(), "adb", failing, "3e6c7564", Port); err == nil {
 		t.Fatal("adb reverse error must propagate")
 	}
 }
@@ -113,13 +115,13 @@ func TestRemoveReverseToleratesMissingMapping(t *testing.T) {
 	missing := func(context.Context, string, ...string) (string, error) {
 		return "error: listener 'tcp:17891' not found\n", errors.New("exit status 1")
 	}
-	if err := RemoveReverse(context.Background(), "adb", missing, Port); err != nil {
+	if err := RemoveReverse(context.Background(), "adb", missing, "3e6c7564", Port); err != nil {
 		t.Fatalf("missing mapping must be tolerated, got %v", err)
 	}
 	other := func(context.Context, string, ...string) (string, error) {
 		return "error: device offline\n", errors.New("exit status 1")
 	}
-	if err := RemoveReverse(context.Background(), "adb", other, Port); err == nil {
+	if err := RemoveReverse(context.Background(), "adb", other, "3e6c7564", Port); err == nil {
 		t.Fatal("unexpected failures must propagate")
 	}
 }
@@ -140,13 +142,13 @@ func TestSendImportUsesV2rayNGShareIntent(t *testing.T) {
 		return "Starting: Intent { act=android.intent.action.SEND typ=text/plain }\n", nil
 	}
 	link := Link("8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f")
-	if err := SendImport(context.Background(), "adb", runner, link); err != nil {
+	if err := SendImport(context.Background(), "adb", runner, "3e6c7564", link); err != nil {
 		t.Fatalf("SendImport: %v", err)
 	}
 	// The device shell must see the whole vless:// link as one quoted word;
 	// its `&` otherwise breaks the command line and v2rayNG's `-p` is lost.
 	wantArgs := []string{
-		"adb", "shell", "am", "start",
+		"adb", "-s", "3e6c7564", "shell", "am", "start",
 		"-a", "android.intent.action.SEND", "-t", "text/plain",
 		"--es", "android.intent.extra.TEXT", "'" + link + "'",
 		"-p", "com.v2ray.ang",
@@ -160,7 +162,7 @@ func TestSendImportUsesV2rayNGShareIntent(t *testing.T) {
 	failing := func(context.Context, string, ...string) (string, error) {
 		return "Error: Activity not started, unable to resolve Intent\n", nil
 	}
-	if err := SendImport(context.Background(), "adb", failing, link); err == nil {
+	if err := SendImport(context.Background(), "adb", failing, "3e6c7564", link); err == nil {
 		t.Fatal("error output from am start must be surfaced")
 	}
 }

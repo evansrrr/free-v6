@@ -57,7 +57,9 @@
   // 隧道运行态）：未启用 / 已建立 / 未检测到设备 / 建立失败 / 等待启动。
   function decideUsbShare(input) {
     const info = input.usbInfo || {};
-    const link = typeof info.vlessLink === 'string' ? info.vlessLink : '';
+    // Only a disabled-aware link: a stale vlessLink from /status must never
+    // re-enable copy/send while USB sharing is switched off.
+    const link = input.usbShare && typeof info.vlessLink === 'string' ? info.vlessLink : '';
     let statusText = '未启用';
     if (input.usbShare) {
       if (info.applied) statusText = '隧道已建立，在手机 VPN 客户端连接即可';

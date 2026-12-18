@@ -78,8 +78,8 @@ func TestSendUSBShareFlClashDeepLink(t *testing.T) {
 		switch {
 		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
-		case len(args) > 1 && args[0] == "reverse":
-			return "17892\n", nil
+		case len(args) > 3 && args[0] == "-s" && args[2] == "reverse":
+			return "", nil
 		default:
 			return "Starting: Intent { act=android.intent.action.VIEW }\n", nil
 		}
@@ -103,8 +103,11 @@ func TestSendUSBShareFlClashDeepLink(t *testing.T) {
 	if len(calls) != 3 {
 		t.Fatalf("expected devices + reverse + am start, got %v", calls)
 	}
-	if got := strings.Join(calls[1], " "); got != "adb.exe reverse tcp:17892 tcp:19999" {
+	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse tcp:17892 tcp:19999" {
 		t.Fatalf("reverse call = %q", got)
+	}
+	if got := strings.Join(calls[2], " "); !strings.Contains(got, "-s 3e6c7564 shell") {
+		t.Fatalf("deep link must target the selected device: %q", got)
 	}
 	joined := strings.Join(calls[2], " ")
 	if !strings.Contains(joined, "clash://install-config?url=") || !strings.Contains(joined, "-p com.follow.clash") {
@@ -195,6 +198,9 @@ func TestClearUSBShareAlsoRemovesProfileReverse(t *testing.T) {
 	var calls [][]string
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		}
 		return "", nil
 	})
 	h := &helper{root: t.TempDir()}
@@ -204,11 +210,58 @@ func TestClearUSBShareAlsoRemovesProfileReverse(t *testing.T) {
 	h.clearUSBShare()
 	var removes []string
 	for _, c := range calls {
-		if len(c) > 2 && c[2] == "--remove" {
+		if len(c) > 4 && c[4] == "--remove" {
 			removes = append(removes, strings.Join(c, " "))
 		}
 	}
 	if len(removes) != 2 || !strings.Contains(removes[0], "tcp:17891") || !strings.Contains(removes[1], "tcp:17892") {
 		t.Fatalf("clear must remove both reverse ports, got %v", calls)
+	}
+	for _, r := range removes {
+		if !strings.Contains(r, "-s 3e6c7564") {
+			t.Fatalf("cleanup must target the device serial, got %q", r)
+		}
+	}
+}
+
+// Regression: FlClash send creates the 17892 reverse mapping even when the
+// main tunnel was never applied (proxy not running / apply failed). Disabling
+// USB share before stopping must still clean 17892 instead of returning early.
+func TestClearUSBShareCleansProfileReverseWithoutAppliedTunnel(t *testing.T) {
+	t.Setenv("FREEV6_API_PORT", "19999")
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[0] == "-s" && args[2] == "reverse":
+			return "", nil
+		default:
+			return "Starting: Intent { act=android.intent.action.VIEW }\n", nil
+		}
+	})
+	h := usbClashHelper(t, true)
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", bytes.NewReader([]byte(`{"client":"flclash"}`))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("flclash send = %d: %s", rec.Code, rec.Body.String())
+	}
+	// Proxy never started here: applied is false. User disables USB share
+	// before stop, so clearUSBShare must still act on the tracked profile port.
+	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: false, USBShareUUID: clashTestUUID}); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	h.clearUSBShare()
+	foundProfileRemove := false
+	for _, c := range calls {
+		joined := strings.Join(c, " ")
+		if strings.Contains(joined, "-s 3e6c7564 reverse --remove tcp:17892") {
+			foundProfileRemove = true
+		}
+	}
+	if !foundProfileRemove {
+		t.Fatalf("profile reverse mapping must be removed even when the main tunnel was never applied and USB share is now disabled, got %v", calls)
 	}
 }

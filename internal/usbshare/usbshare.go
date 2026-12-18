@@ -170,27 +170,36 @@ func Devices(ctx context.Context, adb string, run Runner) ([]string, error) {
 	return serials, nil
 }
 
-// Reverse creates `adb reverse tcp:port tcp:port`, mapping the phone's
-// loopback port onto the PC's VLESS inbound port.
-func Reverse(ctx context.Context, adb string, run Runner, port int) error {
-	return ReverseTo(ctx, adb, run, port, port)
+// adbSerialArgs prefixes `-s <serial>` when a device serial is given. Every
+// adb invocation tied to a chosen phone must carry it: with two authorized
+// devices connected adb rejects unqualified reverse/shell commands as
+// ambiguous.
+func adbSerialArgs(serial string, args ...string) []string {
+	if strings.TrimSpace(serial) == "" {
+		return args
+	}
+	return append([]string{"-s", serial}, args...)
 }
 
-// ReverseTo maps phone-local tcp:phonePort to PC-local tcp:pcPort.
-func ReverseTo(ctx context.Context, adb string, run Runner, phonePort, pcPort int) error {
-	out, err := run(ctx, adb, "reverse", fmt.Sprintf("tcp:%d", phonePort), fmt.Sprintf("tcp:%d", pcPort))
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(out) == "" {
-		return errors.New("adb reverse 没有返回端口，可能没有已授权的设备")
-	}
-	return nil
+// Reverse creates `adb -s serial reverse tcp:port tcp:port`, mapping the
+// phone's loopback port onto the PC's VLESS inbound port.
+func Reverse(ctx context.Context, adb string, run Runner, serial string, port int) error {
+	return ReverseTo(ctx, adb, run, serial, port, port)
 }
 
-// RemoveReverse removes the reverse mapping. A missing mapping is not an error.
-func RemoveReverse(ctx context.Context, adb string, run Runner, port int) error {
-	out, err := run(ctx, adb, "reverse", "--remove", fmt.Sprintf("tcp:%d", port))
+// ReverseTo maps phone-local tcp:phonePort to PC-local tcp:pcPort. Success is
+// reported solely by the exit status: `adb reverse` normally prints nothing on
+// success, so empty stdout must not be treated as a failure.
+func ReverseTo(ctx context.Context, adb string, run Runner, serial string, phonePort, pcPort int) error {
+	_, err := run(ctx, adb, adbSerialArgs(serial, "reverse",
+		fmt.Sprintf("tcp:%d", phonePort), fmt.Sprintf("tcp:%d", pcPort))...)
+	return err
+}
+
+// RemoveReverse removes the reverse mapping for serial. A missing mapping is
+// not an error.
+func RemoveReverse(ctx context.Context, adb string, run Runner, serial string, port int) error {
+	out, err := run(ctx, adb, adbSerialArgs(serial, "reverse", "--remove", fmt.Sprintf("tcp:%d", port))...)
 	if err != nil {
 		lower := strings.ToLower(out + " " + err.Error())
 		if strings.Contains(lower, "not found") || strings.Contains(lower, "no devices") {
@@ -213,10 +222,11 @@ func shellQuote(s string) string {
 // SendImport opens v2rayNG directly on the phone (package-scoped ACTION_SEND,
 // so no chooser appears) with the vless:// link as shared text. v2rayNG's
 // UrlSchemeActivity imports the profile and brings its main list to front.
-func SendImport(ctx context.Context, adb string, run Runner, link string) error {
-	out, err := run(ctx, adb, "shell", "am", "start",
+func SendImport(ctx context.Context, adb string, run Runner, serial string, link string) error {
+	args := adbSerialArgs(serial, "shell", "am", "start",
 		"-a", "android.intent.action.SEND", "-t", "text/plain",
 		"--es", "android.intent.extra.TEXT", shellQuote(link), "-p", "com.v2ray.ang")
+	out, err := run(ctx, adb, args...)
 	if err != nil {
 		return err
 	}
@@ -229,8 +239,9 @@ func SendImport(ctx context.Context, adb string, run Runner, link string) error 
 
 // OpenDeepLink starts an implicit VIEW intent for uri restricted to pkg (used
 // for FlClash's clash://install-config import flow).
-func OpenDeepLink(ctx context.Context, adb string, run Runner, pkg, uri string) error {
-	out, err := run(ctx, adb, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shellQuote(uri), "-p", pkg)
+func OpenDeepLink(ctx context.Context, adb string, run Runner, serial string, pkg, uri string) error {
+	args := adbSerialArgs(serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shellQuote(uri), "-p", pkg)
+	out, err := run(ctx, adb, args...)
 	if err != nil {
 		return err
 	}

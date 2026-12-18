@@ -187,7 +187,7 @@ func TestApplyUSBShareSetsUpReverseTunnel(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("expected devices + reverse calls, got %v", calls)
 	}
-	wantReverse := "adb.exe reverse tcp:17891 tcp:17891"
+	wantReverse := "adb.exe -s 3e6c7564 reverse tcp:17891 tcp:17891"
 	if got := strings.Join(calls[1], " "); got != wantReverse {
 		t.Fatalf("reverse call = %q, want %q", got, wantReverse)
 	}
@@ -217,7 +217,7 @@ func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
 		switch {
 		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
-		case len(args) > 1 && args[1] == "--remove":
+		case len(args) > 4 && args[4] == "--remove":
 			return "", nil
 		default:
 			return "17891\n", nil
@@ -232,13 +232,16 @@ func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
 	}
 	calls = nil
 	h.clearUSBShare()
-	if len(calls) != 2 {
-		t.Fatalf("expected remove calls for 17891 and the profile port 17892, got %v", calls)
+	if len(calls) != 3 {
+		t.Fatalf("expected devices + remove calls for 17891 and the profile port 17892, got %v", calls)
 	}
-	if got := strings.Join(calls[0], " "); got != "adb.exe reverse --remove tcp:17891" {
+	if got := strings.Join(calls[0], " "); got != "adb.exe devices" {
+		t.Fatalf("first cleanup call = %q", got)
+	}
+	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse --remove tcp:17891" {
 		t.Fatalf("remove call = %q", got)
 	}
-	if got := strings.Join(calls[1], " "); got != "adb.exe reverse --remove tcp:17892" {
+	if got := strings.Join(calls[2], " "); got != "adb.exe -s 3e6c7564 reverse --remove tcp:17892" {
 		t.Fatalf("second remove call = %q", got)
 	}
 	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
@@ -305,11 +308,78 @@ func TestSendUSBShareEndpoint(t *testing.T) {
 	if !strings.Contains(joined, usbshare.Link(uuid)) || !strings.Contains(joined, "com.v2ray.ang") {
 		t.Fatalf("adb calls must carry the link and target v2rayNG: %s", joined)
 	}
+	if !strings.Contains(joined, "-s 3e6c7564 shell") {
+		t.Fatalf("send must target the selected device serial: %s", joined)
+	}
 
 	// Wrong method → 405.
 	rec = httptest.NewRecorder()
 	h2.sendUSBShare(rec, httptest.NewRequest(http.MethodGet, "/api/v1/usb-share/send", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET status = %d, want 405", rec.Code)
+	}
+}
+
+func TestUSBShareInfoHidesLinkWhenDisabled(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	h := &helper{root: t.TempDir()}
+	disabled := h.usbShareInfo(settings{USBShare: false, USBShareUUID: uuid})
+	if _, ok := disabled["vlessLink"]; ok {
+		t.Fatalf("disabled info must not expose vlessLink, got %v", disabled)
+	}
+	enabled := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid})
+	if enabled["vlessLink"] != usbshare.Link(uuid) {
+		t.Fatalf("enabled info must expose the link, got %v", enabled)
+	}
+}
+
+func TestApplyUSBShareRejectsMultipleDevices(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\nabc123\tdevice\n", nil
+		}
+		return "", nil
+	})
+	h := &helper{root: t.TempDir()}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid})
+	if result["applied"] != false || result["reason"] != "failed" {
+		t.Fatalf("multiple devices must not be reported as applied: %v", result)
+	}
+	if msg, _ := result["error"].(string); !strings.Contains(msg, "多台") {
+		t.Fatalf("error must explain the multiple-device case, got %v", result["error"])
+	}
+	for _, c := range calls {
+		if strings.Contains(strings.Join(c, " "), " reverse ") {
+			t.Fatalf("ambiguous reverse must not run with multiple devices: %v", calls)
+		}
+	}
+}
+
+func TestSendUSBShareRejectsMultipleDevices(t *testing.T) {
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\nabc123\tdevice\n", nil
+		}
+		return "", nil
+	})
+	h := usbClashHelper(t, true)
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", bytes.NewReader([]byte(`{"client":"flclash"}`))))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "多台") {
+		t.Fatalf("body must explain the multiple-device case: %s", rec.Body.String())
+	}
+	for _, c := range calls {
+		joined := strings.Join(c, " ")
+		if strings.Contains(joined, " reverse ") || strings.Contains(joined, "am start") {
+			t.Fatalf("no reverse or intent may run with multiple devices: %v", calls)
+		}
 	}
 }

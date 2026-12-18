@@ -98,6 +98,17 @@ test('usb share: disabled shows 未启用 and hides the link', () => {
   assert.equal(row.isError, false);
 });
 
+test('usb share: disabled hides a stale link too', () => {
+  const row = decideUsbShare({
+    usbShare: false, proxyRunning: false,
+    usbInfo: { enabled: false, applied: false, vlessLink: 'vless://x@127.0.0.1:17891#FreeV6-USB' },
+  });
+  assert.equal(row.statusText, '未启用');
+  assert.equal(row.showLink, false);
+  assert.equal(row.linkText, '启用后生成');
+  assert.equal(row.canSend, false);
+});
+
 test('usb share: enabled but not running yet waits for proxy start', () => {
   const row = decideUsbShare({
     usbShare: true, proxyRunning: false,
