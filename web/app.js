@@ -3327,7 +3327,7 @@ function wireSettingsEvents() {
   });
   // 使用说明: 直接在系统浏览器打开使用说明页面
   $('#readmeItem')?.addEventListener('click', () => {
-    openExternal('https://freev6.cc.cd');
+    openExternal('https://www.free-v6.com/guide/usage');
   });
 
   // 重置设置：弹确认弹窗，不直接执行
