@@ -843,6 +843,8 @@ md-icon-button > md-icon {
 .toast-icon { --md-icon-size: 16px; color: var(--green); }
 /* 失败提示：图标换红叉（app.js 切换 .toast-error 与图标字符） */
 .toast-error .toast-icon { color: var(--red); }
+/* 提醒提示：图标换黄色感叹号（IPv6 检测只提醒不拦停） */
+.toast-warning .toast-icon { color: var(--orange); }
 .toast-text { line-height: 1.5; }
 
 /* ── Log Drawer ── */
