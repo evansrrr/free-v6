@@ -129,6 +129,15 @@ test('usb share: applied tunnel reports success', () => {
   assert.equal(row.isError, false);
 });
 
+test('usb share: stale applied state is ignored once the proxy has stopped', () => {
+  const row = decideUsbShare({
+    usbShare: true, proxyRunning: false,
+    usbInfo: { enabled: true, applied: true, vlessLink: 'vless://x@127.0.0.1:17891#FreeV6-USB' },
+  });
+  assert.equal(row.statusText, '启动免流时自动建立隧道');
+  assert.equal(row.isError, false);
+});
+
 test('usb share: no-device and failed reasons are surfaced', () => {
   const noDevice = decideUsbShare({ usbShare: true, proxyRunning: true, usbInfo: { applied: false, reason: 'no-device' } });
   assert.match(noDevice.statusText, /未检测到已授权的 USB 调试设备/);

@@ -89,13 +89,10 @@ type helper struct {
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
-	// usbMu protects usbState: the latest USB sharing tunnel outcome, plus
-	// usbProfileSerials (serials that own a 17892 FlClash profile mapping
-	// created by this helper). In-memory only; /status merges state with the
-	// stored settings.
-	usbMu             sync.Mutex
-	usbState          usbShareState
-	usbProfileSerials map[string]bool
+	// usbMu protects usbState (the latest USB sharing tunnel outcome shown by
+	// /status) and serializes the persisted USB reverse-mapping ownership file.
+	usbMu    sync.Mutex
+	usbState usbShareState
 }
 
 type settings struct {
@@ -693,7 +690,10 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		if err := h.updateSettings(func(s *settings) error {
 			mergeSettingsOnto(&current, *s, body)
 			// 首次开启 USB 共享时生成 VLESS 凭据，前端随后可从 /status 取链接。
-			if current.USBShare && !usbshare.ValidUUID(current.USBShareUUID) {
+			// 合法 UUID 统一去除首尾空白，避免带换行的值写进 YAML / 配置对比。
+			if usbshare.ValidUUID(current.USBShareUUID) {
+				current.USBShareUUID = strings.TrimSpace(current.USBShareUUID)
+			} else if current.USBShare {
 				if generated, genErr := usbshare.NewUUID(); genErr == nil {
 					current.USBShareUUID = generated
 				}
@@ -1433,6 +1433,9 @@ func (h *helper) loadSettings() (settings, error) {
 	if current.Blacklist == nil {
 		current.Blacklist = []string{}
 	}
+	// UUID 校验按去空白后的值判定，读取时统一规范化，避免历史/手工写入的
+	// 首尾空白一路带进 YAML、链接或 profile key 比较。
+	current.USBShareUUID = strings.TrimSpace(current.USBShareUUID)
 	return current, nil
 }
 

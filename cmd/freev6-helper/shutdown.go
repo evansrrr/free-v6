@@ -61,6 +61,15 @@ func beginShutdown() bool {
 	return true
 }
 
+// shutdownStarted reports whether final shutdown has begun. Callers holding
+// h.mu use it to reject new side effects that would otherwise outlive the
+// final cleanup (e.g. a USB send arriving during the exit window).
+func shutdownStarted() bool {
+	shutdownState.mu.Lock()
+	defer shutdownState.mu.Unlock()
+	return shutdownState.done
+}
+
 // resetShutdownState 只给测试用。
 func resetShutdownState() {
 	shutdownState.mu.Lock()

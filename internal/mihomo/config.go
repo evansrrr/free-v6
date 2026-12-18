@@ -496,6 +496,9 @@ func writeRenderUSBShare(b *strings.Builder, options RenderOptions) {
 	if options.USBShare == nil {
 		return
 	}
+	// ValidUUID accepts a trimmed copy; interpolate the normalized value so
+	// whitespace/newlines in a stored UUID can never break the YAML structure.
+	uuid := strings.TrimSpace(options.USBShare.UUID)
 	fmt.Fprintf(b, "\nlisteners:\n  - name: %s\n    type: vless\n    listen: 127.0.0.1\n    port: %d\n    udp: true\n    allow-insecure: true\n    users:\n      - username: %s\n        uuid: %s\n",
-		usbshare.InboundName, options.USBShare.Port, usbshare.InboundUser, options.USBShare.UUID)
+		usbshare.InboundName, options.USBShare.Port, usbshare.InboundUser, uuid)
 }

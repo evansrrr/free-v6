@@ -88,3 +88,20 @@ func TestRenderRejectsBadUSBShareOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderUSBShareTrimsUUID(t *testing.T) {
+	config, err := RenderWithOptions(chainTestDevice(), RenderOptions{
+		Mode:     ModeRule,
+		USBShare: &USBShareInbound{Port: usbshare.Port, UUID: "\n  " + testUSBShareUUID + "  \n"},
+	})
+	if err != nil {
+		t.Fatalf("RenderWithOptions: %v", err)
+	}
+	if !strings.Contains(config, "        uuid: "+testUSBShareUUID+"\n") {
+		t.Fatalf("rendered uuid must be trimmed onto the same indented line")
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(config), &doc); err != nil {
+		t.Fatalf("padded uuid must not break YAML: %v", err)
+	}
+}

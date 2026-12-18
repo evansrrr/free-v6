@@ -62,7 +62,9 @@
     const link = input.usbShare && typeof info.vlessLink === 'string' ? info.vlessLink : '';
     let statusText = '未启用';
     if (input.usbShare) {
-      if (info.applied) statusText = '隧道已建立，在手机 VPN 客户端连接即可';
+      // applied 只在本次免流真的在跑时才算就绪：核心退出后 /status 里可能
+      // 还留着上次的 applied=true，不能继续提示手机去连接。
+      if (info.applied && input.proxyRunning) statusText = '隧道已建立，在手机 VPN 客户端连接即可';
       else if (info.reason === 'no-device') statusText = '未检测到已授权的 USB 调试设备';
       else if (info.reason === 'failed') statusText = info.error || '建立隧道失败';
       else if (!input.proxyRunning) statusText = '启动免流时自动建立隧道';

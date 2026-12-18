@@ -217,7 +217,7 @@ func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
 		switch {
 		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
-		case len(args) > 4 && args[4] == "--remove":
+		case len(args) > 3 && args[3] == "--remove":
 			return "", nil
 		default:
 			return "", nil
@@ -265,6 +265,26 @@ func TestEnsureUSBShareUUIDPersistsOnce(t *testing.T) {
 	kept, err := h.ensureUSBShareUUID(first)
 	if err != nil || kept != first {
 		t.Fatalf("existing UUID must be returned as-is, got %q err=%v", kept, err)
+	}
+	trimmed, err := h.ensureUSBShareUUID("\n  " + first + "  ")
+	if err != nil || trimmed != first {
+		t.Fatalf("existing padded UUID must be normalized, got %q err=%v", trimmed, err)
+	}
+}
+
+func TestSettingsUSBShareTrimsIncomingUUID(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	h := &helper{root: t.TempDir()}
+	rec := putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true,"usbShareUuid":"  `+uuid+`\n"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d: %s", rec.Code, rec.Body.String())
+	}
+	loaded, err := h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.USBShareUUID != uuid {
+		t.Fatalf("stored uuid must be trimmed, got %q", loaded.USBShareUUID)
 	}
 }
 
@@ -378,5 +398,118 @@ func TestSendUSBShareRejectsMultipleDevices(t *testing.T) {
 		if strings.Contains(joined, " reverse ") || strings.Contains(joined, "am start") {
 			t.Fatalf("no reverse or intent may run with multiple devices: %v", calls)
 		}
+	}
+}
+
+func TestUSBClaimsPersistAcrossHelperRestarts(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	dir := t.TempDir()
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		}
+		return "", nil
+	})
+	h1 := &helper{root: dir}
+	if err := h1.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	if res := h1.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid}); res["applied"] != true {
+		t.Fatalf("apply = %v", res)
+	}
+	claimsPath := filepath.Join(dir, "state", usbClaimsFilename)
+	raw, err := os.ReadFile(claimsPath)
+	if err != nil {
+		t.Fatalf("ownership claim must be persisted after apply: %v", err)
+	}
+	if !strings.Contains(string(raw), `"3e6c7564"`) || !strings.Contains(string(raw), "17891") {
+		t.Fatalf("claims file content = %s", raw)
+	}
+	// Simulate a restarted helper: same root, no in-memory state at all.
+	h2 := &helper{root: dir}
+	calls = nil
+	h2.clearUSBShare()
+	if len(calls) != 1 || strings.Join(calls[0], " ") != "adb.exe -s 3e6c7564 reverse --remove tcp:17891" {
+		t.Fatalf("restarted helper must clean the persisted claim, got %v", calls)
+	}
+	if _, err := os.Stat(claimsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("claims file must be removed after successful cleanup, err=%v", err)
+	}
+}
+
+func TestUSBClaimsRetainedWhenRemovalFails(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	var removeCalls int
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--remove":
+			removeCalls++
+			if removeCalls <= 2 {
+				return "error: device offline\n", errors.New("exit status 1")
+			}
+			return "", nil
+		default:
+			return "", nil
+		}
+	})
+	h := &helper{root: t.TempDir()}
+	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	if res := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid}); res["applied"] != true {
+		t.Fatalf("apply = %v", res)
+	}
+	claimsPath := h.usbClaimsPath()
+	h.clearUSBShare()
+	if removeCalls != 2 {
+		t.Fatalf("remove attempts = %d, want 2 (one retry)", removeCalls)
+	}
+	if _, err := os.Stat(claimsPath); err != nil {
+		t.Fatalf("failed removal must keep the claim persisted for a retry: %v", err)
+	}
+	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
+		t.Fatalf("display state must clear even when cleanup fails: %v", info)
+	}
+	// A later stop retries the retained claim and succeeds.
+	h.clearUSBShare()
+	if removeCalls != 3 {
+		t.Fatalf("second cleanup must retry the failed claim, remove calls = %d", removeCalls)
+	}
+	if _, err := os.Stat(claimsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("claims file must be removed after retry succeeds, err=%v", err)
+	}
+}
+
+func TestUSBClaimsRetainedWhenADBUnavailable(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		}
+		return "", nil
+	})
+	h := &helper{root: t.TempDir()}
+	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	if res := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid}); res["applied"] != true {
+		t.Fatalf("apply = %v", res)
+	}
+	claimsPath := h.usbClaimsPath()
+	var calls [][]string
+	stubUSB(t, errors.New("adb 未找到"), func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		return "", nil
+	})
+	h.clearUSBShare()
+	if _, err := os.Stat(claimsPath); err != nil {
+		t.Fatalf("claims must survive adb resolution failure: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("no adb call expected when resolver fails, got %v", calls)
 	}
 }

@@ -10,10 +10,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yourname/freev6/internal/fsutil"
 	"github.com/yourname/freev6/internal/usbshare"
 )
 
@@ -33,11 +36,6 @@ type usbResolveADBFunc func(configured string) (string, error)
 // without spawning adb on every poll.
 type usbShareState struct {
 	applied bool
-	// serial records which phone owns the 17891 reverse mapping created for
-	// the VLESS tunnel. Cleanup removes only this serial+port pair (plus the
-	// profile mappings tracked in usbProfileSerials) so a second phone
-	// attached later never loses its own adb reverse mappings.
-	serial  string
 	reason  string
 	message string
 }
@@ -48,22 +46,107 @@ func (h *helper) setUSBShareState(state usbShareState) {
 	h.usbMu.Unlock()
 }
 
-// trackUSBProfileSerial / untrackUSBProfileSerial record the phone serials
-// that own a 17892 reverse mapping created by sendUSBShare. Kept separately
-// from usbShareState so apply/fail state updates never lose profile mappings.
-func (h *helper) trackUSBProfileSerial(serial string) {
-	h.usbMu.Lock()
-	if h.usbProfileSerials == nil {
-		h.usbProfileSerials = make(map[string]bool)
-	}
-	h.usbProfileSerials[serial] = true
-	h.usbMu.Unlock()
+// usbClaim is one adb reverse mapping this feature created. Claims are
+// persisted so ownership survives helper restarts/crashes and failures to
+// remove a mapping can be retried by the next stop/shutdown.
+type usbClaim struct {
+	Serial string `json:"serial"`
+	Port   int    `json:"port"`
 }
 
-func (h *helper) untrackUSBProfileSerial(serial string) {
+const usbClaimsFilename = "usb-share-claims.json"
+
+func (h *helper) usbClaimsPath() string {
+	return filepath.Join(h.root, "state", usbClaimsFilename)
+}
+
+// readUSBClaimsLocked reads the owned reverse mappings. Caller holds h.usbMu.
+func (h *helper) readUSBClaimsLocked() []usbClaim {
+	raw, err := os.ReadFile(h.usbClaimsPath())
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "helper: usb share read claims failed: %v\n", err)
+		}
+		return nil
+	}
+	var claims []usbClaim
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		fmt.Fprintf(os.Stderr, "helper: usb share claims file corrupt: %v\n", err)
+		return nil
+	}
+	valid := make([]usbClaim, 0, len(claims))
+	for _, c := range claims {
+		c.Serial = strings.TrimSpace(c.Serial)
+		if c.Serial == "" || (c.Port != usbshare.Port && c.Port != usbshare.ProfilePort) {
+			continue
+		}
+		valid = append(valid, c)
+	}
+	return valid
+}
+
+// writeUSBClaimsLocked persists claims (or removes the file when empty).
+// Caller holds h.usbMu.
+func (h *helper) writeUSBClaimsLocked(claims []usbClaim) {
+	path := h.usbClaimsPath()
+	if len(claims) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "helper: usb share remove claims file failed: %v\n", err)
+		}
+		return
+	}
+	sort.Slice(claims, func(i, j int) bool {
+		if claims[i].Serial != claims[j].Serial {
+			return claims[i].Serial < claims[j].Serial
+		}
+		return claims[i].Port < claims[j].Port
+	})
+	data, err := json.MarshalIndent(claims, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "helper: usb share encode claims failed: %v\n", err)
+		return
+	}
+	if err := fsutil.WriteFileAtomic(path, append(data, '\n'), 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "helper: usb share write claims failed: %v\n", err)
+	}
+}
+
+func (h *helper) usbClaims() []usbClaim {
 	h.usbMu.Lock()
-	delete(h.usbProfileSerials, serial)
-	h.usbMu.Unlock()
+	defer h.usbMu.Unlock()
+	return h.readUSBClaimsLocked()
+}
+
+func (h *helper) addUSBClaim(serial string, port int) {
+	serial = strings.TrimSpace(serial)
+	if serial == "" || (port != usbshare.Port && port != usbshare.ProfilePort) {
+		return
+	}
+	h.usbMu.Lock()
+	defer h.usbMu.Unlock()
+	claims := h.readUSBClaimsLocked()
+	for _, c := range claims {
+		if c.Serial == serial && c.Port == port {
+			return
+		}
+	}
+	h.writeUSBClaimsLocked(append(claims, usbClaim{Serial: serial, Port: port}))
+}
+
+func (h *helper) removeUSBClaim(serial string, port int) {
+	serial = strings.TrimSpace(serial)
+	h.usbMu.Lock()
+	defer h.usbMu.Unlock()
+	claims := h.readUSBClaimsLocked()
+	kept := make([]usbClaim, 0, len(claims))
+	for _, c := range claims {
+		if c.Serial != serial || c.Port != port {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) != len(claims) {
+		h.writeUSBClaimsLocked(kept)
+	}
 }
 
 // usbShareInfo builds the /status payload: stored settings (enabled, link) plus
@@ -185,9 +268,9 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 	if err := usbshare.Reverse(ctx, adb, usbRunner, serial, usbshare.Port); err != nil {
 		return fail("failed", "adb reverse 失败: "+err.Error())
 	}
+	h.addUSBClaim(serial, usbshare.Port)
 	h.usbMu.Lock()
 	h.usbState.applied = true
-	h.usbState.serial = serial
 	h.usbState.reason = ""
 	h.usbState.message = ""
 	h.usbMu.Unlock()
@@ -199,49 +282,36 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 	return result
 }
 
-// clearUSBShare removes the reverse mapping when the session stops. It runs on
-// every stop while USB share is stored-on (not only when this process applied
-// it) so a mapping left behind by a killed helper is cleaned up too.
+// clearUSBShare removes every reverse mapping this feature owns. Ownership is
+// persisted under state/, so mappings left behind by a killed helper are still
+// cleaned by the next stop/shutdown; failed removals stay persisted for a retry.
 func (h *helper) clearUSBShare() {
-	h.usbMu.Lock()
-	state := h.usbState
-	profileTargets := make([]string, 0, len(h.usbProfileSerials))
-	for serial := range h.usbProfileSerials {
-		profileTargets = append(profileTargets, serial)
-	}
-	h.usbMu.Unlock()
-	if state.serial == "" && len(profileTargets) == 0 {
-		h.setUSBShareState(usbShareState{})
-		return
-	}
-	adbPath := ""
-	if stored, err := h.loadSettings(); err == nil {
-		adbPath = stored.ADBPath
-	}
-	if adb, resolveErr := usbResolveADB(adbPath); resolveErr == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
-		// Remove only the mappings this feature created (serial + port pair).
-		// Scanning every attached device and deleting 17891/17892 there could
-		// destroy another phone's unrelated adb reverse mapping.
-		if state.serial != "" {
-			if removeErr := removeReverseRetry(ctx, adb, state.serial, usbshare.Port); removeErr != nil {
-				fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed: %v\n", usbshare.Port, state.serial, removeErr)
-			} else {
-				fmt.Fprintf(os.Stderr, "helper: usb share reverse tcp:%d removed on %s\n", usbshare.Port, state.serial)
-			}
+	// Owned mappings live in a small state file, so a helper restarted after a
+	// crash can still clean them up. Each claim is removed only after adb
+	// confirms success; failures stay persisted for the next stop/shutdown.
+	claims := h.usbClaims()
+	if len(claims) > 0 {
+		adbPath := ""
+		if stored, err := h.loadSettings(); err == nil {
+			adbPath = stored.ADBPath
 		}
-		for _, serial := range profileTargets {
-			if removeErr := removeReverseRetry(ctx, adb, serial, usbshare.ProfilePort); removeErr != nil {
-				fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed: %v\n", usbshare.ProfilePort, serial, removeErr)
-			} else {
-				fmt.Fprintf(os.Stderr, "helper: usb share reverse tcp:%d removed on %s\n", usbshare.ProfilePort, serial)
+		if adb, resolveErr := usbResolveADB(adbPath); resolveErr == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
+			for _, c := range claims {
+				if removeErr := removeReverseRetry(ctx, adb, c.Serial, c.Port); removeErr != nil {
+					fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed (kept for retry): %v\n", c.Port, c.Serial, removeErr)
+				} else {
+					fmt.Fprintf(os.Stderr, "helper: usb share reverse tcp:%d removed on %s\n", c.Port, c.Serial)
+					h.removeUSBClaim(c.Serial, c.Port)
+				}
 			}
+			cancel()
+		} else {
+			fmt.Fprintf(os.Stderr, "helper: usb share cleanup deferred (adb unavailable): %v\n", resolveErr)
 		}
-		cancel()
 	}
-	h.usbMu.Lock()
-	h.usbProfileSerials = nil
-	h.usbMu.Unlock()
+	// Clear only the displayed tunnel state; pending claims stay on disk and
+	// are retried by the next stop/shutdown.
 	h.setUSBShareState(usbShareState{})
 }
 
@@ -249,14 +319,16 @@ func (h *helper) clearUSBShare() {
 // saving one on first use. A concurrent writer that stored a UUID first wins.
 func (h *helper) ensureUSBShareUUID(existing string) (string, error) {
 	if usbshare.ValidUUID(existing) {
-		return existing, nil
+		return strings.TrimSpace(existing), nil
 	}
 	generated, err := usbshare.NewUUID()
 	if err != nil {
 		return "", err
 	}
 	if err := h.updateSettings(func(s *settings) error {
-		if !usbshare.ValidUUID(s.USBShareUUID) {
+		if usbshare.ValidUUID(s.USBShareUUID) {
+			s.USBShareUUID = strings.TrimSpace(s.USBShareUUID)
+		} else {
 			s.USBShareUUID = generated
 		}
 		return nil
@@ -265,7 +337,7 @@ func (h *helper) ensureUSBShareUUID(existing string) (string, error) {
 	}
 	stored, err := h.loadSettings()
 	if err == nil && usbshare.ValidUUID(stored.USBShareUUID) {
-		return stored.USBShareUUID, nil
+		return strings.TrimSpace(stored.USBShareUUID), nil
 	}
 	return generated, nil
 }
@@ -307,6 +379,10 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 		return
 	}
 	defer h.mu.Unlock()
+	if shutdownStarted() {
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "程序正在退出，请稍后再试"})
+		return
+	}
 	var input usbSendRequest
 	if body, readErr := io.ReadAll(io.LimitReader(request.Body, 1<<10)); readErr == nil && strings.TrimSpace(string(body)) != "" {
 		if err := json.Unmarshal(body, &input); err != nil {
@@ -334,7 +410,8 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "请先开启 USB 共享"})
 		return
 	}
-	if !usbshare.ValidUUID(stored.USBShareUUID) {
+	uuid := strings.TrimSpace(stored.USBShareUUID)
+	if !usbshare.ValidUUID(uuid) {
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "USB 共享凭据尚未生成，请先保存设置或启动一次免流"})
 		return
 	}
@@ -361,7 +438,7 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 	}
 	switch client {
 	case "v2rayng":
-		if err := usbshare.SendImport(ctx, adb, usbRunner, serial, usbshare.Link(stored.USBShareUUID)); err != nil {
+		if err := usbshare.SendImport(ctx, adb, usbRunner, serial, usbshare.Link(uuid)); err != nil {
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到 v2rayNG 失败: " + err.Error()})
 			return
 		}
@@ -371,14 +448,14 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "建立配置订阅端口失败: " + err.Error()})
 			return
 		}
-		h.trackUSBProfileSerial(serial)
-		profileURL := usbshare.ProfileURL(stored.USBShareUUID)
+		h.addUSBClaim(serial, usbshare.ProfilePort)
+		profileURL := usbshare.ProfileURL(uuid)
 		deepLink := usbshare.ClashDeepLink(profileURL)
 		if err := usbshare.OpenDeepLink(ctx, adb, usbRunner, serial, "com.follow.clash", deepLink); err != nil {
 			if removeErr := removeReverseRetry(ctx, adb, serial, usbshare.ProfilePort); removeErr != nil {
 				fmt.Fprintf(os.Stderr, "helper: usb share rollback profile reverse failed: %v\n", removeErr)
 			} else {
-				h.untrackUSBProfileSerial(serial)
+				h.removeUSBClaim(serial, usbshare.ProfilePort)
 			}
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到 FlClash 失败: " + err.Error()})
 			return
@@ -396,17 +473,18 @@ func (h *helper) usbClashProfile(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 	stored, err := h.loadSettings()
-	if err != nil || !stored.USBShare || !usbshare.ValidUUID(stored.USBShareUUID) {
+	uuid := strings.TrimSpace(stored.USBShareUUID)
+	if err != nil || !stored.USBShare || !usbshare.ValidUUID(uuid) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "USB 共享未启用"})
 		return
 	}
 	key := strings.TrimSpace(request.URL.Query().Get("key"))
-	if subtle.ConstantTimeCompare([]byte(key), []byte(stored.USBShareUUID)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(key), []byte(uuid)) != 1 {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "链接无效"})
 		return
 	}
 	writer.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
 	writer.WriteHeader(http.StatusOK)
-	_, _ = writer.Write([]byte(usbshare.ClashProfile(stored.USBShareUUID)))
+	_, _ = writer.Write([]byte(usbshare.ClashProfile(uuid)))
 }

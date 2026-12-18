@@ -319,3 +319,47 @@ func TestProfileReverseSurvivesApplyAndCleansBothPorts(t *testing.T) {
 		}
 	}
 }
+
+func TestSendUSBShareRejectsAfterShutdownStarted(t *testing.T) {
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		return "List of devices attached\n3e6c7564\tdevice\n", nil
+	})
+	h := usbClashHelper(t, true)
+	shutdownState.mu.Lock()
+	old := shutdownState.done
+	shutdownState.done = true
+	shutdownState.mu.Unlock()
+	defer func() {
+		shutdownState.mu.Lock()
+		shutdownState.done = old
+		shutdownState.mu.Unlock()
+	}()
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", bytes.NewReader([]byte(`{"client":"flclash"}`))))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 after shutdown began: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "退出") {
+		t.Fatalf("body must explain the shutdown state: %s", rec.Body.String())
+	}
+	if len(calls) != 0 {
+		t.Fatalf("no adb call may run after shutdown began, got %v", calls)
+	}
+}
+
+func TestUSBClashProfileNormalizesPaddedUUID(t *testing.T) {
+	h := &helper{root: t.TempDir()}
+	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: "\n  " + clashTestUUID + "  "}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.usbClashProfile(rec, httptest.NewRequest(http.MethodGet, "/api/v1/usb-share/clash.yaml?key="+clashTestUUID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "uuid: "+clashTestUUID+"\n") {
+		t.Fatalf("profile must use trimmed uuid:\n%s", rec.Body.String())
+	}
+}
