@@ -54,6 +54,23 @@ func TestResolveADBExplicitPath(t *testing.T) {
 	}
 }
 
+func TestResolveADBRejectsNonADBExecutable(t *testing.T) {
+	dir := t.TempDir()
+	evil := filepath.Join(dir, "evil.exe")
+	if err := os.WriteFile(evil, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveADB(evil); err == nil {
+		t.Fatal("non-adb explicit path must be rejected")
+	}
+	if _, err := Run(context.Background(), evil); err == nil {
+		t.Fatal("Run must refuse non-adb executables")
+	}
+	if _, err := Run(context.Background(), "cmd.exe"); err == nil {
+		t.Fatal("Run must refuse cmd.exe")
+	}
+}
+
 func TestResolveADBRejectsMissingExplicitPath(t *testing.T) {
 	if _, err := ResolveADB(filepath.Join(t.TempDir(), "nope", "adb.exe")); err == nil {
 		t.Fatal("missing explicit adb path must fail")

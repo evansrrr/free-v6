@@ -107,8 +107,20 @@ func Link(uuid string) string {
 // It returns the combined output (stdout+stderr) and an error on non-zero exit.
 type Runner func(ctx context.Context, name string, args ...string) (string, error)
 
+// isADBExecutable reports whether path names an adb binary. The helper runs
+// elevated and takes the configured path from settings.json, so only adb /
+// adb.exe may be executed (no arbitrary local binary).
+func isADBExecutable(path string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(path)))
+	return base == "adb" || base == "adb.exe"
+}
+
 // Run is the production Runner backed by os/exec.
 func Run(ctx context.Context, name string, args ...string) (string, error) {
+	if !isADBExecutable(name) {
+		return "", fmt.Errorf("adb 路径必须指向 adb 可执行文件: %s", filepath.Base(name))
+	}
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command -- name is validated as adb above
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.CombinedOutput()
 	text := string(out)
@@ -129,6 +141,9 @@ func ResolveADB(configured string) (string, error) {
 		info, err := os.Stat(p)
 		if err != nil || info.IsDir() {
 			return "", fmt.Errorf("adb 路径不存在: %s", p)
+		}
+		if !isADBExecutable(p) {
+			return "", fmt.Errorf("adb 路径必须指向 adb 可执行文件: %s", filepath.Base(p))
 		}
 		return p, nil
 	}
