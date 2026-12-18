@@ -1,0 +1,163 @@
+// Package usbshare implements the PC side of FreeV6's USB sharing feature.
+//
+// A phone VPN client (v2rayNG / FlClash) connects to a VLESS inbound that the
+// rendered mihomo config exposes on 127.0.0.1:Port. `adb reverse tcp:Port
+// tcp:Port` forwards the phone's loopback port over the USB cable to that
+// inbound, so all phone traffic reaches the local core (and its WARP exit)
+// without hotspot, root or a new phone app.
+package usbshare
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// Port is the loopback port shared between the phone VPN client and the local
+// VLESS inbound via `adb reverse`.
+const Port = 17891
+
+// InboundName / InboundUser label the VLESS inbound rendered into mihomo.yaml.
+const (
+	InboundName = "usb-vless"
+	InboundUser = "freev6"
+)
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// ValidUUID reports whether value is a canonical 8-4-4-4-12 UUID string.
+func ValidUUID(value string) bool {
+	return uuidPattern.MatchString(strings.TrimSpace(value))
+}
+
+// NewUUID returns a random RFC 4122 version 4 UUID.
+func NewUUID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// Link returns the vless:// URL v2rayNG / FlClash can import. The address is
+// the phone's own loopback, which adb reverse maps to the PC inbound.
+func Link(uuid string) string {
+	return fmt.Sprintf("vless://%s@127.0.0.1:%d?encryption=none&security=none&type=tcp#FreeV6-USB", strings.TrimSpace(uuid), Port)
+}
+
+// Runner abstracts adb execution so unit tests never spawn a real process.
+// It returns the combined output (stdout+stderr) and an error on non-zero exit.
+type Runner func(ctx context.Context, name string, args ...string) (string, error)
+
+// Run is the production Runner backed by os/exec.
+func Run(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := cmd.CombinedOutput()
+	text := string(out)
+	if err != nil {
+		message := strings.TrimSpace(text)
+		if message != "" {
+			return text, fmt.Errorf("%s %s: %w: %s", filepath.Base(name), strings.Join(args, " "), err, message)
+		}
+		return text, fmt.Errorf("%s %s: %w", filepath.Base(name), strings.Join(args, " "), err)
+	}
+	return text, nil
+}
+
+// ResolveADB locates the adb executable: an explicit path wins, then PATH,
+// then the usual platform-tools install locations.
+func ResolveADB(configured string) (string, error) {
+	if p := strings.TrimSpace(configured); p != "" {
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
+			return "", fmt.Errorf("adb 路径不存在: %s", p)
+		}
+		return p, nil
+	}
+	if p, err := exec.LookPath("adb"); err == nil {
+		return p, nil
+	}
+	var candidates []string
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		candidates = append(candidates, filepath.Join(local, "Android", "Sdk", "platform-tools", "adb.exe"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, filepath.Join(home, "platform-tools", "adb.exe"))
+	}
+	if programFiles := os.Getenv("ProgramFiles"); programFiles != "" {
+		candidates = append(candidates, filepath.Join(programFiles, "platform-tools", "adb.exe"))
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("未找到 adb：请安装 Android platform-tools，或在设置中填写 adb.exe 的完整路径")
+}
+
+// Devices returns the serials of connected and authorized adb devices.
+// Unauthorized or offline entries are not counted.
+func Devices(ctx context.Context, adb string, run Runner) ([]string, error) {
+	out, err := run(ctx, adb, "devices")
+	if err != nil {
+		return nil, err
+	}
+	var serials []string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 2 && fields[1] == "device" {
+			serials = append(serials, fields[0])
+		}
+	}
+	return serials, nil
+}
+
+// Reverse creates `adb reverse tcp:port tcp:port`, mapping the phone's
+// loopback port onto the PC's VLESS inbound port.
+func Reverse(ctx context.Context, adb string, run Runner, port int) error {
+	out, err := run(ctx, adb, "reverse", fmt.Sprintf("tcp:%d", port), fmt.Sprintf("tcp:%d", port))
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(out) == "" {
+		return errors.New("adb reverse 没有返回端口，可能没有已授权的设备")
+	}
+	return nil
+}
+
+// RemoveReverse removes the reverse mapping. A missing mapping is not an error.
+func RemoveReverse(ctx context.Context, adb string, run Runner, port int) error {
+	out, err := run(ctx, adb, "reverse", "--remove", fmt.Sprintf("tcp:%d", port))
+	if err != nil {
+		lower := strings.ToLower(out + " " + err.Error())
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no devices") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// SendImport hands the link to v2rayNG on the phone via an ACTION_SEND intent
+// (v2rayNG's UrlSchemeActivity accepts shared text and opens its import dialog).
+func SendImport(ctx context.Context, adb string, run Runner, link string) error {
+	out, err := run(ctx, adb, "shell", "am", "start",
+		"-a", "android.intent.action.SEND", "-t", "text/plain",
+		"--es", "android.intent.extra.TEXT", link, "-p", "com.v2ray.ang")
+	if err != nil {
+		return err
+	}
+	lower := strings.ToLower(out)
+	if strings.Contains(lower, "error") || strings.Contains(lower, "exception") {
+		return fmt.Errorf("手机端未能打开导入界面: %s", strings.TrimSpace(out))
+	}
+	return nil
+}

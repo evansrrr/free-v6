@@ -18,6 +18,11 @@ const state = {
   hotspotShare: false,
   // /status 下报的热点共享运行态（下降沿弹“下次生效”提示用）
   hotspotActive: false,
+  // USB 共享（手机 VPN 经 adb reverse 走免流）：设置开关 + 可选 adb 路径；
+  // usbInfo 是 /status 下报的隧道运行态（applied/reason/vlessLink）。
+  usbShare: false,
+  adbPath: '',
+  usbInfo: null,
   // FAB 忙碌指示：'starting'|'stopping' 期间 setRunning 不覆盖按钮文字
   transition: null,
   // Update
@@ -1324,7 +1329,7 @@ function persistSettings() {
   };
   if (!state.helperOnline) return fail('helper 未连接，设置未保存');
   settingsWriteGen += 1;
-  return api('/settings', { method: 'PUT', body: JSON.stringify({ mode: state.mode, campusCidrs: state.cidrs, devMode: state.devMode, autoStart: state.autoStart, silentStart: state.silentStart, autoRunProxy: state.autoRunProxy, hotkeyEnabled: state.hotkeyEnabled, hotspotShare: state.hotspotShare, chainEnabled: state.chain.enabled, cloudEnabled: state.cloud.enabled }) })
+  return api('/settings', { method: 'PUT', body: JSON.stringify({ mode: state.mode, campusCidrs: state.cidrs, devMode: state.devMode, autoStart: state.autoStart, silentStart: state.silentStart, autoRunProxy: state.autoRunProxy, hotkeyEnabled: state.hotkeyEnabled, hotspotShare: state.hotspotShare, usbShare: state.usbShare, adbPath: state.adbPath, chainEnabled: state.chain.enabled, cloudEnabled: state.cloud.enabled }) })
     .then(() => { settingsWriteGen += 1; addLog('设置已保存'); return true; })
     .catch((e) => { settingsWriteGen += 1; return fail(`保存设置失败: ${e.message}`); });
 }
@@ -2062,7 +2067,10 @@ async function refreshBackendState() {
       if (typeof status.settings?.silentStart === 'boolean') state.silentStart = status.settings.silentStart;
       if (typeof status.settings?.autoRunProxy === 'boolean') state.autoRunProxy = status.settings.autoRunProxy;
       if (typeof status.settings?.hotkeyEnabled === 'boolean') state.hotkeyEnabled = status.settings.hotkeyEnabled;
+      if (typeof status.settings?.usbShare === 'boolean') state.usbShare = status.settings.usbShare;
+      if (typeof status.settings?.adbPath === 'string') state.adbPath = status.settings.adbPath;
     }
+    state.usbInfo = status.usbShare || null;
 
     setMode(state.mode, false, true);
     setRunning(Boolean(status.proxy?.running));
@@ -2329,16 +2337,23 @@ async function pollStatus() {
       const nextAutoRunProxy = typeof status.settings?.autoRunProxy === 'boolean' ? status.settings.autoRunProxy : state.autoRunProxy;
       const nextHotkeyEnabled = typeof status.settings?.hotkeyEnabled === 'boolean' ? status.settings.hotkeyEnabled : state.hotkeyEnabled;
       const nextHotspotShare = typeof status.settings?.hotspotShare === 'boolean' ? status.settings.hotspotShare : state.hotspotShare;
-      if (nextDevMode !== state.devMode || nextAutoStart !== state.autoStart || nextSilentStart !== state.silentStart || nextAutoRunProxy !== state.autoRunProxy || nextHotkeyEnabled !== state.hotkeyEnabled || nextHotspotShare !== state.hotspotShare) {
+      const nextUsbShare = typeof status.settings?.usbShare === 'boolean' ? status.settings.usbShare : state.usbShare;
+      const nextAdbPath = typeof status.settings?.adbPath === 'string' ? status.settings.adbPath : state.adbPath;
+      if (nextDevMode !== state.devMode || nextAutoStart !== state.autoStart || nextSilentStart !== state.silentStart || nextAutoRunProxy !== state.autoRunProxy || nextHotkeyEnabled !== state.hotkeyEnabled || nextHotspotShare !== state.hotspotShare || nextUsbShare !== state.usbShare || nextAdbPath !== state.adbPath) {
         state.devMode = nextDevMode;
         state.autoStart = nextAutoStart;
         state.silentStart = nextSilentStart;
         state.autoRunProxy = nextAutoRunProxy;
         state.hotkeyEnabled = nextHotkeyEnabled;
         state.hotspotShare = nextHotspotShare;
+        state.usbShare = nextUsbShare;
+        state.adbPath = nextAdbPath;
         updateSettingsUI();
       }
     }
+    // USB 共享隧道运行态每轮都同步（不影响设置写入代数）。
+    state.usbInfo = status.usbShare || null;
+    updateUsbShareUI();
     // 热点共享下降沿：仍在共享但 active 掉线 → 弹“下次启动生效”提示，
     // 每次断开只弹一次（hotspotActive 记上次值；停止免流后不弹）。
     const hsStatus = status.hotspot;
@@ -2939,6 +2954,24 @@ function renderCidrs() {
 // SettingsDecisions 是 lib/settings-decisions.js（阶段三拆出的纯决策核心）。
 const SettingsDecisions = globalThis.FreeV6SettingsDecisions;
 
+// USB 共享子页：状态行 / 链接文本 / 按钮显隐。决策在
+// lib/settings-decisions.js（decideUsbShare，node:test 覆盖），这里只写 DOM。
+function updateUsbShareUI() {
+  const decision = SettingsDecisions.decideUsbShare({
+    usbShare: state.usbShare,
+    proxyRunning: Boolean(state.proxyRunning),
+    usbInfo: state.usbInfo,
+  });
+  const statusEl = $('#usbStatusLine');
+  if (statusEl) statusEl.textContent = decision.statusText;
+  const linkEl = $('#usbLinkText');
+  if (linkEl) linkEl.textContent = decision.linkText;
+  const copyBtn = $('#usbCopyLink');
+  if (copyBtn) copyBtn.hidden = !decision.showLink;
+  const sendBtn = $('#usbSendLink');
+  if (sendBtn) sendBtn.hidden = !decision.canSend;
+}
+
 function updateSettingsUI() {
   // Mode segmented chips (md-filter-chip)
   $$('#settingsModeGroup .setting-seg').forEach(seg => {
@@ -2961,6 +2994,11 @@ function updateSettingsUI() {
   if (hotkeySwitch) hotkeySwitch.selected = state.hotkeyEnabled;
   const hotspotSwitch = $('#hotspotShareSwitch');
   if (hotspotSwitch) hotspotSwitch.selected = state.hotspotShare;
+  const usbShareSwitch = $('#usbShareSwitch');
+  if (usbShareSwitch) usbShareSwitch.selected = state.usbShare;
+  const adbPathInput = $('#adbPathInput');
+  if (adbPathInput && document.activeElement !== adbPathInput) adbPathInput.value = state.adbPath;
+  updateUsbShareUI();
   const dynSwitch = $('#dynamicColorSwitch');
   if (dynSwitch) dynSwitch.selected = state.dynamicColor;
   const oledSwitch = $('#pureBlackSwitch');
@@ -3384,6 +3422,7 @@ function wireSettingsEvents() {
   wireSubPage('#cidrSettingItem', '#cidrPage', '#cidrBack');
   wireSubPage('#chainSettingItem', '#chainPage', '#chainBack');
   wireSubPage('#cloudSettingItem', '#cloudPage', '#cloudBack');
+  wireSubPage('#usbShareItem', '#usbPage', '#usbBack');
 
   // 备用配置子页：获取/刷新、清除、开关
   $('#cloudFetch')?.addEventListener('click', submitCloudProfile);
@@ -3567,6 +3606,67 @@ function wireSettingsEvents() {
     }
     addLog(next ? '已开启共享移动热点' : '已关闭共享移动热点');
     notifyEffectiveNextStart(saved);
+  });
+
+  // USB 共享（手机 VPN 经 adb reverse 走免流）—— 同热点共享：运行中改动
+  // 下次启动生效；保存失败拨回开关。
+  $('#usbShareSwitch')?.addEventListener('change', async (e) => {
+    const next = e.target.selected;
+    const previous = state.usbShare;
+    if (next === previous) return;
+    state.usbShare = next;
+    const saved = await persistSettings();
+    if (!saved) {
+      state.usbShare = previous;
+      e.target.selected = previous;
+      return;
+    }
+    addLog(next ? '已开启 USB 共享（启动免流时建立 adb reverse 隧道）' : '已关闭 USB 共享');
+    notifyEffectiveNextStart(saved);
+  });
+
+  $('#saveAdbPath')?.addEventListener('click', async () => {
+    const input = $('#adbPathInput');
+    const next = String(input?.value || '').trim();
+    if (next === state.adbPath) {
+      showToast('adb 路径未变化');
+      return;
+    }
+    const previous = state.adbPath;
+    state.adbPath = next;
+    const saved = await persistSettings();
+    if (!saved) {
+      state.adbPath = previous;
+      if (input) input.value = previous;
+      return;
+    }
+    addLog(next ? `已保存 adb 路径: ${next}` : '已清空 adb 路径（自动探测）');
+    showToast('adb 路径已保存');
+  });
+
+  $('#usbCopyLink')?.addEventListener('click', async () => {
+    const link = state.usbInfo?.vlessLink || '';
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      showToast('VLESS 链接已复制');
+    } catch (_) {
+      addLog('复制失败，请手动选择链接文本复制：' + link, true);
+      return;
+    }
+    addLog('已复制 USB 共享 VLESS 链接，在手机 v2rayNG 中从剪贴板导入即可');
+  });
+
+  $('#usbSendLink')?.addEventListener('click', async () => {
+    try {
+      await api('/usb-share/send', { method: 'POST' });
+      showToast('已推送到手机，请在手机上确认导入');
+      addLog('已通过 adb 把 VLESS 链接发送到手机 v2rayNG');
+    } catch (e) {
+      const message = e?.message || '发送失败';
+      showToast(message, 'error');
+      addLog('发送到手机失败: ' + message, true);
+    }
   });
 
   // Dynamic color — seed from the wallpaper (system accent as fallback) via
@@ -4015,7 +4115,7 @@ function init() {
   wireSettingsEvents();
   wireBackgroundEvents();
   installDialogKeyboard();
-  ['#wallpaperItem', '#cidrSettingItem', '#chainSettingItem', '#cloudSettingItem',
+  ['#wallpaperItem', '#cidrSettingItem', '#chainSettingItem', '#cloudSettingItem', '#usbShareItem',
     '#resetSettingsItem', '#readmeItem', '#feedbackItem', '#githubItem']
     .forEach(sel => makeButtonLike($(sel)));
   renderLogs();

@@ -1,0 +1,149 @@
+package usbshare
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestNewUUIDIsValidAndUnique(t *testing.T) {
+	first, err := NewUUID()
+	if err != nil {
+		t.Fatalf("NewUUID: %v", err)
+	}
+	second, err := NewUUID()
+	if err != nil {
+		t.Fatalf("NewUUID: %v", err)
+	}
+	if !ValidUUID(first) {
+		t.Fatalf("generated UUID %q is not valid", first)
+	}
+	if first == second {
+		t.Fatal("two generated UUIDs must differ")
+	}
+	if ValidUUID("") || ValidUUID("not-a-uuid") || ValidUUID("8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5g") {
+		t.Fatal("invalid UUIDs must be rejected")
+	}
+}
+
+func TestLinkUsesLoopbackAndPort(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	link := Link(uuid)
+	want := "vless://" + uuid + "@127.0.0.1:17891?encryption=none&security=none&type=tcp#FreeV6-USB"
+	if link != want {
+		t.Fatalf("Link = %q, want %q", link, want)
+	}
+}
+
+func TestResolveADBExplicitPath(t *testing.T) {
+	dir := t.TempDir()
+	adbPath := filepath.Join(dir, "adb.exe")
+	if err := os.WriteFile(adbPath, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveADB("  " + adbPath + "  ")
+	if err != nil {
+		t.Fatalf("ResolveADB: %v", err)
+	}
+	if got != adbPath {
+		t.Fatalf("ResolveADB = %q, want %q", got, adbPath)
+	}
+}
+
+func TestResolveADBRejectsMissingExplicitPath(t *testing.T) {
+	if _, err := ResolveADB(filepath.Join(t.TempDir(), "nope", "adb.exe")); err == nil {
+		t.Fatal("missing explicit adb path must fail")
+	}
+	if _, err := ResolveADB(t.TempDir()); err == nil {
+		t.Fatal("directory as adb path must fail")
+	}
+}
+
+func TestDevicesOnlyCountsAuthorizedDevices(t *testing.T) {
+	var gotArgs []string
+	runner := func(_ context.Context, name string, args ...string) (string, error) {
+		gotArgs = append([]string{name}, args...)
+		return "List of devices attached\n3e6c7564\tdevice\nabc123\tunauthorized\nxyz\t offline \n\n", nil
+	}
+	devices, err := Devices(context.Background(), "adb", runner)
+	if err != nil {
+		t.Fatalf("Devices: %v", err)
+	}
+	if !reflect.DeepEqual(devices, []string{"3e6c7564"}) {
+		t.Fatalf("devices = %v", devices)
+	}
+	if !reflect.DeepEqual(gotArgs, []string{"adb", "devices"}) {
+		t.Fatalf("adb args = %v", gotArgs)
+	}
+}
+
+func TestReverseBuildsPortMapping(t *testing.T) {
+	var gotArgs []string
+	runner := func(_ context.Context, name string, args ...string) (string, error) {
+		gotArgs = append([]string{name}, args...)
+		return "17891\n", nil
+	}
+	if err := Reverse(context.Background(), "adb.exe", runner, Port); err != nil {
+		t.Fatalf("Reverse: %v", err)
+	}
+	want := []string{"adb.exe", "reverse", "tcp:17891", "tcp:17891"}
+	if !reflect.DeepEqual(gotArgs, want) {
+		t.Fatalf("args = %v, want %v", gotArgs, want)
+	}
+}
+
+func TestReverseFailsOnEmptyOutputOrError(t *testing.T) {
+	empty := func(context.Context, string, ...string) (string, error) { return "", nil }
+	if err := Reverse(context.Background(), "adb", empty, Port); err == nil {
+		t.Fatal("empty adb reverse output must fail")
+	}
+	failing := func(context.Context, string, ...string) (string, error) {
+		return "error: no devices/emulators found\n", errors.New("exit status 1")
+	}
+	if err := Reverse(context.Background(), "adb", failing, Port); err == nil {
+		t.Fatal("adb reverse error must propagate")
+	}
+}
+
+func TestRemoveReverseToleratesMissingMapping(t *testing.T) {
+	missing := func(context.Context, string, ...string) (string, error) {
+		return "error: listener 'tcp:17891' not found\n", errors.New("exit status 1")
+	}
+	if err := RemoveReverse(context.Background(), "adb", missing, Port); err != nil {
+		t.Fatalf("missing mapping must be tolerated, got %v", err)
+	}
+	other := func(context.Context, string, ...string) (string, error) {
+		return "error: device offline\n", errors.New("exit status 1")
+	}
+	if err := RemoveReverse(context.Background(), "adb", other, Port); err == nil {
+		t.Fatal("unexpected failures must propagate")
+	}
+}
+
+func TestSendImportUsesV2rayNGShareIntent(t *testing.T) {
+	var gotArgs []string
+	runner := func(_ context.Context, name string, args ...string) (string, error) {
+		gotArgs = append([]string{name}, args...)
+		return "Starting: Intent { act=android.intent.action.SEND typ=text/plain }\n", nil
+	}
+	link := Link("8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f")
+	if err := SendImport(context.Background(), "adb", runner, link); err != nil {
+		t.Fatalf("SendImport: %v", err)
+	}
+	joined := strings.Join(gotArgs, " ")
+	for _, needle := range []string{"shell am start", "android.intent.action.SEND", "text/plain", "android.intent.extra.TEXT", link, "com.v2ray.ang"} {
+		if !strings.Contains(joined, needle) {
+			t.Fatalf("intent args missing %q: %v", needle, gotArgs)
+		}
+	}
+	failing := func(context.Context, string, ...string) (string, error) {
+		return "Error: Activity not started, unable to resolve Intent\n", nil
+	}
+	if err := SendImport(context.Background(), "adb", failing, link); err == nil {
+		t.Fatal("error output from am start must be surfaced")
+	}
+}

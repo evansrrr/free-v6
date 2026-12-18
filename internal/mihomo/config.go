@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 
+	"github.com/yourname/freev6/internal/usbshare"
 	"github.com/yourname/freev6/internal/warp"
 )
 
@@ -100,6 +101,16 @@ type RenderOptions struct {
 	// 接入点，也不再要求 warp.Device（校园节点本身就是出口），分组全部由
 	// 这些节点构成；规则、TUN、DNS、端口等骨架仍按本地生成。
 	CloudNodes []ChainProxy
+	// USBShare: 非空时渲染一个只监听 127.0.0.1 的 VLESS 入站，供 USB 连接
+	// 的手机 VPN 客户端（v2rayNG/FlClash）经 adb reverse 接入本机内核。
+	// nil 时渲染结果与未启用 USB 共享前逐字节一致。
+	USBShare *USBShareInbound
+}
+
+// USBShareInbound 是 USB 共享 VLESS 入站的参数。
+type USBShareInbound struct {
+	Port int
+	UUID string
 }
 
 const configHeader = `# Cloudflare WARP over MASQUE - mihomo config
@@ -199,6 +210,7 @@ func RenderWithOptions(w warp.Device, options RenderOptions) (string, error) {
 	names := writeRenderProxies(&b, w, options, cloud)
 	writeRenderGroups(&b, options, names)
 	writeRenderRules(&b, options, cloud, campusTargets, blacklist)
+	writeRenderUSBShare(&b, options)
 	return b.String(), nil
 }
 
@@ -220,6 +232,14 @@ func validateRenderOptions(w warp.Device, options RenderOptions, cloud bool) err
 	}
 	if options.Mode != ModeRule && options.Mode != ModeGlobal && options.Mode != ModeDirect {
 		return fmt.Errorf("unsupported mihomo mode %q", options.Mode)
+	}
+	if options.USBShare != nil {
+		if options.USBShare.Port <= 0 || options.USBShare.Port > 65535 {
+			return fmt.Errorf("invalid usb share port %d", options.USBShare.Port)
+		}
+		if !usbshare.ValidUUID(options.USBShare.UUID) {
+			return fmt.Errorf("invalid usb share uuid %q", options.USBShare.UUID)
+		}
 	}
 	return nil
 }
@@ -465,4 +485,17 @@ func endpointName(server string, port int) string {
 	segment := parts[2]
 	tail := parts[len(parts)-1]
 	return fmt.Sprintf("%s-%s-%d", segment, tail, port)
+}
+
+// writeRenderUSBShare 输出 USB 共享的 VLESS 入站段。只监听 127.0.0.1：手机侧
+// 靠 adb reverse 把手机本地同端口映射到本机这个端口，不对局域网/公网暴露；
+// udp: true 让手机 UDP 流量也能封装进 VLESS/TCP 流过 USB。allow-insecure 是
+// mihomo 对「无 TLS/无加密 VLESS 入站」的放行开关（内核默认拒绝启动这种
+// 监听），链路本身是 USB 线内 adb 隧道，无需再加一层 TLS。
+func writeRenderUSBShare(b *strings.Builder, options RenderOptions) {
+	if options.USBShare == nil {
+		return
+	}
+	fmt.Fprintf(b, "\nlisteners:\n  - name: %s\n    type: vless\n    listen: 127.0.0.1\n    port: %d\n    udp: true\n    allow-insecure: true\n    users:\n      - username: %s\n        uuid: %s\n",
+		usbshare.InboundName, options.USBShare.Port, usbshare.InboundUser, options.USBShare.UUID)
 }

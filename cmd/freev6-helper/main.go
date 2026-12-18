@@ -21,6 +21,7 @@ import (
 	"github.com/yourname/freev6/internal/fsutil"
 	"github.com/yourname/freev6/internal/mihomo"
 	"github.com/yourname/freev6/internal/network"
+	"github.com/yourname/freev6/internal/usbshare"
 	"github.com/yourname/freev6/internal/warp"
 )
 
@@ -88,6 +89,10 @@ type helper struct {
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
+	// usbMu protects usbState: the latest USB sharing tunnel outcome. In-memory
+	// only; /status merges it with the stored settings.
+	usbMu    sync.Mutex
+	usbState usbShareState
 }
 
 type settings struct {
@@ -107,6 +112,15 @@ type settings struct {
 	// 切到 FreeV6 TUN（ICS 拓扑切换），热点设备走电脑的代理出口，
 	// 停止免流自动还原；默认关闭。
 	HotspotShare bool `json:"hotspotShare"`
+	// USB 共享（设置 → 通用）：启动免流时渲染 VLESS 入站，并经 adb reverse
+	// 暴露给 USB 连接的手机（v2rayNG / FlClash 等），手机全部流量走电脑
+	// 免流；停止免流时移除端口转发；默认关闭。
+	USBShare bool `json:"usbShare"`
+	// ADBPath 是可选 adb.exe 路径；空串表示自动探测（PATH / 常见 SDK 目录）。
+	ADBPath string `json:"adbPath"`
+	// USBShareUUID 是 VLESS 入站的用户 UUID：首次启用时生成并持久化；
+	// GUI 不携带此键（省略即保留）。
+	USBShareUUID string `json:"usbShareUuid"`
 	// 链式代理（设置 → 核心）：来源与开关由 /api/v1/chain-proxy 端点维护。
 	// GUI 的 settings PUT 不携带这些键 —— 必须「省略即保留」，否则每次
 	// 保存设置都会悄悄关掉链式、把出口切回裸 WARP。
@@ -211,6 +225,7 @@ func main() {
 	mux.HandleFunc("/api/v1/ipv6/probe", h.ipv6Probe)
 	mux.HandleFunc("/api/v1/chain-proxy", h.chainProxy)
 	mux.HandleFunc("/api/v1/cloud-config", h.cloudConfig)
+	mux.HandleFunc("/api/v1/usb-share/send", h.sendUSBShare)
 	// Per-launch bearer token minted by the desktop shell: without it the
 	// helper must not serve an unauthenticated loopback API (any browser
 	// page could drive proxy start/stop and settings otherwise).
@@ -283,6 +298,8 @@ func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 	if secretErr != nil {
 		controllerSecret = ""
 	}
+	// USB 共享状态：设置（启用/导入链接）+ 本次会话隧道结果。
+	usbShare := h.usbShareInfo(currentSettings)
 	// 热点共享状态：仅免流运行中且本会话已切换时有意义。active 用本机
 	// 地址探测（无子进程，3s 轮询无压力）；前端观察 shared→断开 的下降沿
 	// 弹“下次启动生效”提示。
@@ -302,6 +319,7 @@ func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
 		"settings":         currentSettings,
 		"settingsError":    settingsError,
 		"hotspot":          hotspot,
+		"usbShare":         usbShare,
 		"controllerSecret": controllerSecret,
 	})
 }
@@ -597,6 +615,7 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		current.CampusCIDRs = entries
+		current.ADBPath = strings.TrimSpace(current.ADBPath)
 		persisted, loadErr := h.loadSettings()
 		if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
 			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "settings.json 无法解析，请在设置中重置: " + loadErr.Error(), "code": "settings-corrupt"})
@@ -669,6 +688,12 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		// 静默回滚。
 		if err := h.updateSettings(func(s *settings) error {
 			mergeSettingsOnto(&current, *s, body)
+			// 首次开启 USB 共享时生成 VLESS 凭据，前端随后可从 /status 取链接。
+			if current.USBShare && !usbshare.ValidUUID(current.USBShareUUID) {
+				if generated, genErr := usbshare.NewUUID(); genErr == nil {
+					current.USBShareUUID = generated
+				}
+			}
 			*s = current
 			return nil
 		}); err != nil {
@@ -757,7 +782,7 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	// 阶段二：端口自检 + 管理员校验 + 残留 TUN 路由清理。
-	if stageErr := h.preflightStart(request); stageErr != nil {
+	if stageErr := h.preflightStart(request, outlets.stored.USBShare); stageErr != nil {
 		writeStartStageError(writer, stageErr)
 		return
 	}
@@ -804,6 +829,9 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	// 热点共享（设置 → 通用，非阻断）：mihomo 就绪后才切 ICS，失败回滚
 	// 到启动前基线；结果随响应带回前端（成功记日志、失败弹日志界面）。
 	hotspotResult := applyHotspotShare(baseline.snapshot, baseline.baseline, rendered.snapshotPath, outlets.stored.HotspotShare)
+	// USB 共享（设置 → 通用，非阻断）：mihomo 就绪后用 adb reverse 把手机
+	// 本地 VLESS 端口映射到本机入站；失败只回传给前端记日志，不影响免流。
+	usbShareResult := h.applyUSBShare(outlets.stored)
 	// 自愈结果随响应回给前端（快照损坏 / 上次基线还原失败）：都只影响
 	// 历史残留，本次免流照常，因此前端只记日志、不弹窗。
 	//
@@ -814,7 +842,7 @@ func (h *helper) startProxy(writer http.ResponseWriter, request *http.Request) {
 	if baseline.leftoverWarning != "" {
 		networkNotice = map[string]any{"warning": baseline.leftoverWarning, "failed": baseline.leftoverFailed}
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"running": true, "hotspot": hotspotResult, "controllerSecret": rendered.controllerSecret, "core": core.Version, "network": networkNotice})
+	writeJSON(writer, http.StatusOK, map[string]any{"running": true, "hotspot": hotspotResult, "usbShare": usbShareResult, "controllerSecret": rendered.controllerSecret, "core": core.Version, "network": networkNotice})
 }
 
 // startOutlets 汇集阶段一（出口解析）的结果。
@@ -911,11 +939,16 @@ func (h *helper) resolveStartOutlets() (startOutlets, *startStageError) {
 
 // preflightStart 阶段二：端口自检 + 管理员校验 + 残留 TUN 路由清理。
 // 端口检查在权限之前：冲突是最常见、也最能自助解决的一类失败。
-func (h *helper) preflightStart(request *http.Request) *startStageError {
+func (h *helper) preflightStart(request *http.Request, usbShare bool) *startStageError {
 	if err := mihomo.CheckListenPorts(); err != nil {
 		// error 用人话（会进用户日志面板）；detail 保留英文原文给排障。
 		// code 供前端精准 toast。
 		return &startStageError{status: http.StatusConflict, code: "port-conflict", message: "启动端口被其他程序占用，请关闭其他代理/DNS 软件后重试", detail: err.Error()}
+	}
+	if usbShare {
+		if err := mihomo.CheckUSBSharePort(); err != nil {
+			return &startStageError{status: http.StatusConflict, code: "port-conflict", message: "USB 共享端口 17891 被其他程序占用，请关闭占用程序后重试", detail: err.Error()}
+		}
 	}
 	if runtime.GOOS == "windows" {
 		// R3-9：与就绪等待态度一致 —— 客户端断开不能把管理员检查留在半路，
@@ -984,6 +1017,15 @@ func (h *helper) renderStartConfig(request *http.Request, input proxyRequest, ou
 		return nil, &startStageError{status: http.StatusInternalServerError, message: secretErr.Error()}
 	}
 	rendered.controllerSecret = controllerSecret
+	// USB 共享开启时渲染 VLESS 入站；UUID 首次启用时生成并持久化。
+	var usbShareInbound *mihomo.USBShareInbound
+	if outlets.stored.USBShare {
+		uuid, uuidErr := h.ensureUSBShareUUID(outlets.stored.USBShareUUID)
+		if uuidErr != nil {
+			return nil, &startStageError{status: http.StatusInternalServerError, message: "生成 USB 共享凭据失败: " + uuidErr.Error()}
+		}
+		usbShareInbound = &mihomo.USBShareInbound{Port: usbshare.Port, UUID: uuid}
+	}
 	config, err := mihomo.RenderWithOptions(rendered.device, mihomo.RenderOptions{
 		Mode:             input.Mode,
 		CampusCIDRs:      input.CampusCIDRs,
@@ -992,6 +1034,7 @@ func (h *helper) renderStartConfig(request *http.Request, input proxyRequest, ou
 		ControllerSecret: controllerSecret,
 		ChainProxies:     outlets.chainProxies,
 		CloudNodes:       outlets.cloudNodes,
+		USBShare:         usbShareInbound,
 	})
 	if err != nil {
 		return nil, &startStageError{status: http.StatusBadRequest, message: err.Error()}
@@ -1006,7 +1049,7 @@ func (h *helper) renderStartConfig(request *http.Request, input proxyRequest, ou
 	if err := fsutil.WriteFileAtomic(rendered.configPath, []byte(config), 0o600); err != nil {
 		return nil, &startStageError{status: http.StatusInternalServerError, message: fmt.Sprintf("write mihomo config: %v", err)}
 	}
-	if len(outlets.chainProxies) > 0 || len(outlets.cloudNodes) > 0 {
+	if len(outlets.chainProxies) > 0 || len(outlets.cloudNodes) > 0 || usbShareInbound != nil {
 		chainBinary, discoverErr := mihomo.DiscoverBinary(h.root)
 		if discoverErr != nil {
 			return nil, &startStageError{status: http.StatusNotFound, code: "core-missing", message: "未找到可用内核，请先在设置中下载"}
@@ -1332,6 +1375,8 @@ func (h *helper) stopProxy(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": stopErr.Error()})
 		return
 	}
+	// 免流已停：移除 USB 共享的 adb reverse 隧道（非阻断，失败只记日志）。
+	h.clearUSBShare()
 	// 记下停止完成的时刻：紧接着的 IPv6 前置检查据此判断"还在过渡态"。
 	h.markStopped()
 	// 不论热点还原成败都回 200：否则前端会把"已停止"读成"还在运行"。失败
@@ -1465,6 +1510,15 @@ func mergeSettingsOnto(dst *settings, src settings, body []byte) {
 	}
 	if !jsonKeyPresent(body, "hotspotShare") {
 		dst.HotspotShare = src.HotspotShare
+	}
+	if !jsonKeyPresent(body, "usbShare") {
+		dst.USBShare = src.USBShare
+	}
+	if !jsonKeyPresent(body, "adbPath") {
+		dst.ADBPath = src.ADBPath
+	}
+	if !jsonKeyPresent(body, "usbShareUuid") {
+		dst.USBShareUUID = src.USBShareUUID
 	}
 	if !jsonKeyPresent(body, "chainEnabled") {
 		dst.ChainEnabled = src.ChainEnabled

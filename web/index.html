@@ -393,6 +393,17 @@
               <button class="glass-switch" id="hotspotShareSwitch" role="switch" aria-checked="false" aria-label="共享移动热点"><span class="gs-handle"></span></button>
             </div>
             <md-divider></md-divider>
+            <div class="setting-item clickable" id="usbShareItem">
+              <div class="setting-icon">
+                <md-icon>link</md-icon>
+              </div>
+              <div class="setting-text">
+                <div class="setting-label">USB 共享（手机 VPN）</div>
+                <div class="setting-desc">用 USB 线让手机经电脑免流出网</div>
+              </div>
+              <md-icon class="setting-arrow">chevron_right</md-icon>
+            </div>
+            <md-divider></md-divider>
             <div class="setting-item clickable" id="resetSettingsItem">
               <div class="setting-icon">
                 <md-icon>autorenew</md-icon>
@@ -621,6 +632,48 @@
               <div class="setting-desc" id="cloudStatusLine">尚未获取</div>
             </div>
             <md-filled-button id="cloudClear" hidden>清除</md-filled-button>
+          </div>
+        </div>
+
+        <div class="cidr-page" id="usbPage" style="display:none">
+          <div class="cidr-page-header">
+            <md-icon-button id="usbBack" aria-label="返回">
+              <md-icon>arrow_back</md-icon>
+            </md-icon-button>
+            <h2>USB 共享（手机 VPN）</h2>
+          </div>
+          <p class="cidr-hint">手机开启 USB 调试并连接电脑，用 v2rayNG 导入下方链接并在应用内开启 VPN，手机全部流量将经 USB 走电脑免流。需要已安装 adb（Android platform-tools）。</p>
+          <div class="setting-item">
+            <div class="setting-icon">
+              <md-icon>toggle_on</md-icon>
+            </div>
+            <div class="setting-text">
+              <div class="setting-label">启用 USB 共享</div>
+              <div class="setting-desc">启动免流时自动建立 adb reverse 隧道，停止时移除</div>
+            </div>
+            <button class="glass-switch" id="usbShareSwitch" role="switch" aria-checked="false" aria-label="启用 USB 共享"><span class="gs-handle"></span></button>
+          </div>
+          <md-divider></md-divider>
+          <div class="setting-item">
+            <div class="setting-text">
+              <div class="setting-label">运行状态</div>
+              <div class="setting-desc" id="usbStatusLine">未启用</div>
+            </div>
+            <md-filled-button id="usbCopyLink" hidden>复制链接</md-filled-button>
+            <md-filled-button id="usbSendLink" hidden>发送到手机</md-filled-button>
+          </div>
+          <md-divider></md-divider>
+          <p class="cidr-hint">adb 路径（留空自动探测；找不到 adb 时填写 adb.exe 的完整路径）</p>
+          <div class="cidr-input-row">
+            <md-outlined-text-field id="adbPathInput" label="例如 C:\platform-tools\adb.exe" autocomplete="off"></md-outlined-text-field>
+            <md-filled-button id="saveAdbPath">保存</md-filled-button>
+          </div>
+          <md-divider></md-divider>
+          <div class="setting-item">
+            <div class="setting-text">
+              <div class="setting-label">VLESS 导入链接</div>
+              <div class="setting-desc" id="usbLinkText" style="word-break:break-all">启用后生成</div>
+            </div>
           </div>
         </div>
       </section>

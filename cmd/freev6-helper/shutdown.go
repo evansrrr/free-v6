@@ -142,6 +142,7 @@ func (h *helper) shutdown(writer http.ResponseWriter, request *http.Request) {
 		ctx := context.WithoutCancel(request.Context())
 		result, stopErr = runStopSession(ctx, h.root)
 		h.logStopResult(result)
+		h.clearUSBShare()
 		h.scheduleExit()
 	}
 	h.mu.Unlock()
@@ -188,6 +189,7 @@ func (h *helper) shutdownFromParent() {
 	if beginShutdown() {
 		result, _ := runStopSession(ctx, h.root)
 		h.logStopResult(result)
+		h.clearUSBShare()
 	}
 	h.mu.Unlock()
 	exitProcess(0)

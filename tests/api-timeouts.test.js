@@ -14,6 +14,7 @@ test('long server budgets get the long client tier', () => {
   assert.equal(timeoutFor('/runtime/check'), 30000);
   assert.equal(timeoutFor('/update/latest'), 25000);
   assert.equal(timeoutFor('/notice'), 20000);
+  assert.equal(timeoutFor('/usb-share/send'), 15000);
 });
 
 test('async-short endpoints do not wait for the default tier', () => {
@@ -38,6 +39,7 @@ test('client timeout stays above the server budget', () => {
     '/runtime/check': 20000,
     '/update/latest': 15000,
     '/notice': 12000,
+    '/usb-share/send': 8000, // devices + reverse / am start
   };
   for (const [path, budget] of Object.entries(budgets)) {
     assert.ok(
@@ -72,4 +74,5 @@ test('prefix matching does not leak into lookalike paths', () => {
   assert.equal(timeoutFor('/proxy/startup'), DEFAULT_TIMEOUT_MS);
   assert.equal(timeoutFor('/noticeboard'), DEFAULT_TIMEOUT_MS);
   assert.equal(timeoutFor('/warp/registered'), DEFAULT_TIMEOUT_MS);
+  assert.equal(timeoutFor('/usb-shared'), DEFAULT_TIMEOUT_MS);
 });

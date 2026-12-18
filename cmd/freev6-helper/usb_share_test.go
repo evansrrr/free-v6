@@ -1,0 +1,307 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yourname/freev6/internal/usbshare"
+)
+
+// stubUSB swaps the adb resolver and runner for the duration of a test.
+func stubUSB(t *testing.T, resolveErr error, run usbshare.Runner) {
+	t.Helper()
+	origResolve, origRun := usbResolveADB, usbRunner
+	t.Cleanup(func() { usbResolveADB, usbRunner = origResolve, origRun })
+	usbResolveADB = func(string) (string, error) {
+		if resolveErr != nil {
+			return "", resolveErr
+		}
+		return "adb.exe", nil
+	}
+	if run != nil {
+		usbRunner = run
+	}
+}
+
+func putSettingsJSON(t *testing.T, h *helper, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", bytes.NewReader([]byte(body))))
+	return rec
+}
+
+// USB 共享默认关闭：升级/首次启动不能悄悄在 17891 上开一个入站。
+func TestSettingsDefaultUSBShareOff(t *testing.T) {
+	if (settings{}).USBShare || defaultSettings().USBShare {
+		t.Fatal("usbShare must default to false")
+	}
+	if (settings{}).ADBPath != "" {
+		t.Fatal("adbPath must default to empty")
+	}
+}
+
+// 首次开启 USB 共享时生成并持久化 VLESS UUID；GET /settings 原样返回。
+func TestSettingsUSBSharePersistsAndGeneratesUUID(t *testing.T) {
+	root := t.TempDir()
+	h := &helper{root: root}
+
+	rec := putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true,"adbPath":"  C:\\platform-tools\\adb.exe  "}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	loaded, err := h.loadSettings()
+	if err != nil {
+		t.Fatalf("loadSettings: %v", err)
+	}
+	if !loaded.USBShare {
+		t.Fatal("usbShare must be persisted as true")
+	}
+	if loaded.ADBPath != `C:\platform-tools\adb.exe` {
+		t.Fatalf("adbPath must be trimmed and stored, got %q", loaded.ADBPath)
+	}
+	if !usbshare.ValidUUID(loaded.USBShareUUID) {
+		t.Fatalf("enabling usb share must generate a UUID, got %q", loaded.USBShareUUID)
+	}
+	raw, _ := os.ReadFile(filepath.Join(root, "config", "settings.json"))
+	if !bytes.Contains(raw, []byte(`"usbShare": true`)) || !bytes.Contains(raw, []byte(loaded.USBShareUUID)) {
+		t.Fatalf("settings.json must persist usbShare and uuid, got:\n%s", raw)
+	}
+
+	get := httptest.NewRecorder()
+	h.settings(get, httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil))
+	var got settings
+	if err := json.Unmarshal(get.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode GET: %v", err)
+	}
+	if !got.USBShare || got.USBShareUUID != loaded.USBShareUUID || got.ADBPath != loaded.ADBPath {
+		t.Fatalf("GET must echo usb share fields, got %+v", got)
+	}
+}
+
+// 省略 usbShare/adbPath/usbShareUuid 的 PUT 必须保留存储值（UUID 也不能被清空
+// 重新生成——否则手机里导入的链接每次保存设置都会失效）。
+func TestSettingsPutOmittedUSBShareKeepsStored(t *testing.T) {
+	h := &helper{root: t.TempDir()}
+	first := putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true,"adbPath":"C:\\adb.exe"}`)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first PUT = %d: %s", first.Code, first.Body.String())
+	}
+	before, err := h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second := putSettingsJSON(t, h, `{"mode":"global","campusCidrs":["edu.cn"]}`)
+	if second.Code != http.StatusOK {
+		t.Fatalf("second PUT = %d: %s", second.Code, second.Body.String())
+	}
+	after, err := h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.USBShare || after.ADBPath != before.ADBPath || after.USBShareUUID != before.USBShareUUID {
+		t.Fatalf("omitted usb fields must keep stored values:\nbefore=%+v\nafter=%+v", before, after)
+	}
+}
+
+// 关掉再打开：UUID 保持不变（已导入手机的链接不会因重启开关而失效）。
+func TestSettingsUSBShareReEnableKeepsUUID(t *testing.T) {
+	h := &helper{root: t.TempDir()}
+	putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true}`)
+	first, _ := h.loadSettings()
+	putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":false}`)
+	putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true}`)
+	second, _ := h.loadSettings()
+	if second.USBShareUUID != first.USBShareUUID {
+		t.Fatalf("uuid must stay stable across toggles: %q -> %q", first.USBShareUUID, second.USBShareUUID)
+	}
+}
+
+func TestApplyUSBShareDisabled(t *testing.T) {
+	h := &helper{root: t.TempDir()}
+	result := h.applyUSBShare(settings{})
+	if result["applied"] != false || result["reason"] != "disabled" {
+		t.Fatalf("disabled result = %v", result)
+	}
+	info := h.usbShareInfo(settings{})
+	if info["enabled"] != false || info["applied"] != false {
+		t.Fatalf("info = %v", info)
+	}
+	if _, ok := info["vlessLink"]; ok {
+		t.Fatal("disabled info must not expose a link")
+	}
+}
+
+func TestApplyUSBShareNoDeviceIsNonBlocking(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		return "List of devices attached\n\n", nil
+	})
+	h := &helper{root: t.TempDir()}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid})
+	if result["applied"] != false || result["reason"] != "no-device" {
+		t.Fatalf("result = %v", result)
+	}
+	if result["vlessLink"] != usbshare.Link(uuid) {
+		t.Fatalf("failed result should still carry the link so the app can be configured, got %v", result["vlessLink"])
+	}
+	if len(calls) != 1 || calls[0][1] != "devices" {
+		t.Fatalf("only `adb devices` may be called without a device, got %v", calls)
+	}
+	info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid})
+	if info["reason"] != "no-device" || info["error"] == "" || info["vlessLink"] == "" {
+		t.Fatalf("info must report the no-device reason, got %v", info)
+	}
+}
+
+func TestApplyUSBShareSetsUpReverseTunnel(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		}
+		return "17891\n", nil
+	})
+	h := &helper{root: t.TempDir()}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid})
+	if result["applied"] != true || result["port"] != usbshare.Port {
+		t.Fatalf("result = %v", result)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected devices + reverse calls, got %v", calls)
+	}
+	wantReverse := "adb.exe reverse tcp:17891 tcp:17891"
+	if got := strings.Join(calls[1], " "); got != wantReverse {
+		t.Fatalf("reverse call = %q, want %q", got, wantReverse)
+	}
+	info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid})
+	if info["applied"] != true || info["vlessLink"] != usbshare.Link(uuid) {
+		t.Fatalf("info = %v", info)
+	}
+	if _, ok := info["reason"]; ok {
+		t.Fatalf("applied info must not carry a failure reason, got %v", info)
+	}
+}
+
+func TestApplyUSBShareResolveFailure(t *testing.T) {
+	stubUSB(t, errors.New("未找到 adb"), nil)
+	h := &helper{root: t.TempDir()}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"})
+	if result["applied"] != false || result["reason"] != "failed" || !strings.Contains(result["error"].(string), "未找到 adb") {
+		t.Fatalf("result = %v", result)
+	}
+}
+
+func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 1 && args[1] == "--remove":
+			return "", nil
+		default:
+			return "17891\n", nil
+		}
+	})
+	h := &helper{root: t.TempDir()}
+	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	if applied := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid}); applied["applied"] != true {
+		t.Fatalf("setup failed: %v", applied)
+	}
+	calls = nil
+	h.clearUSBShare()
+	if len(calls) != 1 {
+		t.Fatalf("expected one remove call, got %v", calls)
+	}
+	if got := strings.Join(calls[0], " "); got != "adb.exe reverse --remove tcp:17891" {
+		t.Fatalf("remove call = %q", got)
+	}
+	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
+		t.Fatalf("state must be cleared after stop, got %v", info)
+	}
+}
+
+func TestEnsureUSBShareUUIDPersistsOnce(t *testing.T) {
+	h := &helper{root: t.TempDir()}
+	first, err := h.ensureUSBShareUUID("")
+	if err != nil {
+		t.Fatalf("ensureUSBShareUUID: %v", err)
+	}
+	if !usbshare.ValidUUID(first) {
+		t.Fatalf("generated %q is not a UUID", first)
+	}
+	second, err := h.ensureUSBShareUUID("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != first {
+		t.Fatalf("UUID must be persisted across calls: %q vs %q", first, second)
+	}
+	kept, err := h.ensureUSBShareUUID(first)
+	if err != nil || kept != first {
+		t.Fatalf("existing UUID must be returned as-is, got %q err=%v", kept, err)
+	}
+}
+
+func TestSendUSBShareEndpoint(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+
+	// Disabled → 409, adb must not be touched.
+	stubUSB(t, errors.New("must not be called"), nil)
+	h := &helper{root: t.TempDir()}
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", nil))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("disabled status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Success path sends an ACTION_SEND intent carrying the vless link.
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		}
+		return "Starting: Intent { act=android.intent.action.SEND }\n", nil
+	})
+	h2 := &helper{root: t.TempDir()}
+	if err := h2.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h2.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"sent":true`) {
+		t.Fatalf("send status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	joined := ""
+	for _, call := range calls {
+		joined += strings.Join(call, " ") + "\n"
+	}
+	if !strings.Contains(joined, usbshare.Link(uuid)) || !strings.Contains(joined, "com.v2ray.ang") {
+		t.Fatalf("adb calls must carry the link and target v2rayNG: %s", joined)
+	}
+
+	// Wrong method → 405.
+	rec = httptest.NewRecorder()
+	h2.sendUSBShare(rec, httptest.NewRequest(http.MethodGet, "/api/v1/usb-share/send", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d, want 405", rec.Code)
+	}
+}
