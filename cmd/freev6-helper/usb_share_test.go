@@ -155,8 +155,13 @@ func TestApplyUSBShareNoDeviceIsNonBlocking(t *testing.T) {
 	if result["vlessLink"] != usbshare.Link(uuid) {
 		t.Fatalf("failed result should still carry the link so the app can be configured, got %v", result["vlessLink"])
 	}
-	if len(calls) != 1 || calls[0][1] != "devices" {
-		t.Fatalf("only `adb devices` may be called without a device, got %v", calls)
+	for _, call := range calls {
+		if len(call) < 2 || (call[1] != "devices" && call[1] != "start-server") {
+			t.Fatalf("only adb devices/start-server may be called without a device, got %v", calls)
+		}
+	}
+	if len(calls) < 2 || calls[0][1] != "devices" {
+		t.Fatalf("expected a devices probe first, got %v", calls)
 	}
 	info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid})
 	if info["reason"] != "no-device" || info["error"] == "" || info["vlessLink"] == "" {

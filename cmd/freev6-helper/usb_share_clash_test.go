@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -151,6 +152,42 @@ func TestRequireAuthPublicProfilePathGetOnly(t *testing.T) {
 	handler.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/api/v1/ping"))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("other path without token = %d, want 401", rec.Code)
+	}
+}
+
+// USB 重新枚举 / adb server 重启时第一次 `adb devices` 会 exit 1 且无输出：
+// 必须重试（重试前 adb start-server），而不是直接报“adb 设备检测失败”。
+func TestApplyUSBShareRetriesTransientADBFailure(t *testing.T) {
+	var calls [][]string
+	deviceAttempts := 0
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			deviceAttempts++
+			if deviceAttempts == 1 {
+				return "", errors.New("exit status 1")
+			}
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 0 && args[0] == "start-server":
+			return "* daemon not running; starting now at tcp:5037\n", nil
+		default:
+			return "17891\n", nil
+		}
+	})
+	h := &helper{root: t.TempDir()}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: clashTestUUID})
+	if result["applied"] != true {
+		t.Fatalf("transient adb failure must be retried, got %v", result)
+	}
+	sawStartServer := false
+	for _, c := range calls {
+		if len(c) > 1 && c[1] == "start-server" {
+			sawStartServer = true
+		}
+	}
+	if !sawStartServer || deviceAttempts != 2 {
+		t.Fatalf("expected start-server then a second devices attempt, got attempts=%d calls=%v", deviceAttempts, calls)
 	}
 }
 

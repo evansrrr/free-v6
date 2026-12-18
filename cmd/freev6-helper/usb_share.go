@@ -66,6 +66,50 @@ func (h *helper) usbShareInfo(stored settings) map[string]any {
 	return info
 }
 
+// usbAdbAttempts 是设备检测对瞬时 adb 故障的重试次数：USB 重新枚举 / adb
+// server 重启的窗口里，第一次 `adb devices` 会空返回或直接 exit 1（无输出）。
+const usbAdbAttempts = 3
+
+// detectUSBDevices 返回已授权的 adb 序列号，对瞬时失败重试：重试前先用
+// `adb start-server` 兜底拉起/恢复 adb server（adb 客户端本身也会拉）。
+func detectUSBDevices(ctx context.Context, adb string) ([]string, error) {
+	var lastErr error
+	for attempt := 0; attempt < usbAdbAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+			_, _ = usbRunner(ctx, adb, "start-server")
+		}
+		devices, err := usbshare.Devices(ctx, adb, usbRunner)
+		if err == nil && len(devices) > 0 {
+			return devices, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// removeReverseRetry 移除反向端口，失败再试一次（停止时 adb 也可能正抖动）。
+func removeReverseRetry(ctx context.Context, adb string, port int) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		if err = usbshare.RemoveReverse(ctx, adb, usbRunner, port); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
 // applyUSBShare sets up the USB sharing tunnel after the core is ready:
 // resolve adb → require an authorized device → `adb reverse tcp:17891 tcp:17891`.
 // Non-blocking by design: any failure is returned in the result map and logged,
@@ -94,12 +138,12 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
 	defer cancel()
-	devices, err := usbshare.Devices(ctx, adb, usbRunner)
+	devices, err := detectUSBDevices(ctx, adb)
 	if err != nil {
-		return fail("failed", "adb 设备检测失败: "+err.Error())
+		return fail("failed", "adb 设备检测失败（已重试 3 次）: "+err.Error()+"；可重新插拔 USB 线或在手机上重新允许 USB 调试")
 	}
 	if len(devices) == 0 {
-		return fail("no-device", "未检测到已授权的 USB 调试设备，请在手机上允许 USB 调试后重试")
+		return fail("no-device", "未检测到已授权的 USB 调试设备，请检查数据线并确认手机上已允许 USB 调试")
 	}
 	if err := usbshare.Reverse(ctx, adb, usbRunner, usbshare.Port); err != nil {
 		return fail("failed", "adb reverse 失败: "+err.Error())
@@ -131,13 +175,13 @@ func (h *helper) clearUSBShare() {
 	}
 	if adb, resolveErr := usbResolveADB(adbPath); resolveErr == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
-		if removeErr := usbshare.RemoveReverse(ctx, adb, usbRunner, usbshare.Port); removeErr != nil {
+		if removeErr := removeReverseRetry(ctx, adb, usbshare.Port); removeErr != nil {
 			fmt.Fprintf(os.Stderr, "helper: usb share remove reverse failed: %v\n", removeErr)
 		} else {
 			fmt.Fprintf(os.Stderr, "helper: usb share tunnel removed\n")
 		}
 		// 导入阶段给 FlClash 拉配置用的临时反向端口也一起清掉（不存在时静默）。
-		_ = usbshare.RemoveReverse(ctx, adb, usbRunner, usbshare.ProfilePort)
+		_ = removeReverseRetry(ctx, adb, usbshare.ProfilePort)
 		cancel()
 	}
 	h.setUSBShareState(usbShareState{})
@@ -234,13 +278,13 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
 	defer cancel()
-	devices, err := usbshare.Devices(ctx, adb, usbRunner)
+	devices, err := detectUSBDevices(ctx, adb)
 	if err != nil {
-		writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "adb 设备检测失败: " + err.Error()})
+		writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "adb 设备检测失败（已重试 3 次）: " + err.Error() + "；可重新插拔 USB 线或在手机上重新允许 USB 调试"})
 		return
 	}
 	if len(devices) == 0 {
-		writeJSON(writer, http.StatusConflict, map[string]string{"error": "未检测到已授权的 USB 调试设备"})
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "未检测到已授权的 USB 调试设备，请检查数据线并确认手机上已允许 USB 调试"})
 		return
 	}
 	switch client {
