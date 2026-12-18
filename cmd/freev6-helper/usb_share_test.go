@@ -220,7 +220,7 @@ func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
 		case len(args) > 4 && args[4] == "--remove":
 			return "", nil
 		default:
-			return "17891\n", nil
+			return "", nil
 		}
 	})
 	h := &helper{root: t.TempDir()}
@@ -232,17 +232,14 @@ func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
 	}
 	calls = nil
 	h.clearUSBShare()
-	if len(calls) != 3 {
-		t.Fatalf("expected devices + remove calls for 17891 and the profile port 17892, got %v", calls)
+	if len(calls) != 1 {
+		t.Fatalf("expected only the owned 17891 mapping on the selected device to be removed, got %v", calls)
 	}
-	if got := strings.Join(calls[0], " "); got != "adb.exe devices" {
-		t.Fatalf("first cleanup call = %q", got)
-	}
-	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse --remove tcp:17891" {
+	if got := strings.Join(calls[0], " "); got != "adb.exe -s 3e6c7564 reverse --remove tcp:17891" {
 		t.Fatalf("remove call = %q", got)
 	}
-	if got := strings.Join(calls[2], " "); got != "adb.exe -s 3e6c7564 reverse --remove tcp:17892" {
-		t.Fatalf("second remove call = %q", got)
+	if strings.Contains(strings.Join(calls[0], " "), "otherphone") {
+		t.Fatalf("cleanup must not touch another device: %v", calls)
 	}
 	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
 		t.Fatalf("state must be cleared after stop, got %v", info)

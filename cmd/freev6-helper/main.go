@@ -89,10 +89,13 @@ type helper struct {
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
-	// usbMu protects usbState: the latest USB sharing tunnel outcome. In-memory
-	// only; /status merges it with the stored settings.
-	usbMu    sync.Mutex
-	usbState usbShareState
+	// usbMu protects usbState: the latest USB sharing tunnel outcome, plus
+	// usbProfileSerials (serials that own a 17892 FlClash profile mapping
+	// created by this helper). In-memory only; /status merges state with the
+	// stored settings.
+	usbMu             sync.Mutex
+	usbState          usbShareState
+	usbProfileSerials map[string]bool
 }
 
 type settings struct {

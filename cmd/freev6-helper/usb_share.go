@@ -33,13 +33,13 @@ type usbResolveADBFunc func(configured string) (string, error)
 // without spawning adb on every poll.
 type usbShareState struct {
 	applied bool
-	// profileApplied records that sendUSBShare created the FlClash profile
-	// reverse mapping (17892). It is tracked separately from applied so stop
-	// can clean 17892 even when the main tunnel was never applied or USB share
-	// was disabled before the stop.
-	profileApplied bool
-	reason         string
-	message        string
+	// serial records which phone owns the 17891 reverse mapping created for
+	// the VLESS tunnel. Cleanup removes only this serial+port pair (plus the
+	// profile mappings tracked in usbProfileSerials) so a second phone
+	// attached later never loses its own adb reverse mappings.
+	serial  string
+	reason  string
+	message string
 }
 
 func (h *helper) setUSBShareState(state usbShareState) {
@@ -48,9 +48,21 @@ func (h *helper) setUSBShareState(state usbShareState) {
 	h.usbMu.Unlock()
 }
 
-func (h *helper) setUSBProfileApplied(applied bool) {
+// trackUSBProfileSerial / untrackUSBProfileSerial record the phone serials
+// that own a 17892 reverse mapping created by sendUSBShare. Kept separately
+// from usbShareState so apply/fail state updates never lose profile mappings.
+func (h *helper) trackUSBProfileSerial(serial string) {
 	h.usbMu.Lock()
-	h.usbState.profileApplied = applied
+	if h.usbProfileSerials == nil {
+		h.usbProfileSerials = make(map[string]bool)
+	}
+	h.usbProfileSerials[serial] = true
+	h.usbMu.Unlock()
+}
+
+func (h *helper) untrackUSBProfileSerial(serial string) {
+	h.usbMu.Lock()
+	delete(h.usbProfileSerials, serial)
 	h.usbMu.Unlock()
 }
 
@@ -173,7 +185,12 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 	if err := usbshare.Reverse(ctx, adb, usbRunner, serial, usbshare.Port); err != nil {
 		return fail("failed", "adb reverse 失败: "+err.Error())
 	}
-	h.setUSBShareState(usbShareState{applied: true})
+	h.usbMu.Lock()
+	h.usbState.applied = true
+	h.usbState.serial = serial
+	h.usbState.reason = ""
+	h.usbState.message = ""
+	h.usbMu.Unlock()
 	fmt.Fprintf(os.Stderr, "helper: usb share tunnel ready: adb reverse tcp:%d -> vless inbound\n", usbshare.Port)
 	result := map[string]any{"applied": true, "port": usbshare.Port}
 	if link != "" {
@@ -186,39 +203,45 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 // every stop while USB share is stored-on (not only when this process applied
 // it) so a mapping left behind by a killed helper is cleaned up too.
 func (h *helper) clearUSBShare() {
-	stored, err := h.loadSettings()
 	h.usbMu.Lock()
-	applied, profileApplied := h.usbState.applied, h.usbState.profileApplied
+	state := h.usbState
+	profileTargets := make([]string, 0, len(h.usbProfileSerials))
+	for serial := range h.usbProfileSerials {
+		profileTargets = append(profileTargets, serial)
+	}
 	h.usbMu.Unlock()
-	if !applied && !profileApplied && (err != nil || !stored.USBShare) {
+	if state.serial == "" && len(profileTargets) == 0 {
 		h.setUSBShareState(usbShareState{})
 		return
 	}
 	adbPath := ""
-	if err == nil {
+	if stored, err := h.loadSettings(); err == nil {
 		adbPath = stored.ADBPath
 	}
 	if adb, resolveErr := usbResolveADB(adbPath); resolveErr == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
-		// adb reverse mappings are per-device, so clean every attached phone:
-		// the main tunnel and the temporary FlClash profile port are removed
-		// by serial (works with multiple devices and leaves nothing behind
-		// when the main tunnel was never applied but 17892 was created).
-		devices, detectErr := detectUSBDevices(ctx, adb)
-		if detectErr != nil {
-			fmt.Fprintf(os.Stderr, "helper: usb share list devices for cleanup failed: %v\n", detectErr)
+		// Remove only the mappings this feature created (serial + port pair).
+		// Scanning every attached device and deleting 17891/17892 there could
+		// destroy another phone's unrelated adb reverse mapping.
+		if state.serial != "" {
+			if removeErr := removeReverseRetry(ctx, adb, state.serial, usbshare.Port); removeErr != nil {
+				fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed: %v\n", usbshare.Port, state.serial, removeErr)
+			} else {
+				fmt.Fprintf(os.Stderr, "helper: usb share reverse tcp:%d removed on %s\n", usbshare.Port, state.serial)
+			}
 		}
-		for _, serial := range devices {
-			for _, port := range []int{usbshare.Port, usbshare.ProfilePort} {
-				if removeErr := removeReverseRetry(ctx, adb, serial, port); removeErr != nil {
-					fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed: %v\n", port, serial, removeErr)
-				} else {
-					fmt.Fprintf(os.Stderr, "helper: usb share reverse tcp:%d removed on %s\n", port, serial)
-				}
+		for _, serial := range profileTargets {
+			if removeErr := removeReverseRetry(ctx, adb, serial, usbshare.ProfilePort); removeErr != nil {
+				fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed: %v\n", usbshare.ProfilePort, serial, removeErr)
+			} else {
+				fmt.Fprintf(os.Stderr, "helper: usb share reverse tcp:%d removed on %s\n", usbshare.ProfilePort, serial)
 			}
 		}
 		cancel()
 	}
+	h.usbMu.Lock()
+	h.usbProfileSerials = nil
+	h.usbMu.Unlock()
 	h.setUSBShareState(usbShareState{})
 }
 
@@ -275,6 +298,15 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
+	// Serialize with the session lifecycle (start/stop/shutdown hold h.mu):
+	// a send racing stopProxy could create the 17892 mapping after
+	// clearUSBShare already ran, leaving a stale tunnel behind. Fail fast
+	// instead of blocking a start/stop that may take a long time.
+	if !h.mu.TryLock() {
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "免流正在启动或停止，请稍后再试"})
+		return
+	}
+	defer h.mu.Unlock()
 	var input usbSendRequest
 	if body, readErr := io.ReadAll(io.LimitReader(request.Body, 1<<10)); readErr == nil && strings.TrimSpace(string(body)) != "" {
 		if err := json.Unmarshal(body, &input); err != nil {
@@ -339,14 +371,14 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "建立配置订阅端口失败: " + err.Error()})
 			return
 		}
-		h.setUSBProfileApplied(true)
+		h.trackUSBProfileSerial(serial)
 		profileURL := usbshare.ProfileURL(stored.USBShareUUID)
 		deepLink := usbshare.ClashDeepLink(profileURL)
 		if err := usbshare.OpenDeepLink(ctx, adb, usbRunner, serial, "com.follow.clash", deepLink); err != nil {
 			if removeErr := removeReverseRetry(ctx, adb, serial, usbshare.ProfilePort); removeErr != nil {
 				fmt.Fprintf(os.Stderr, "helper: usb share rollback profile reverse failed: %v\n", removeErr)
 			} else {
-				h.setUSBProfileApplied(false)
+				h.untrackUSBProfileSerial(serial)
 			}
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到 FlClash 失败: " + err.Error()})
 			return

@@ -194,33 +194,22 @@ func TestApplyUSBShareRetriesTransientADBFailure(t *testing.T) {
 	}
 }
 
-func TestClearUSBShareAlsoRemovesProfileReverse(t *testing.T) {
+// Without any mapping created by this helper there is nothing it owns, so
+// stopping must not touch any phone (another phone may have its own 17891 /
+// 17892 reverse mappings).
+func TestClearUSBShareWithoutTrackedMappingsTouchesNoDevice(t *testing.T) {
 	var calls [][]string
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
-		if len(args) > 0 && args[0] == "devices" {
-			return "List of devices attached\n3e6c7564\tdevice\n", nil
-		}
-		return "", nil
+		return "List of devices attached\n3e6c7564\tdevice\notherphone\tdevice\n", nil
 	})
 	h := &helper{root: t.TempDir()}
 	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: clashTestUUID}); err != nil {
 		t.Fatal(err)
 	}
 	h.clearUSBShare()
-	var removes []string
-	for _, c := range calls {
-		if len(c) > 4 && c[4] == "--remove" {
-			removes = append(removes, strings.Join(c, " "))
-		}
-	}
-	if len(removes) != 2 || !strings.Contains(removes[0], "tcp:17891") || !strings.Contains(removes[1], "tcp:17892") {
-		t.Fatalf("clear must remove both reverse ports, got %v", calls)
-	}
-	for _, r := range removes {
-		if !strings.Contains(r, "-s 3e6c7564") {
-			t.Fatalf("cleanup must target the device serial, got %q", r)
-		}
+	if len(calls) != 0 {
+		t.Fatalf("cleanup without tracked mappings must not run adb, got %v", calls)
 	}
 }
 
@@ -257,11 +246,76 @@ func TestClearUSBShareCleansProfileReverseWithoutAppliedTunnel(t *testing.T) {
 	foundProfileRemove := false
 	for _, c := range calls {
 		joined := strings.Join(c, " ")
+		if strings.Contains(joined, "reverse --remove tcp:17891") {
+			t.Fatalf("main tunnel was never applied; must not remove its port: %v", calls)
+		}
 		if strings.Contains(joined, "-s 3e6c7564 reverse --remove tcp:17892") {
 			foundProfileRemove = true
 		}
 	}
 	if !foundProfileRemove {
 		t.Fatalf("profile reverse mapping must be removed even when the main tunnel was never applied and USB share is now disabled, got %v", calls)
+	}
+}
+
+func TestSendUSBShareRejectsWhileLifecycleBusy(t *testing.T) {
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		return "List of devices attached\n3e6c7564\tdevice\n", nil
+	})
+	h := usbClashHelper(t, true)
+	// Simulate an in-flight start/stop holding the session lifecycle lock.
+	h.mu.Lock()
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", bytes.NewReader([]byte(`{"client":"flclash"}`))))
+	h.mu.Unlock()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 while lifecycle is busy: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "正在启动或停止") {
+		t.Fatalf("body must explain the busy lifecycle: %s", rec.Body.String())
+	}
+	if len(calls) != 0 {
+		t.Fatalf("no adb call may run while lifecycle is busy, got %v", calls)
+	}
+}
+
+// FlClash can be sent before the proxy starts; a later applyUSBShare must not
+// forget the tracked 17892 mapping, and stop must clean both owned ports.
+func TestProfileReverseSurvivesApplyAndCleansBothPorts(t *testing.T) {
+	t.Setenv("FREEV6_API_PORT", "19999")
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		}
+		return "", nil
+	})
+	h := usbClashHelper(t, true)
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", bytes.NewReader([]byte(`{"client":"flclash"}`))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("flclash send = %d: %s", rec.Code, rec.Body.String())
+	}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: clashTestUUID})
+	if result["applied"] != true {
+		t.Fatalf("apply = %v", result)
+	}
+	calls = nil
+	h.clearUSBShare()
+	var removed []string
+	for _, c := range calls {
+		removed = append(removed, strings.Join(c, " "))
+	}
+	joined := strings.Join(removed, "\n")
+	for _, want := range []string{
+		"adb.exe -s 3e6c7564 reverse --remove tcp:17891",
+		"adb.exe -s 3e6c7564 reverse --remove tcp:17892",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("cleanup must remove %q, got:\n%s", want, joined)
+		}
 	}
 }
