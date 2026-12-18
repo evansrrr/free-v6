@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // Port is the loopback port shared between the phone VPN client and the local
@@ -115,12 +116,53 @@ func isADBExecutable(path string) bool {
 	return base == "adb" || base == "adb.exe"
 }
 
+type adbVerifyStamp struct {
+	size    int64
+	modTime int64
+}
+
+// adbVerifyCache remembers the last verified (size, mtime) per resolved path
+// so repeated adb calls in one session do not re-run signature verification
+// while a replaced/modified binary is always re-checked.
+var adbVerifyCache sync.Map // string -> adbVerifyStamp
+
+// verifyADBPath resolves symlinks, requires an adb binary name, and verifies
+// the executable itself (Authenticode + Google LLC signer on Windows).
+func verifyADBPath(path string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("解析 adb 路径失败: %w", err)
+	}
+	if !isADBExecutable(resolved) {
+		return fmt.Errorf("adb 路径必须指向 adb 可执行文件: %s", filepath.Base(resolved))
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("adb 路径不是可执行文件: %s", resolved)
+	}
+	stamp := adbVerifyStamp{size: info.Size(), modTime: info.ModTime().UnixNano()}
+	if cached, ok := adbVerifyCache.Load(resolved); ok && cached == stamp {
+		return nil
+	}
+	if err := verifyADBExecutable(resolved); err != nil {
+		return err
+	}
+	adbVerifyCache.Store(resolved, stamp)
+	return nil
+}
+
 // Run is the production Runner backed by os/exec.
 func Run(ctx context.Context, name string, args ...string) (string, error) {
 	if !isADBExecutable(name) {
 		return "", fmt.Errorf("adb 路径必须指向 adb 可执行文件: %s", filepath.Base(name))
 	}
-	// nosemgrep: go.lang.security.audit.dangerous-exec-command -- name is validated as adb above
+	if err := verifyADBPath(name); err != nil {
+		return "", err
+	}
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command -- name is verified as an adb binary above
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.CombinedOutput()
 	text := string(out)

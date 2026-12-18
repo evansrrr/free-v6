@@ -69,6 +69,15 @@ func TestResolveADBRejectsNonADBExecutable(t *testing.T) {
 	if _, err := Run(context.Background(), "cmd.exe"); err == nil {
 		t.Fatal("Run must refuse cmd.exe")
 	}
+	// A renamed, unsigned binary called adb.exe must also be rejected by the
+	// platform verifier (Authenticode + Google signer on Windows).
+	fakeADB := filepath.Join(dir, "adb.exe")
+	if err := os.WriteFile(fakeADB, []byte("MZ fake adb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyADBPath(fakeADB); err == nil {
+		t.Fatal("unsigned fake adb.exe must fail verification")
+	}
 }
 
 func TestResolveADBRejectsMissingExplicitPath(t *testing.T) {
