@@ -124,6 +124,15 @@ func TestRemoveReverseToleratesMissingMapping(t *testing.T) {
 	}
 }
 
+func TestShellQuoteEscapesSingleQuotes(t *testing.T) {
+	if got := shellQuote("a&b#c d"); got != "'a&b#c d'" {
+		t.Fatalf("shellQuote metacharacters = %q", got)
+	}
+	if got := shellQuote("it's"); got != `'it'\''s'` {
+		t.Fatalf("shellQuote apostrophe = %q", got)
+	}
+}
+
 func TestSendImportUsesV2rayNGShareIntent(t *testing.T) {
 	var gotArgs []string
 	runner := func(_ context.Context, name string, args ...string) (string, error) {
@@ -134,11 +143,19 @@ func TestSendImportUsesV2rayNGShareIntent(t *testing.T) {
 	if err := SendImport(context.Background(), "adb", runner, link); err != nil {
 		t.Fatalf("SendImport: %v", err)
 	}
-	joined := strings.Join(gotArgs, " ")
-	for _, needle := range []string{"shell am start", "android.intent.action.SEND", "text/plain", "android.intent.extra.TEXT", link, "com.v2ray.ang"} {
-		if !strings.Contains(joined, needle) {
-			t.Fatalf("intent args missing %q: %v", needle, gotArgs)
-		}
+	// The device shell must see the whole vless:// link as one quoted word;
+	// its `&` otherwise breaks the command line and v2rayNG's `-p` is lost.
+	wantArgs := []string{
+		"adb", "shell", "am", "start",
+		"-a", "android.intent.action.SEND", "-t", "text/plain",
+		"--es", "android.intent.extra.TEXT", "'" + link + "'",
+		"-p", "com.v2ray.ang",
+	}
+	if strings.Join(gotArgs, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Fatalf("SendImport args = %q, want %q", gotArgs, wantArgs)
+	}
+	if strings.Contains(link, "&") && !strings.Contains(strings.Join(gotArgs, " "), "'"+link+"'") {
+		t.Fatalf("vless link with '&' must be shell-quoted: %v", gotArgs)
 	}
 	failing := func(context.Context, string, ...string) (string, error) {
 		return "Error: Activity not started, unable to resolve Intent\n", nil

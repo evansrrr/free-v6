@@ -201,12 +201,22 @@ func RemoveReverse(ctx context.Context, adb string, run Runner, port int) error 
 	return nil
 }
 
-// SendImport hands the link to v2rayNG on the phone via an ACTION_SEND intent
-// (v2rayNG's UrlSchemeActivity accepts shared text and opens its import dialog).
+// shellQuote renders s as a single-quoted POSIX shell word. `adb shell`
+// concatenates its arguments into one command line that the device's sh
+// parses again; without quoting, the `&` in the vless:// link's query string
+// splits the command, drops `-p <pkg>` and leaves Android showing its share
+// chooser instead of opening the target app.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// SendImport opens v2rayNG directly on the phone (package-scoped ACTION_SEND,
+// so no chooser appears) with the vless:// link as shared text. v2rayNG's
+// UrlSchemeActivity imports the profile and brings its main list to front.
 func SendImport(ctx context.Context, adb string, run Runner, link string) error {
 	out, err := run(ctx, adb, "shell", "am", "start",
 		"-a", "android.intent.action.SEND", "-t", "text/plain",
-		"--es", "android.intent.extra.TEXT", link, "-p", "com.v2ray.ang")
+		"--es", "android.intent.extra.TEXT", shellQuote(link), "-p", "com.v2ray.ang")
 	if err != nil {
 		return err
 	}
@@ -220,7 +230,7 @@ func SendImport(ctx context.Context, adb string, run Runner, link string) error 
 // OpenDeepLink starts an implicit VIEW intent for uri restricted to pkg (used
 // for FlClash's clash://install-config import flow).
 func OpenDeepLink(ctx context.Context, adb string, run Runner, pkg, uri string) error {
-	out, err := run(ctx, adb, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", uri, "-p", pkg)
+	out, err := run(ctx, adb, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shellQuote(uri), "-p", pkg)
 	if err != nil {
 		return err
 	}

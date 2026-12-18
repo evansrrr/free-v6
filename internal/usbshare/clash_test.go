@@ -79,7 +79,7 @@ func TestOpenDeepLinkTargetsPackage(t *testing.T) {
 		t.Fatalf("OpenDeepLink: %v", err)
 	}
 	joined := strings.Join(got, " ")
-	for _, want := range []string{"shell am start", "android.intent.action.VIEW", "-d " + link, "-p com.follow.clash"} {
+	for _, want := range []string{"shell am start", "android.intent.action.VIEW", "-d '" + link + "'", "-p com.follow.clash"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("intent args missing %q: %v", want, got)
 		}
