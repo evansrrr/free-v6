@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -361,5 +363,47 @@ func TestUSBClashProfileNormalizesPaddedUUID(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "uuid: "+clashTestUUID+"\n") {
 		t.Fatalf("profile must use trimmed uuid:\n%s", rec.Body.String())
+	}
+}
+
+func TestSendUSBShareFlClashRollsBackWhenClaimCannotBePersisted(t *testing.T) {
+	t.Setenv("FREEV6_API_PORT", "19999")
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		}
+		return "", nil
+	})
+	h := usbClashHelper(t, true)
+	if err := os.MkdirAll(filepath.Join(h.root, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(h.root, "state", usbClaimsFilename), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", bytes.NewReader([]byte(`{"client":"flclash"}`))))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "映射记录") {
+		t.Fatalf("body must mention claim persistence failure: %s", rec.Body.String())
+	}
+	joined := ""
+	for _, c := range calls {
+		joined += strings.Join(c, " ") + "\n"
+	}
+	for _, want := range []string{
+		"reverse tcp:17892 tcp:19999",
+		"reverse --remove tcp:17892",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in calls, got:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "am start") {
+		t.Fatalf("FlClash must not be opened when ownership cannot be persisted:\n%s", joined)
 	}
 }

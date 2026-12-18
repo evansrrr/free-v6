@@ -513,3 +513,45 @@ func TestUSBClaimsRetainedWhenADBUnavailable(t *testing.T) {
 		t.Fatalf("no adb call expected when resolver fails, got %v", calls)
 	}
 }
+
+func TestApplyUSBShareRollsBackWhenClaimCannotBePersisted(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "devices" {
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		}
+		return "", nil
+	})
+	h := &helper{root: t.TempDir()}
+	if err := os.MkdirAll(filepath.Join(h.root, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the claims path makes persistence fail deterministically.
+	if err := os.Mkdir(filepath.Join(h.root, "state", usbClaimsFilename), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid})
+	if result["applied"] != false || result["reason"] != "failed" {
+		t.Fatalf("claim persistence failure must fail apply: %v", result)
+	}
+	if msg, _ := result["error"].(string); !strings.Contains(msg, "映射记录") {
+		t.Fatalf("error must mention the claim persistence failure: %v", result["error"])
+	}
+	joined := ""
+	for _, c := range calls {
+		joined += strings.Join(c, " ") + "\n"
+	}
+	for _, want := range []string{
+		"reverse tcp:17891 tcp:17891",
+		"reverse --remove tcp:17891",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in calls, got:\n%s", want, joined)
+		}
+	}
+	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
+		t.Fatalf("failed apply must not be reported as applied: %v", info)
+	}
+}
