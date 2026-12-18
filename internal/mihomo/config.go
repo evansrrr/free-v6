@@ -231,11 +231,17 @@ func validateRenderOptions(w warp.Device, options RenderOptions, cloud bool) err
 // FreeV6 的虚拟网卡，不依赖 mihomo 默认名。TUN 用 system 栈：内核不再带
 // with_gvisor，mixed/gvisor 起不来；system 由 sing-tun 自己的 gtcpip 实现，
 // TCP 路径与原来的 mixed 完全一致。
+//
+// mtu 固定为 1500：mihomo 默认 9000，但共享移动热点时手机流量要经 Windows
+// ICS NAT 在热点网卡（1500）和 TUN 之间转发；TUN 用 9000 会让两条链路 MTU
+// 不一致，出现分片/PMTU 黑洞，手机下载被压到 1MB/s 以下（WSL2 镜像网络同源
+// 问题，FlClash #1583）。1500 与 Wi-Fi/以太网对齐，避免热点场景的跨链路
+// 巨型帧。
 func writeRenderHeader(b *strings.Builder, options RenderOptions) {
 	if options.ControllerSecret != "" {
 		fmt.Fprintf(b, "secret: %q\n\n", options.ControllerSecret)
 	}
-	fmt.Fprintf(b, "mode: %s\n\ntun:\n  enable: true\n  device: FreeV6TUN\n  stack: system\n  auto-route: true\n  auto-detect-interface: true\n  strict-route: true\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n\nproxies:\n", options.Mode)
+	fmt.Fprintf(b, "mode: %s\n\ntun:\n  enable: true\n  device: FreeV6TUN\n  mtu: 1500\n  stack: system\n  auto-route: true\n  auto-detect-interface: true\n  strict-route: true\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n\nproxies:\n", options.Mode)
 }
 
 // writeRenderProxies 输出 proxies 段并返回全部出口名。校园模式只渲染云端节点
