@@ -14,19 +14,13 @@ var (
 	wintrustDLL                        = windows.NewLazySystemDLL("wintrust.dll")
 	procWTHelperProvDataFromStateData  = wintrustDLL.NewProc("WTHelperProvDataFromStateData")
 	procWTHelperGetProvSignerFromChain = wintrustDLL.NewProc("WTHelperGetProvSignerFromChain")
+	procWTHelperGetProvCertFromChain   = wintrustDLL.NewProc("WTHelperGetProvCertFromChain")
 )
 
-// cryptProviderSgnr mirrors the leading fields of CRYPT_PROVIDER_SGNR.
-// FILETIME is represented as two DWORDs to keep 4-byte alignment matching the
-// native struct on both 32- and 64-bit Windows.
-type cryptProviderSgnr struct {
-	_            uint32
-	_            [2]uint32
-	csCertChain  uint32
-	pasCertChain *cryptProviderCert
-}
-
-// cryptProviderCert mirrors the leading fields of CRYPT_PROVIDER_CERT.
+// cryptProviderCert mirrors the leading fields of CRYPT_PROVIDER_CERT
+// (wintrust.h): DWORD cbStruct, then PCCERT_CONTEXT pCert after natural
+// pointer alignment. The signer's certificate array is accessed only through
+// WTHelperGetProvCertFromChain, never by re-declaring CRYPT_PROVIDER_SGNR.
 type cryptProviderCert struct {
 	_     uint32
 	pCert *windows.CertContext
@@ -84,17 +78,21 @@ func windowsSignerName(stateData windows.Handle) string {
 	if sgnrPtr == 0 {
 		return ""
 	}
-	sgnr := (*cryptProviderSgnr)(uintptrToPointer(sgnrPtr))
-	if sgnr.csCertChain == 0 || sgnr.pasCertChain == nil || sgnr.pasCertChain.pCert == nil {
+	certPtr, _, _ := procWTHelperGetProvCertFromChain.Call(sgnrPtr, 0)
+	if certPtr == 0 {
+		return ""
+	}
+	cert := (*cryptProviderCert)(uintptrToPointer(certPtr))
+	if cert.pCert == nil {
 		return ""
 	}
 	const certNameSimpleDisplay = windows.CERT_NAME_SIMPLE_DISPLAY_TYPE
-	n := windows.CertGetNameString(sgnr.pasCertChain.pCert, certNameSimpleDisplay, 0, nil, nil, 0)
+	n := windows.CertGetNameString(cert.pCert, certNameSimpleDisplay, 0, nil, nil, 0)
 	if n <= 1 {
 		return ""
 	}
 	buf := make([]uint16, n)
-	got := windows.CertGetNameString(sgnr.pasCertChain.pCert, certNameSimpleDisplay, 0, nil, &buf[0], n)
+	got := windows.CertGetNameString(cert.pCert, certNameSimpleDisplay, 0, nil, &buf[0], n)
 	if got <= 1 || int(got) > len(buf) {
 		return ""
 	}

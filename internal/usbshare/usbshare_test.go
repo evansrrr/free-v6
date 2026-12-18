@@ -75,7 +75,7 @@ func TestResolveADBRejectsNonADBExecutable(t *testing.T) {
 	if err := os.WriteFile(fakeADB, []byte("MZ fake adb"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyADBPath(fakeADB); err == nil {
+	if _, err := verifyADBPath(fakeADB); err == nil {
 		t.Fatal("unsigned fake adb.exe must fail verification")
 	}
 }
