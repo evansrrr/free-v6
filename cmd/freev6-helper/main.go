@@ -226,6 +226,7 @@ func main() {
 	mux.HandleFunc("/api/v1/chain-proxy", h.chainProxy)
 	mux.HandleFunc("/api/v1/cloud-config", h.cloudConfig)
 	mux.HandleFunc("/api/v1/usb-share/send", h.sendUSBShare)
+	mux.HandleFunc("/api/v1/usb-share/clash.yaml", h.usbClashProfile)
 	// Per-launch bearer token minted by the desktop shell: without it the
 	// helper must not serve an unauthenticated loopback API (any browser
 	// page could drive proxy start/stop and settings otherwise).
@@ -236,7 +237,7 @@ func main() {
 	addr := listenAddress()
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           withCORS(guardLocalOnly(requireAuth(apiToken, mux))),
+		Handler:           withCORS(guardLocalOnly(requireAuth(apiToken, mux, "/api/v1/usb-share/clash.yaml"))),
 		ReadHeaderTimeout: 5 * time.Second,
 		// ReadTimeout bounds how long a request may dribble its body, so a slow
 		// client cannot pin a handler goroutine (or the proxy start/stop lock)

@@ -14,13 +14,26 @@ import (
 // a manual `go run`, a misconfigured spawn — must never serve an unauthenticated
 // API. OPTIONS preflights never carry Authorization; withCORS answers them
 // before this middleware runs.
-func requireAuth(token string, next http.Handler) http.Handler {
+//
+// publicPaths lists GET-only exceptions for callers that cannot attach a
+// header: the phone's FlClash fetches the USB share profile through adb
+// reverse. Each such handler must do its own constant-time credential check
+// (?key=<usbShareUuid>) before serving anything.
+func requireAuth(token string, next http.Handler, publicPaths ...string) http.Handler {
+	public := make(map[string]bool, len(publicPaths))
+	for _, p := range publicPaths {
+		public[p] = true
+	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		// CORS preflights never carry Authorization; the Host/Origin guard has
 		// already rejected foreign origins, so answering here (before the token
 		// check) is safe.
 		if request.Method == http.MethodOptions {
 			writer.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if request.Method == http.MethodGet && public[request.URL.Path] {
+			next.ServeHTTP(writer, request)
 			return
 		}
 		presented := bearerToken(request.Header.Get("Authorization"))

@@ -227,11 +227,14 @@ func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
 	}
 	calls = nil
 	h.clearUSBShare()
-	if len(calls) != 1 {
-		t.Fatalf("expected one remove call, got %v", calls)
+	if len(calls) != 2 {
+		t.Fatalf("expected remove calls for 17891 and the profile port 17892, got %v", calls)
 	}
 	if got := strings.Join(calls[0], " "); got != "adb.exe reverse --remove tcp:17891" {
 		t.Fatalf("remove call = %q", got)
+	}
+	if got := strings.Join(calls[1], " "); got != "adb.exe reverse --remove tcp:17892" {
+		t.Fatalf("second remove call = %q", got)
 	}
 	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
 		t.Fatalf("state must be cleared after stop, got %v", info)

@@ -2,10 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/yourname/freev6/internal/usbshare"
@@ -130,6 +136,8 @@ func (h *helper) clearUSBShare() {
 		} else {
 			fmt.Fprintf(os.Stderr, "helper: usb share tunnel removed\n")
 		}
+		// 导入阶段给 FlClash 拉配置用的临时反向端口也一起清掉（不存在时静默）。
+		_ = usbshare.RemoveReverse(ctx, adb, usbRunner, usbshare.ProfilePort)
 		cancel()
 	}
 	h.setUSBShareState(usbShareState{})
@@ -160,10 +168,47 @@ func (h *helper) ensureUSBShareUUID(existing string) (string, error) {
 	return generated, nil
 }
 
-// sendUSBShare pushes the VLESS import link to v2rayNG on the connected phone
-// (ACTION_SEND text/plain; v2rayNG opens its import dialog).
+// helperAPIPort returns the helper's own API port (the adb reverse target for
+// the Clash profile URL the phone fetches).
+func helperAPIPort() int {
+	_, port, err := net.SplitHostPort(listenAddress())
+	if err == nil {
+		if value, convErr := strconv.Atoi(port); convErr == nil && value > 0 {
+			return value
+		}
+	}
+	return 13335
+}
+
+// usbSendRequest is the optional body of POST /api/v1/usb-share/send:
+// client selects the phone VPN app ("v2rayng" default, or "flclash").
+type usbSendRequest struct {
+	Client string `json:"client"`
+}
+
+// sendUSBShare pushes the USB share config to the connected phone:
+//   - v2rayng: ACTION_SEND text/plain carrying the vless:// link (v2rayNG
+//     opens its import dialog);
+//   - flclash: adb reverse maps the phone's profile port to the helper API,
+//     then a clash://install-config deep link lets FlClash fetch the generated
+//     profile (MATCH → VLESS, no CN bypass).
 func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request) {
 	if !requireMethod(writer, request, http.MethodPost) {
+		return
+	}
+	var input usbSendRequest
+	if body, readErr := io.ReadAll(io.LimitReader(request.Body, 1<<10)); readErr == nil && strings.TrimSpace(string(body)) != "" {
+		if err := json.Unmarshal(body, &input); err != nil {
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+			return
+		}
+	}
+	client := strings.ToLower(strings.TrimSpace(input.Client))
+	if client == "" {
+		client = "v2rayng"
+	}
+	if client != "v2rayng" && client != "flclash" {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "不支持的手机客户端: " + input.Client})
 		return
 	}
 	stored, err := h.loadSettings()
@@ -198,9 +243,48 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "未检测到已授权的 USB 调试设备"})
 		return
 	}
-	if err := usbshare.SendImport(ctx, adb, usbRunner, usbshare.Link(stored.USBShareUUID)); err != nil {
-		writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到手机失败: " + err.Error()})
+	switch client {
+	case "v2rayng":
+		if err := usbshare.SendImport(ctx, adb, usbRunner, usbshare.Link(stored.USBShareUUID)); err != nil {
+			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到 v2rayNG 失败: " + err.Error()})
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"sent": true, "client": client})
+	case "flclash":
+		if err := usbshare.ReverseTo(ctx, adb, usbRunner, usbshare.ProfilePort, helperAPIPort()); err != nil {
+			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "建立配置订阅端口失败: " + err.Error()})
+			return
+		}
+		profileURL := usbshare.ProfileURL(stored.USBShareUUID)
+		deepLink := usbshare.ClashDeepLink(profileURL)
+		if err := usbshare.OpenDeepLink(ctx, adb, usbRunner, "com.follow.clash", deepLink); err != nil {
+			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到 FlClash 失败: " + err.Error()})
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"sent": true, "client": client, "profileUrl": profileURL})
+	}
+}
+
+// usbClashProfile serves the FlClash profile for USB sharing. It is the only
+// path exempt from the bearer-token check (the phone app cannot send the
+// header): the caller must present ?key=<usbShareUuid>, and the profile is
+// only served while USB share is enabled.
+func (h *helper) usbClashProfile(writer http.ResponseWriter, request *http.Request) {
+	if !requireMethod(writer, request, http.MethodGet) {
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"sent": true})
+	stored, err := h.loadSettings()
+	if err != nil || !stored.USBShare || !usbshare.ValidUUID(stored.USBShareUUID) {
+		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "USB 共享未启用"})
+		return
+	}
+	key := strings.TrimSpace(request.URL.Query().Get("key"))
+	if subtle.ConstantTimeCompare([]byte(key), []byte(stored.USBShareUUID)) != 1 {
+		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "链接无效"})
+		return
+	}
+	writer.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	writer.Header().Set("Cache-Control", "no-store")
+	writer.WriteHeader(http.StatusOK)
+	_, _ = writer.Write([]byte(usbshare.ClashProfile(stored.USBShareUUID)))
 }

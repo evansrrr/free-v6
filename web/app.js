@@ -2970,6 +2970,8 @@ function updateUsbShareUI() {
   if (copyBtn) copyBtn.hidden = !decision.showLink;
   const sendBtn = $('#usbSendLink');
   if (sendBtn) sendBtn.hidden = !decision.canSend;
+  const sendFlBtn = $('#usbSendFlClash');
+  if (sendFlBtn) sendFlBtn.hidden = !decision.canSend;
 }
 
 function updateSettingsUI() {
@@ -3659,13 +3661,27 @@ function wireSettingsEvents() {
 
   $('#usbSendLink')?.addEventListener('click', async () => {
     try {
-      await api('/usb-share/send', { method: 'POST' });
+      await api('/usb-share/send', { method: 'POST', body: JSON.stringify({ client: 'v2rayng' }) });
       showToast('已推送到手机，请在手机上确认导入');
       addLog('已通过 adb 把 VLESS 链接发送到手机 v2rayNG');
     } catch (e) {
       const message = e?.message || '发送失败';
       showToast(message, 'error');
-      addLog('发送到手机失败: ' + message, true);
+      addLog('发送到 v2rayNG 失败: ' + message, true);
+    }
+  });
+
+  // FlClash：先 adb reverse 一个配置订阅端口，再用 clash://install-config
+  // 深链让 FlClash 拉取“MATCH→VLESS”的全量配置（不绕过国内流量）。
+  $('#usbSendFlClash')?.addEventListener('click', async () => {
+    try {
+      await api('/usb-share/send', { method: 'POST', body: JSON.stringify({ client: 'flclash' }) });
+      showToast('已在 FlClash 打开导入');
+      addLog('已把 USB 共享配置推送到手机 FlClash，请在手机上确认导入并开启 VPN');
+    } catch (e) {
+      const message = e?.message || '发送失败';
+      showToast(message, 'error');
+      addLog('发送到 FlClash 失败: ' + message, true);
     }
   });
 

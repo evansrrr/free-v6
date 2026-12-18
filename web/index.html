@@ -642,7 +642,7 @@
             </md-icon-button>
             <h2>USB 共享（手机 VPN）</h2>
           </div>
-          <p class="cidr-hint">手机开启 USB 调试并连接电脑，用 v2rayNG 导入下方链接并在应用内开启 VPN，手机全部流量将经 USB 走电脑免流。需要已安装 adb（Android platform-tools）。</p>
+          <p class="cidr-hint">手机开启 USB 调试并连接电脑：用 v2rayNG 点「发送到 v2rayNG」导入链接，或用 FlClash 点「发送到 FlClash」一键导入（FlClash 配置为全局走代理，国内游戏/商店更新也走免流）。在应用中开启 VPN 后手机全部流量经 USB 走电脑免流。需要已安装 adb（Android platform-tools）。</p>
           <div class="setting-item">
             <div class="setting-icon">
               <md-icon>toggle_on</md-icon>
@@ -660,7 +660,8 @@
               <div class="setting-desc" id="usbStatusLine">未启用</div>
             </div>
             <md-filled-button id="usbCopyLink" hidden>复制链接</md-filled-button>
-            <md-filled-button id="usbSendLink" hidden>发送到手机</md-filled-button>
+            <md-filled-button id="usbSendLink" hidden>发送到 v2rayNG</md-filled-button>
+            <md-filled-button id="usbSendFlClash" hidden>发送到 FlClash</md-filled-button>
           </div>
           <md-divider></md-divider>
           <p class="cidr-hint">adb 路径（留空自动探测；找不到 adb 时填写 adb.exe 的完整路径）</p>
