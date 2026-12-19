@@ -4,12 +4,15 @@ package usbshare
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -44,6 +47,13 @@ func defaultADBStageBase() string {
 
 // adbStageBase is a variable so tests can redirect staging to a temp dir.
 var adbStageBase = defaultADBStageBase
+
+// adbRuntimeDLLs are the runtime libraries Google's platform-tools adb.exe
+// imports (AdbWinApi.dll, AdbWinUsbApi.dll). They are staged next to the
+// verified executable so the elevated process never resolves them from a
+// user-writable search directory, and so a staged adb works even when the
+// original SDK directory is not on PATH.
+var adbRuntimeDLLs = []string{"AdbWinApi.dll", "AdbWinUsbApi.dll"}
 
 // stageVerifiedADB copies the resolved source into a protected staging
 // directory under a content-addressed name, verifies that copy's Authenticode
@@ -100,6 +110,33 @@ func stageVerifiedADB(source string) (string, func(), error) {
 	if err := os.Rename(tmpName, staged); err != nil {
 		cleanupTmp()
 		return "", nil, fmt.Errorf("保存 adb 暂存文件失败: %w", err)
+	}
+	// Stage the runtime DLLs from the same (already trusted) platform-tools
+	// directory next to the executable. Best effort: a static adb build has
+	// no DLLs, and a missing DLL is caught by the smoke check below instead
+	// of silently resolving from PATH.
+	for _, dll := range adbRuntimeDLLs {
+		dllData, dllErr := os.ReadFile(filepath.Join(filepath.Dir(source), dll))
+		if dllErr != nil {
+			continue
+		}
+		dllTmp, dllErr := os.CreateTemp(base, "dll-*.tmp")
+		if dllErr != nil {
+			continue
+		}
+		dllTmpName := dllTmp.Name()
+		if _, wErr := dllTmp.Write(dllData); wErr == nil && dllTmp.Close() == nil {
+			_ = os.Rename(dllTmpName, filepath.Join(base, dll))
+		} else {
+			_ = dllTmp.Close()
+			_ = os.Remove(dllTmpName)
+		}
+	}
+	// Smoke check: the staged bundle must actually run (catches a missing
+	// runtime dependency that PATH would otherwise mask).
+	if err := smokeTestStagedADB(staged); err != nil {
+		_ = os.Remove(staged)
+		return "", nil, err
 	}
 	// Best-effort prune of older staged adb versions; a file still mapped by
 	// a running adb server will fail to delete and simply stays for next time.
@@ -205,4 +242,20 @@ func isGoogleSigner(signer string) bool {
 		}
 	}
 	return false
+}
+
+// smokeTestStagedADB runs the staged executable's `version` command once with
+// a short deadline and requires the adb banner, proving the staged bundle
+// (executable + runtime DLLs) is loadable by the elevated process.
+func smokeTestStagedADB(staged string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, staged, "version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("adb 暂存副本无法运行: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if !strings.Contains(string(out), "Android Debug Bridge") {
+		return fmt.Errorf("adb 暂存副本输出异常: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
 }

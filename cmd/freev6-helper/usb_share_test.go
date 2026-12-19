@@ -633,7 +633,7 @@ func TestSendUSBShareBodyReadErrorReturnsBadRequest(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "读取请求体失败") {
+	if !strings.Contains(rec.Body.String(), "请求体读取失败") {
 		t.Fatalf("body must explain read failure: %s", rec.Body.String())
 	}
 	if len(calls) != 0 {

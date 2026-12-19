@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -393,9 +392,28 @@ func (h *helper) clearUSBShare() {
 			adbPath = stored.ADBPath
 		}
 		if adb, resolveErr := usbResolveADB(adbPath); resolveErr == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
+			// One total deadline (kept bounded even for many claims), but each
+			// claim gets its own capped slice: a wedged first claim must not
+			// starve the rest, so a removal can use at most half of whatever
+			// remains (floored at 3s). Claims left when the budget runs out
+			// stay persisted for the next stop/shutdown.
+			deadline := time.Now().Add(usbAdbTimeout)
 			for _, c := range claims {
-				removed, removeErr := h.removeClaimedMapping(ctx, adb, c)
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					fmt.Fprintf(os.Stderr, "helper: usb share cleanup budget exhausted; %d claim(s) kept for retry\n", len(claims))
+					break
+				}
+				perClaim := remaining / 2
+				if perClaim > usbAdbTimeout/2 {
+					perClaim = usbAdbTimeout / 2
+				}
+				if perClaim < 3*time.Second {
+					perClaim = 3 * time.Second
+				}
+				cctx, ccancel := context.WithTimeout(context.Background(), perClaim)
+				removed, removeErr := h.removeClaimedMapping(cctx, adb, c)
+				ccancel()
 				switch {
 				case removeErr != nil:
 					fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed (kept for retry): %v\n", c.Port, c.Serial, removeErr)
@@ -405,7 +423,6 @@ func (h *helper) clearUSBShare() {
 					fmt.Fprintf(os.Stderr, "helper: usb share stale claim tcp:%d on %s dropped without removal\n", c.Port, c.Serial)
 				}
 			}
-			cancel()
 		} else {
 			fmt.Fprintf(os.Stderr, "helper: usb share cleanup deferred (adb unavailable): %v\n", resolveErr)
 		}
@@ -472,10 +489,12 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 	}
 	// Read and validate the bounded body BEFORE taking the lifecycle lock: a
 	// slow sender must not be able to hold h.mu for the server's ReadTimeout.
+	// readBodyLimited (MaxBytesReader) rejects oversized bodies outright — a
+	// LimitReader would silently accept their prefix and run adb for a
+	// request that was never fully validated.
 	var input usbSendRequest
-	body, readErr := io.ReadAll(io.LimitReader(request.Body, 1<<10))
-	if readErr != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "读取请求体失败: " + readErr.Error()})
+	body, ok := readBodyLimited(writer, request, 1<<10)
+	if !ok {
 		return
 	}
 	if strings.TrimSpace(string(body)) != "" {
