@@ -388,6 +388,63 @@ func TestBuildWinRTRecoverScript(t *testing.T) {
 	}
 }
 
+// P0-2：Wait-Heat 的每个 tick 以前都对全部连接配置重新
+// CreateFromConnectionProfile 并读 TetheringState（本机 27 条 ~0.5 s/tick），
+// 再加 500 ms sleep，是停止 4–18 s 长尾的主因。现在只轮询脚本已缓存的
+// 目标 manager，tick 200 ms；各阶段 ticks 等比放大，总预算不变。
+func TestWinRTHeatPollingUsesCachedTargetManagersAndShortTick(t *testing.T) {
+	scripts := map[string]string{
+		"switch":  BuildWinRTSwitchScript("USTB-Student 2"),
+		"restore": BuildWinRTRestoreScript("USTB-Student 2"),
+		"recover": BuildWinRTRecoverScript("USTB-Student 2"),
+	}
+	for name, script := range scripts {
+		if !strings.Contains(script, "foreach ($m in $heatMgrs)") {
+			t.Errorf("%s: Get-HeatState must iterate the cached target managers", name)
+		}
+		if !strings.Contains(script, "Start-Sleep -Milliseconds 200") {
+			t.Errorf("%s: Wait-Heat tick must be 200 ms", name)
+		}
+		if strings.Contains(script, "Start-Sleep -Milliseconds 500") {
+			t.Errorf("%s: old 500 ms tick must be gone", name)
+		}
+		if strings.Contains(script, "CreateFromConnectionProfile($p).TetheringState") {
+			t.Errorf("%s: per-tick manager creation must be gone", name)
+		}
+	}
+
+	// 目标 manager：switch 缓存原上游与 TUN；restore/recover 缓存 TUN 与目标上游。
+	for name, script := range scripts {
+		if !strings.Contains(script, "$heatMgrs = @(") {
+			t.Errorf("%s: script must build the target manager list", name)
+		}
+	}
+	switchScript := scripts["switch"]
+	for _, want := range []string{
+		"$heatMgrs = @($origMgr, $tunMgr)",
+		"$origMgr.StopTetheringAsync()",
+		"Wait-Heat 'Down' 40",                                  // 40 * 200ms = 8s
+		"Wait-Heat 'Up' 100",                                   // 100 * 200ms = 20s
+		"Wait-Heat 'Up' 50",                                    // 50 * 200ms = 10s（回滚）
+		"CreateFromConnectionProfile($p).StopTetheringAsync()", // 缓存 manager 不可用时的旧兜底
+	} {
+		if !strings.Contains(switchScript, want) {
+			t.Errorf("winrt switch missing %q", want)
+		}
+	}
+	tetherScript := scripts["restore"]
+	for _, want := range []string{
+		"$heatMgrs = @($tunMgr, $targetMgr)",
+		"$tunMgr.StopTetheringAsync()",
+		"Wait-Heat 'Down' 40", // 8s
+		"Wait-Heat 'Up' 75",   // 75 * 200ms = 15s
+	} {
+		if !strings.Contains(tetherScript, want) {
+			t.Errorf("winrt restore missing %q", want)
+		}
+	}
+}
+
 func TestBuildICSRestoreScriptPhaseOrder(t *testing.T) {
 	sharing := []SharingSnapshot{
 		{Name: "WLAN", Guid: "{AAA}", Enabled: true, Kind: "public"},

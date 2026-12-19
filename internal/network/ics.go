@@ -313,33 +313,21 @@ ConvertTo-Json -InputObject ([pscustomobject]@{originalProfile=$orig}) -Compress
 `
 }
 
-// BuildWinRTSwitchScript 构造新 WDI 兜底路径：停掉现有 tethering，
-// 改绑到 FreeV6TUN 连接配置重新启动热点。
+// winRTHeatHelpers 是切换/还原/恢复脚本共用的 tethering 状态判定与轮询。
 //
-// originalProfile 由调用方（只读探测）给出，脚本不再自己猜上游：脚本里的停与
-// 重开不是原子的，任何「原上游判定为空」都会把热点丢在关闭状态且没人拉起
-// （历史上这里按「网卡显示名 == 连接配置名」匹配，在两者不同的机器上恒为空，
-// 失败回滚也就恒为空转）。现在上游由参数给定，脚本只校验它还在不在，并且
-// 必须在任何停止动作之前完成。
-//
-// 成败判定是双层的，任何一层可用即可：优先 TetheringState（读到非空值），
-// 投影读空的机器退回热点网关 IP 探测（与 DetectHotspot 同一信号，已在
-// 故障机验证可用）。绝不读异步 op 的 .Status/GetResults —— 部分机器上
-// 该属性为空，曾把进行中的启动误判为“未完成”的假失败。
-func BuildWinRTSwitchScript(originalProfile string) string {
-	return psHeader + `
-$ErrorActionPreference='Stop'
-$ni=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
-$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
-$profiles=@($ni::GetConnectionProfiles())
-$tunName = ` + psQuote(TunDeviceName) + `
-$origName = ` + psQuote(originalProfile) + `
-$gateway = ` + psQuote(DefaultHotspotGateway) + `
-function Get-HeatState {
+// 旧脚本每个 tick 都对全部连接配置调用 CreateFromConnectionProfile 再读
+// TetheringState：本机 27 条配置一次要 ~0.5s，再加上 500ms 的 sleep，相当于
+// 每秒才前进一格，是现场 4–18s 停止长尾的主要来源。现在只轮询脚本已解析出
+// 的目标 manager（原上游 / TUN / 目标上游），每 tick 只读它们的 TetheringState
+// （27 个全部读一遍也只要 ~6ms）；状态读空时仍按原逻辑退回热点网关 IP 探测。
+// tick 从 500ms 缩到 200ms，各 Wait-Heat 的 ticks 按原总预算等比放大
+// （8s Down / 20s Up / 10s rollback / 15s restore）。
+const winRTHeatHelpers = `function Get-HeatState {
   $found = ''
-  foreach ($p in $profiles) {
+  foreach ($m in $heatMgrs) {
+    if ($null -eq $m) { continue }
     try {
-      $st = [string]$tm::CreateFromConnectionProfile($p).TetheringState
+      $st = [string]$m.TetheringState
       if (-not [string]::IsNullOrWhiteSpace($st)) {
         if ($st -eq 'On') { return 'On' }
         if ($found -eq '') { $found = $st }
@@ -364,11 +352,35 @@ function Wait-Heat([string]$want, [int]$ticks) {
     $ok = $false
     if ($want -eq 'Up') { $ok = Test-HeatUp } else { $ok = Test-HeatDown }
     if ($ok) { return $true }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 200
   }
   return $false
 }
-function Get-HeatLabel {
+`
+
+// BuildWinRTSwitchScript 构造新 WDI 兜底路径：停掉现有 tethering，
+// 改绑到 FreeV6TUN 连接配置重新启动热点。
+//
+// originalProfile 由调用方（只读探测）给出，脚本不再自己猜上游：脚本里的停与
+// 重开不是原子的，任何「原上游判定为空」都会把热点丢在关闭状态且没人拉起
+// （历史上这里按「网卡显示名 == 连接配置名」匹配，在两者不同的机器上恒为空，
+// 失败回滚也就恒为空转）。现在上游由参数给定，脚本只校验它还在不在，并且
+// 必须在任何停止动作之前完成。
+//
+// 成败判定是双层的，任何一层可用即可：优先 TetheringState（读到非空值），
+// 投影读空的机器退回热点网关 IP 探测（与 DetectHotspot 同一信号，已在
+// 故障机验证可用）。绝不读异步 op 的 .Status/GetResults —— 部分机器上
+// 该属性为空，曾把进行中的启动误判为“未完成”的假失败。
+func BuildWinRTSwitchScript(originalProfile string) string {
+	return psHeader + `
+$ErrorActionPreference='Stop'
+$ni=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+$tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+$profiles=@($ni::GetConnectionProfiles())
+$tunName = ` + psQuote(TunDeviceName) + `
+$origName = ` + psQuote(originalProfile) + `
+$gateway = ` + psQuote(DefaultHotspotGateway) + `
+` + winRTHeatHelpers + `function Get-HeatLabel {
   $st = Get-HeatState
   if ($st -eq '') { $st = '状态不可读' }
   $g = '热点网关不在线'
@@ -387,21 +399,32 @@ try {
   $origP = $null
   foreach ($p in $profiles) { if ($p.ProfileName -eq $origName) { $origP = $p; break } }
   if ($null -eq $origP) { throw ('原上游连接配置 ' + $origName + ' 已不存在，未改动热点') }
+  # 只缓存与本次切换有关的两个 tethering manager：旧脚本每 tick 都重新创建
+  # 全部连接配置的 manager（27 条约 0.5s），慢停止主要耗在那里。
+  $origMgr = $null
+  try { $origMgr = $tm::CreateFromConnectionProfile($origP) } catch {}
+  $tunMgr = $null
+  try { $tunMgr = $tm::CreateFromConnectionProfile($tunP) } catch {}
+  $heatMgrs = @($origMgr, $tunMgr)
   if (-not (Test-HeatUp)) { throw '移动热点未处于运行状态（tethering 未启动）' }
   # 2) 重启热点：先停（双层判定确认；超时确认不了也继续，绝不因此中止 ——
   #    半途而废会把热点丢在关闭状态）。
   $stage = 'stopping'
-  foreach ($p in $profiles) { try { $null = $tm::CreateFromConnectionProfile($p).StopTetheringAsync(); break } catch {} }
-  $null = Wait-Heat 'Down' 16
+  $stopIssued = $false
+  if ($null -ne $origMgr) { try { $null = $origMgr.StopTetheringAsync(); $stopIssued = $true } catch {} }
+  if (-not $stopIssued) {
+    foreach ($p in $profiles) { try { $null = $tm::CreateFromConnectionProfile($p).StopTetheringAsync(); break } catch {} }
+  }
+  $null = Wait-Heat 'Down' 40
   # 3) 绑定 TUN 重新启动：双层判定（最多 20s）。
   $stage = 'starting'
   try { $null = $tm::CreateFromConnectionProfile($tunP).StartTetheringAsync() } catch {}
-  if (-not (Wait-Heat 'Up' 40)) {
+  if (-not (Wait-Heat 'Up' 100)) {
     # 就地回滚：$origP 在停止之前就解析好了，这里不再重新查找 —— 查找失败等于
     # 把一个关着的热点留给用户。
     try { $null = $tm::CreateFromConnectionProfile($origP).StartTetheringAsync() } catch {}
     $final = Get-HeatLabel
-    if (Wait-Heat 'Up' 20) {
+    if (Wait-Heat 'Up' 50) {
       $stage = 'recovered'
       throw ('启动热点未成功（最终状态: ' + $final + '）；已恢复原上游')
     }
@@ -452,42 +475,24 @@ $ErrorActionPreference='Stop'
 $ni=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
 $tm=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
 $profiles=@($ni::GetConnectionProfiles())
+$tunName = ` + psQuote(TunDeviceName) + `
 $gateway = ` + psQuote(DefaultHotspotGateway) + `
-function Get-HeatState {
-  $found = ''
-  foreach ($p in $profiles) {
-    try {
-      $st = [string]$tm::CreateFromConnectionProfile($p).TetheringState
-      if (-not [string]::IsNullOrWhiteSpace($st)) {
-        if ($st -eq 'On') { return 'On' }
-        if ($found -eq '') { $found = $st }
-      }
-    } catch {}
-  }
-  return $found
-}
-function Test-HeatUp {
-  $st = Get-HeatState
-  if ($st -ne '') { return ($st -eq 'On') }
-  $a = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $gateway } | Select-Object -First 1
-  return ($null -ne $a)
-}
-function Test-HeatDown {
-  $st = Get-HeatState
-  if ($st -ne '') { return ($st -eq 'Off') }
-  return (-not (Test-HeatUp))
-}
-function Wait-Heat([string]$want, [int]$ticks) {
-  for ($i = 0; $i -lt $ticks; $i++) {
-    $ok = $false
-    if ($want -eq 'Up') { $ok = Test-HeatUp } else { $ok = Test-HeatDown }
-    if ($ok) { return $true }
-    Start-Sleep -Milliseconds 500
-  }
-  return $false
-}
-$restarted = $false
-$reason = ''
+`)
+	b.WriteString(winRTHeatHelpers)
+	b.WriteString("$restarted = $false\n$reason = ''\n$orig = ")
+	b.WriteString(psQuote(originalProfile))
+	b.WriteString(`
+$target = $null
+if ($orig -ne '') { foreach ($p in $profiles) { if ($p.ProfileName -eq $orig) { $target = $p; break } } }
+$tunP = $null
+foreach ($p in $profiles) { if ($p.ProfileName -eq $tunName) { $tunP = $p; break } }
+# 只轮询与本次还原相关的目标 manager（TUN 与目标上游）；旧脚本每个 tick
+# 都为 27 条连接配置重新 CreateFromConnectionProfile（~0.5s/tick）。
+$tunMgr = $null
+if ($null -ne $tunP) { try { $tunMgr = $tm::CreateFromConnectionProfile($tunP) } catch {} }
+$targetMgr = $null
+if ($null -ne $target) { try { $targetMgr = $tm::CreateFromConnectionProfile($target) } catch {} }
+$heatMgrs = @($tunMgr, $targetMgr)
 $up = Test-HeatUp
 `)
 	if !startWhenOff {
@@ -495,21 +500,20 @@ $up = Test-HeatUp
 		b.WriteString("if (-not $up) { $reason = 'not-running' }\n")
 	}
 	b.WriteString(`if ($reason -eq '') {
-  $orig = `)
-	b.WriteString(psQuote(originalProfile))
-	b.WriteString(`
   if ($orig -eq '') { $reason = 'no-original-profile' } else {
-    $target = $null
-    foreach ($p in $profiles) { if ($p.ProfileName -eq $orig) { $target = $p; break } }
     if ($null -eq $target) { $reason = 'original-profile-missing' } else {
       # 确认目标可用之后才动热点：找不到原上游时先把热点停掉，就再也拉不
       # 起来了。$up 为真时（绑在 TUN 上）必须先解开，否则 start 会沿用旧绑定。
       if ($up) {
-        foreach ($p in $profiles) { try { $null = $tm::CreateFromConnectionProfile($p).StopTetheringAsync(); break } catch {} }
-        $null = Wait-Heat 'Down' 16
+        $stopIssued = $false
+        if ($null -ne $tunMgr) { try { $null = $tunMgr.StopTetheringAsync(); $stopIssued = $true } catch {} }
+        if (-not $stopIssued) {
+          foreach ($p in $profiles) { try { $null = $tm::CreateFromConnectionProfile($p).StopTetheringAsync(); break } catch {} }
+        }
+        $null = Wait-Heat 'Down' 40
       }
       try { $null = $tm::CreateFromConnectionProfile($target).StartTetheringAsync() } catch {}
-      if (Wait-Heat 'Up' 30) { $restarted = $true } else { $reason = 'start-failed (final: ' + (Get-HeatState) + '/' + (Test-HeatUp) + ')' }
+      if (Wait-Heat 'Up' 75) { $restarted = $true } else { $reason = 'start-failed (final: ' + (Get-HeatState) + '/' + (Test-HeatUp) + ')' }
     }
   }
 }
