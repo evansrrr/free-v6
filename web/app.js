@@ -108,6 +108,13 @@ const { api } = globalThis.FreeV6ApiClient;
 // 状态轮询的单飞（R9-1）：helper 半死时 3s 的 interval 不会把 /status 与
 // /runtime 越叠越多（各 10s 超时），晚到的旧响应也不会再覆盖新状态。
 const { createSingleFlight } = globalThis.FreeV6SingleFlight;
+// 内存卡轮询门控（P0-4）：只在仪表盘且窗口可见时采样 get_memory_usage，
+// 其它视图/隐藏期间定时器空转；切回仪表盘或回到前台时立即补采一次。
+const {
+  MEMORY_REFRESH_MS,
+  shouldSampleMemory,
+  shouldRefreshOnViewChange,
+} = globalThis.FreeV6MemoryPoll;
 const MAX_LOG = 100;
 const TRAFFIC_POINTS = 60;
 
@@ -251,6 +258,8 @@ function showView(view) {
   // sees the view the user just asked for.
   state.activeView = view;
   if (view === 'settings') preloadSettingsComponents();
+  // 内存卡只在仪表盘显示：从其它视图切回来时立即补采一次，不等 3 s 周期。
+  if (shouldRefreshOnViewChange(oldId, view)) refreshMemorySingle();
 
   // A rapid second switch must not leave a third view behind: collapse any
   // view that is neither the one we animate out nor the one we bring in.
@@ -2239,17 +2248,26 @@ function resetTrafficDisplay(clearCounters) {
 /* ── Memory card (dashboard) ───────────────────────────────────── */
 // 数据来自 Rust get_memory_usage（Working Set）。浏览器直接调试时没有
 // Tauri bridge，调用返回 undefined —— 保持占位符，且不写日志以免刷屏。
+// 只在仪表盘且窗口可见时采样（P0-4）；其它页面与隐藏期间不调 IPC，切回
+// 仪表盘/回到前台时由 showView、visibilitychange 立即补一次。
 async function refreshMemory() {
-  if (document.hidden) return;
+  if (!shouldSampleMemory(state.activeView, document.hidden)) return;
   let usage;
   try {
     usage = await tauriInvoke('get_memory_usage');
   } catch (_) {
     return;
   }
+  // 请求期间切走或窗口隐藏：丢弃这次响应，切回时会重新采样，避免旧值
+  // 在刚切回的仪表盘上闪一下。
+  if (!shouldSampleMemory(state.activeView, document.hidden)) return;
   if (!usage) return;
   renderMemory(Number(usage.app) || 0, Number(usage.kernel) || 0);
 }
+
+// 单飞：3 s 定时器、切回仪表盘、回到前台可能同时触发；上一轮未落定时
+// 直接跳过（与 pollStatusSingle 同一约定）。
+const refreshMemorySingle = createSingleFlight(refreshMemory);
 
 function renderMemory(appBytes, kernelBytes) {
   const MB = 1024 * 1024;
@@ -4158,8 +4176,8 @@ function init() {
   setInterval(pollStatusSingle, 3000);
   setInterval(pollTraffic, 1000);
   setInterval(fetchProxies, 5000);
-  refreshMemory();
-  setInterval(refreshMemory, 3000);
+  refreshMemorySingle();
+  setInterval(refreshMemorySingle, MEMORY_REFRESH_MS);
 
   // 自动运行免流：网络恢复后立即重试（离线期间按间隔静默等待）
   window.addEventListener('online', () => {
@@ -4183,7 +4201,7 @@ function init() {
     lastVisibilityRefresh = now;
     pollStatusSingle();
     pollTraffic();
-    refreshMemory();
+    refreshMemorySingle();
   });
 
   if ('requestIdleCallback' in window) {
