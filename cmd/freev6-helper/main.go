@@ -168,6 +168,17 @@ func main() {
 		return
 	}
 	root := executableRoot()
+	// Pre-listen stages are timed individually so helper.log answers "why did
+	// the API take long to come up": job/geodata/rulesets/prune/autostart/
+	// cleanup. Wall-clock only; no behaviour changes here.
+	startupStarted := time.Now()
+	stageMark := startupStarted
+	var startupStages [6]time.Duration
+	lap := func(slot int) {
+		now := time.Now()
+		startupStages[slot] = now.Sub(stageMark)
+		stageMark = now
+	}
 	// 进程树诊断进 helper.log（与 RouteCleanupLog 同一套约定）。
 	mihomo.ProcessLog = os.Stderr
 	// Job 必须在任何子进程之前创建：helper 自加入后，之后派生的核心、
@@ -175,17 +186,20 @@ func main() {
 	if err := mihomo.InitProcessJob(); err != nil {
 		fmt.Fprintf(os.Stderr, "helper: process job unavailable: %v\n", err)
 	}
+	lap(0) // job
 	h := &helper{root: root}
 	// 旧版本预置的地理数据（geosite/geoip/mmdb，合计约 27MB）已经没有引用，
 	// 静默清掉；删不掉的（被占用）下次启动再试。
 	if removed := mihomo.RemoveLegacyGeodata(root); len(removed) > 0 {
 		fmt.Fprintf(os.Stderr, "helper: removed legacy geodata: %v\n", removed)
 	}
+	lap(1) // geodata
 	// 规则集缓存：列表换过之后旧文件不会自己消失，且"序号复用"会让它被
 	// 误当成新列表加载。现在 provider 用语义名做文件名，不认识的都清掉。
 	if removed := mihomo.RemoveStaleRuleSetFiles(root); len(removed) > 0 {
 		fmt.Fprintf(os.Stderr, "helper: removed stale rule sets: %v\n", removed)
 	}
+	lap(2) // rulesets
 	// 上一轮已经实测跑通过的内核不需要再留回滚位：磁盘收敛到一份 38MB。
 	// 这里只是提前回收——即使不做，下一次启动免流成功时也会收敛。
 	if store := mihomo.NewCoreStore(root); store.Verified() {
@@ -193,6 +207,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "helper: pruned stale cores: %v\n", removed)
 		}
 	}
+	lap(3) // prune
 	// Re-apply the autostart pieces while the switch is on: refresh the task's
 	// exe path after updates move the install directory and rewrite the Task
 	// Manager marker entry (migrating old builds' direct-exe form). Task
@@ -202,9 +217,18 @@ func main() {
 			fmt.Fprintf(os.Stderr, "autostart re-apply failed: %v\n", syncErr)
 		}
 	}
+	lap(4) // autostart
 	// R3-8：清掉上次中断的内核更新残骸（.incoming-*、*.tmp、%TEMP% 包），
 	// 每次 38MB 的残骸不该等到下次成功更新才被动回收。
 	cleanupStartupArtifacts(root)
+	lap(5) // cleanup
+	// One line with the pre-listen stage breakdown; the shell timestamps it in
+	// helper.log like every other helper stderr line.
+	fmt.Fprintf(os.Stderr, "helper: startup stages job=%v geodata=%v rulesets=%v prune=%v autostart=%v cleanup=%v total=%v\n",
+		startupStages[0].Round(time.Millisecond), startupStages[1].Round(time.Millisecond),
+		startupStages[2].Round(time.Millisecond), startupStages[3].Round(time.Millisecond),
+		startupStages[4].Round(time.Millisecond), startupStages[5].Round(time.Millisecond),
+		time.Since(startupStarted).Round(time.Millisecond))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/status", h.status)
 	mux.HandleFunc("/api/v1/runtime", h.runtime)

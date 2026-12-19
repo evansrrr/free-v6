@@ -106,9 +106,21 @@ func (h *helper) lockWithin(budget time.Duration) bool {
 	return true
 }
 
+// formatStopStages 把各阶段耗时排成一行可解析的键值对，回答"停止慢在哪"：
+// restore（读快照 + 还原热点/ICS）、lock（等跨进程会话锁）、tun（关 TUN +
+// 适配器等消失）、core（停核 + 等退出）、cleanup（清路由 + 删快照）。
+func formatStopStages(result lifecycle.Result) string {
+	ms := func(d time.Duration) string { return d.Round(time.Millisecond).String() }
+	return fmt.Sprintf("helper: stop: stages restore=%s lock=%s tun=%s core=%s cleanup=%s total=%s",
+		ms(result.RestoreStage), ms(result.LockWait), ms(result.TunStage),
+		ms(result.CoreWait), ms(result.CleanupStage), ms(result.Elapsed))
+}
+
 // logStopResult 把阶段耗时写进 helper.log：teardown（关 TUN + 适配器消失）与
-// exit（进程退出）分开记，才看得出时间花在哪一步。
+// exit（进程退出）分开记，才看得出时间花在哪一步。原有汇总行保持原样（现场
+// 日志与排障习惯依赖它的措辞），另起一行写完整阶段分解。
 func (h *helper) logStopResult(result lifecycle.Result) {
+	fmt.Fprintln(os.Stderr, formatStopStages(result))
 	if result.TunAttempted {
 		fmt.Fprintf(os.Stderr, "helper: stop: tun teardown %v (adapter gone=%v, patch err=%v), exit %v (exited=%v), cleared %d route(s), total %v\n",
 			result.TunStage.Round(time.Millisecond), result.AdapterGone, result.TunErr,
