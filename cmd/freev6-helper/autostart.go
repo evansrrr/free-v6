@@ -254,9 +254,11 @@ func currentWindowsUser() string {
 	}
 }
 
-// removeAutoStart deletes the logon task, the Task Manager marker entry and
-// any leftover enable/disable state; missing pieces are no-ops.
-func removeAutoStart() error {
+// removeAutoStart 是变量而不是函数，理由同 applyAutoStart：用 reset/关闭自启
+// 的单测需要注入替身，避免动到开发机上真实的任务计划。
+// 它删除登录任务、Task Manager 标记项以及残留的启用/禁用状态；不存在的项
+// 视为无操作。
+var removeAutoStart = func() error {
 	if runtime.GOOS != "windows" {
 		return nil
 	}
@@ -274,6 +276,32 @@ func removeAutoStart() error {
 	// the default (enabled) state instead of inheriting an old disable.
 	_, _ = runTimed(regCmdTimeout, "reg", "delete", startupApprovedKey, "/v", autostartValueName, "/f")
 	return nil
+}
+
+// startAutoStartReapply 在 API 监听建立之后调度启动自启重放，并立即返回：
+// schtasks/reg 在域控机或被安全软件拦截的机器上可以等数秒，这段等待以前
+// 挡在 listen 前面，就是启动 lag 的长尾（实测 p90 3 s、max 6 s）。
+func (h *helper) startAutoStartReapply() {
+	go h.reapplyAutoStartOnStartup()
+}
+
+// reapplyAutoStartOnStartup 重放登录任务与 Task Manager 标记，让更新换目录
+// 后的任务路径保持最新。它与 PUT /settings、resetSettings 的自启副作用共用
+// settingsPutMu，避免并发写任务计划；拿到锁后重新读取 AutoStart，保证"启动
+// 时读到 true，用户随即关掉开关"时不会被这次延迟重放重新打开。
+func (h *helper) reapplyAutoStartOnStartup() {
+	h.settingsPutMu.Lock()
+	defer h.settingsPutMu.Unlock()
+	current, err := h.loadSettings()
+	if err != nil || !current.AutoStart {
+		return
+	}
+	started := time.Now()
+	if syncErr := applyAutoStart(h.root); syncErr != nil {
+		fmt.Fprintf(os.Stderr, "autostart re-apply failed: %v\n", syncErr)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "helper: autostart re-apply (background) took=%v\n", time.Since(started).Round(time.Millisecond))
 }
 
 // autoStartEnabled reports whether the logon task exists. schtasks exits

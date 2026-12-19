@@ -84,7 +84,8 @@ type helper struct {
 	// 阶段 2 副作用（schtasks/reg，最长 15s）、阶段 3 写入，必须属于同一个
 	// 事务。副作用移出 settingsMu 是为了不卡住导入与启动，但没有这把锁时
 	// 两个 PUT /settings（或一个 reset）会在中间插进来：阶段 1 的判断会对
-	// 不上文件，阶段 3 也会覆盖对方的写入。
+	// 不上文件，阶段 3 也会覆盖对方的写入。reset 的整段（含撤销自启）与
+	// 启动时的后台自启重放也持这把锁，所有任务计划写入互斥。
 	settingsPutMu sync.Mutex
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
@@ -212,12 +213,16 @@ func main() {
 	// exe path after updates move the install directory and rewrite the Task
 	// Manager marker entry (migrating old builds' direct-exe form). Task
 	// Manager's own enable/disable state is left untouched.
+	//
+	// 重放（schtasks + reg）不再挡在 listen 前面：这里只读一次设置决定要不要
+	// 排队，真正的 applyAutoStart 在监听建立后的 goroutine 里执行
+	// （reapplyAutoStartOnStartup）。autoStart 开启时每次启动都要跑子进程，
+	// 域控机/安全软件拦截下能拖出 3–6 s 的启动 lag。
+	autoStartPending := false
 	if current, err := h.loadSettings(); err == nil && current.AutoStart {
-		if syncErr := applyAutoStart(root); syncErr != nil {
-			fmt.Fprintf(os.Stderr, "autostart re-apply failed: %v\n", syncErr)
-		}
+		autoStartPending = true
 	}
-	lap(4) // autostart
+	lap(4) // autostart（仅设置检查；重放已后台化）
 	// R3-8：清掉上次中断的内核更新残骸（.incoming-*、*.tmp、%TEMP% 包），
 	// 每次 38MB 的残骸不该等到下次成功更新才被动回收。
 	cleanupStartupArtifacts(root)
@@ -287,6 +292,9 @@ func main() {
 	// 会话起点：shell 会把这行带上时间戳写进 helper.log，排障时每个会话有
 	// 可辨认的起点（root/端口/与 shell 的对应关系都在这一行里）。
 	fmt.Fprintf(os.Stderr, "helper: starting root=%s api=%s pid=%d\n", root, addr, os.Getpid())
+	if autoStartPending {
+		h.startAutoStartReapply()
+	}
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		panic(err)
 	}
@@ -563,6 +571,12 @@ func (h *helper) resetSettings(writer http.ResponseWriter, request *http.Request
 	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
+	// 整段持有 settingsPutMu：撤销自启（schtasks）与清空写入必须和 PUT
+	// /settings、启动后台自启重放串行，否则重放与 reset 会同时改任务计划，
+	// 或 reset 删完任务后又被一次并发保存把开关写回 true。
+	// 锁序 settingsPutMu → configMu → settingsMu。
+	h.settingsPutMu.Lock()
+	defer h.settingsPutMu.Unlock()
 	// 开机自启开着时撤销任务调度：先做有副作用的操作，失败则 500，
 	// 否则文件写了但自启任务还挂着。
 	if current, err := h.loadSettings(); err == nil && current.AutoStart {
@@ -579,10 +593,8 @@ func (h *helper) resetSettings(writer http.ResponseWriter, request *http.Request
 	// 而 reset 恰恰是那条错误信息让用户点的按钮（"请在设置中重置"）。走 RMW
 	// 会让损坏文件永远修不好，恢复入口变成闭环。先写设置还让"删文件失败"变成
 	// 无害状态：开关已经关了，残留文件不再被任何人引用。
-	// 与 PUT /settings 互斥：两者都整份写 settings，交错会让 reset 被一次
-	// 保存覆盖（或反过来）。锁序 settingsPutMu → configMu → settingsMu。
-	h.settingsPutMu.Lock()
-	defer h.settingsPutMu.Unlock()
+	// 与 PUT /settings 互斥（互斥锁已在函数开头取得）：两者都整份写
+	// settings，交错会让 reset 被一次保存覆盖（或反过来）。
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
 	defaults := defaultSettings()
