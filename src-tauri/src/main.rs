@@ -106,7 +106,7 @@ fn app_quit(app: tauri::AppHandle) {
 // Token minting, local-time formatting and the update-setup path live in
 // the lib crate (R4-3) so cargo test exercises them without the
 // requireAdministrator wiring.
-use freev6_desktop::{generate_api_token, local_timestamp, update_setup_path};
+use freev6_desktop::{generate_api_token, local_timestamp, parse_helper_port, update_setup_path};
 
 #[tauri::command]
 fn get_api_token(state: tauri::State<ApiToken>) -> String {
@@ -115,7 +115,30 @@ fn get_api_token(state: tauri::State<ApiToken>) -> String {
 
 #[tauri::command]
 fn get_helper_port(state: tauri::State<HelperPort>) -> u16 {
-    state.0
+    effective_helper_port(state.0)
+}
+
+/// Actual helper loopback port for this launch. The helper publishes the port it
+/// really bound to state/helper.port: normally that equals the reserved port,
+/// but after a bind conflict (excluded range / stolen port) it falls back to an
+/// OS-assigned port and this file is the only way the shell can learn it.
+/// start_helper removes any stale file before spawning, so a read can only see
+/// this launch's handshake. Missing or malformed file → the reserved port.
+fn helper_port_file() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("state").join("helper.port"))
+}
+
+fn effective_helper_port_from(reserved: u16, port_file: Option<&std::path::Path>) -> u16 {
+    port_file
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| parse_helper_port(&text))
+        .unwrap_or(reserved)
+}
+
+fn effective_helper_port(reserved: u16) -> u16 {
+    let port_file = helper_port_file();
+    effective_helper_port_from(reserved, port_file.as_deref())
 }
 
 // Ask the OS for a free loopback port and hand it to the helper. A fixed port
@@ -802,6 +825,9 @@ fn start_helper(
         .to_path_buf();
     // helper 的 stderr 落盘位置：<安装目录>\state\helper.log
     let log_path = root.join("state").join("helper.log");
+    // 上一次启动留下的端口握手文件不属于本次 spawn：先删掉，等 helper 绑定
+    // 成功后再写回真实端口（回退时它会与 FREEV6_API_PORT 不同）。
+    let _ = std::fs::remove_file(root.join("state").join("helper.port"));
     let mut command = app
         .shell()
         .sidecar("freev6-helper")?
@@ -940,11 +966,14 @@ enum ShutdownRequest {
 /// 网络，进程不会退出——所以那是 `StoppedOnly`，不是"退出确认"。以前这里返回
 /// true，门禁误以为它会退，等 6s 超时后把 stopping 永久留在置位状态。
 fn request_helper_shutdown(app: &tauri::AppHandle, timeout: Duration) -> ShutdownRequest {
-    let port = app
+    // 端口可能因 bind 冲突回退过：只认预留值会打到错误端口，shutdown 永远
+    // 等不到确认。与 get_helper_port 用同一套"握手文件优先"的解析。
+    let reserved = app
         .try_state::<HelperPort>()
         .map(|state| state.0)
-        .filter(|port| *port > 0)
-        .unwrap_or(13335);
+        .unwrap_or(0);
+    let actual = effective_helper_port(reserved);
+    let port = if actual > 0 { actual } else { 13335 };
     let token = app
         .try_state::<ApiToken>()
         .map(|state| state.0.clone())
@@ -1115,5 +1144,26 @@ mod tests {
         hotkey_set(true).expect("second enable is a no-op, still Ok");
         hotkey_set(false).expect("final unregister should succeed");
     }
-}
 
+    // 端口握手：helper 把实际端口写进 state/helper.port；壳优先读它，文件缺失、
+    // 格式不对或为 0 时退回启动时预留的端口（与旧行为一致）。
+    #[test]
+    fn effective_helper_port_prefers_handshake_file() {
+        let dir = std::env::temp_dir().join(format!("freev6-port-handshake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        let path = dir.join("helper.port");
+        std::fs::write(&path, "51234\n").expect("write handshake");
+        assert_eq!(effective_helper_port_from(39187, Some(&path)), 51234);
+
+        std::fs::write(&path, "garbage").expect("write malformed handshake");
+        assert_eq!(effective_helper_port_from(39187, Some(&path)), 39187);
+        std::fs::write(&path, "0\n").expect("write zero port");
+        assert_eq!(effective_helper_port_from(39187, Some(&path)), 39187);
+
+        std::fs::remove_file(&path).expect("remove handshake");
+        assert_eq!(effective_helper_port_from(39187, Some(&path)), 39187);
+        assert_eq!(effective_helper_port_from(39187, None), 39187);
+        assert_eq!(effective_helper_port_from(0, None), 0);
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

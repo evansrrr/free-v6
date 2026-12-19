@@ -88,6 +88,38 @@ test('a dead reserved port falls back to the legacy 13335 base for the session',
   ]);
 });
 
+// helper 预留端口不可用时会回退到系统新端口并写 state/helper.port；壳的
+// get_helper_port 随之返回新端口。前端在连接失败后要重新取一次端口并切过去，
+// 不能一直死磕已经没人监听的旧端口。
+test('a bind-fallback port is picked up after the reserved port dies', async () => {
+  const seen = [];
+  let portCalls = 0;
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => {
+      if (cmd === 'get_api_token') return 'tok';
+      portCalls += 1;
+      return portCalls === 1 ? 38911 : 38912;
+    },
+  };
+  globalThis.fetch = async (url) => {
+    seen.push(String(url));
+    if (String(url).startsWith('http://127.0.0.1:38911/')) {
+      throw Object.assign(new Error('connection refused'), { name: 'TypeError' });
+    }
+    return respond(200, { ok: true });
+  };
+  const client = loadClient();
+  await client.api('/status');
+  await client.api('/status');
+  assert.deepEqual(seen, [
+    'http://127.0.0.1:38911/api/v1/status',
+    'http://127.0.0.1:38912/api/v1/status',
+    'http://127.0.0.1:38912/api/v1/status',
+  ]);
+  assert.equal(portCalls, 2, 'the port is re-queried only after a connection failure');
+});
+
 test('error payload: code and raw detail ride along with the Chinese message', async () => {
   globalThis.FreeV6Host = {
     isAvailable: () => true,

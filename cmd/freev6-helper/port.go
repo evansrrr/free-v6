@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -39,6 +41,49 @@ func listenOrTakeOver(addr string) (net.Listener, error) {
 		}
 	}
 	return nil, err
+}
+
+// helperPortFileName is the per-launch port handshake between helper and shell:
+// the shell removes any stale file before spawning, the helper writes the port
+// it actually bound (which differs from the reserved one after a fallback), and
+// get_helper_port / shutdown read it.
+const helperPortFileName = "helper.port"
+
+// listenWithFallback binds the reserved API address. When that fails for a
+// reason other than an orphaned helper — e.g. the OS added the reserved port to
+// an excluded range after the shell picked it, or another process grabbed it in
+// the TOCTOU window — ask the OS for a fresh loopback port instead of exiting
+// the whole app. The caller publishes the chosen port to state/helper.port so
+// the shell and web UI can reconnect. fallback is true only when the requested
+// address could not be bound and the listener came from port 0.
+func listenWithFallback(addr string) (listener net.Listener, fallback bool, err error) {
+	listener, err = listenOrTakeOver(addr)
+	if err == nil {
+		return listener, false, nil
+	}
+	fallbackListener, fallbackErr := net.Listen("tcp", "127.0.0.1:0")
+	if fallbackErr != nil {
+		return nil, false, fmt.Errorf("%w; fallback bind failed: %v", err, fallbackErr)
+	}
+	return fallbackListener, true, nil
+}
+
+// writeHelperPort publishes the actual listener port under state/helper.port.
+// Deliberately a plain small write, not fsutil.WriteFileAtomic: the fsync in
+// the atomic helper costs several ms on Windows and sits in front of Serve
+// (boot-measure p50 27ms → 46ms in an A/B run), while a torn read here only
+// means the shell falls back to the reserved port it already knows. A failure
+// is logged by the caller but never fatal.
+func writeHelperPort(stateDir string, listener net.Listener) error {
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.Port <= 0 || tcpAddr.Port > 65535 {
+		return fmt.Errorf("unexpected listener address %q", listener.Addr())
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(stateDir, helperPortFileName),
+		[]byte(strconv.Itoa(tcpAddr.Port)+"\n"), 0o600)
 }
 
 func netstatOutput() string {

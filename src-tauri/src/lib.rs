@@ -93,6 +93,13 @@ pub fn log_tail(body: &[u8], keep: usize) -> &[u8] {
     }
 }
 
+/// 解析 helper 写回 state/helper.port 的握手内容：一行十进制端口（允许首尾
+/// 空白）。0、非数字、越界或多行夹带一律视为无握手信息，由调用方退回启动时
+/// 预留的端口。
+pub fn parse_helper_port(text: &str) -> Option<u16> {
+    text.trim().parse::<u16>().ok().filter(|port| *port > 0)
+}
+
 /// Image names the desktop shell recognizes in the process table.
 pub const WEBVIEW_EXE: &str = "msedgewebview2.exe";
 pub const HELPER_EXE: &str = "freev6-helper.exe";
@@ -274,6 +281,19 @@ mod tests {
     fn log_tail_keeps_everything_when_under_the_limit() {
         let body = "short\n".as_bytes();
         assert_eq!(log_tail(body, 4096), body);
+    }
+
+    // 端口握手文件只接受单个十进制端口；坏内容必须让它退回预留端口，而不是
+    // 解析出 0/截断值后连到错误地址。
+    #[test]
+    fn parses_helper_port_handshake() {
+        assert_eq!(parse_helper_port("51234\n"), Some(51234));
+        assert_eq!(parse_helper_port("  13335 "), Some(13335));
+        assert_eq!(parse_helper_port("0\n"), None);
+        assert_eq!(parse_helper_port(""), None);
+        assert_eq!(parse_helper_port("abc"), None);
+        assert_eq!(parse_helper_port("70000"), None);
+        assert_eq!(parse_helper_port("51234\njunk"), None);
     }
 
     fn wide(text: &str) -> Vec<u16> {

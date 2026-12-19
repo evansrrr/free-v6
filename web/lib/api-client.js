@@ -95,22 +95,33 @@
         // 超时不是"端口不对"。回落 13335 会让等待翻倍，而且 13335 上的旧 helper
         // 也不会更快——只对连接失败回落。
         if (err && err.name === 'AbortError') throw apiTimeoutError(path, timeoutMs);
-        // A dead reserved port means either a not-yet-up helper or a mixed build:
-        // the shell dials a random port but the un-replaced old helper still sits
-        // on 13335. Retry once on the legacy port and remember it for this session
-        // so every later request (status polling, start/stop) reaches the helper.
-        // Both helpers read FREEV6_API_TOKEN from the shell, so the token still
-        // matches — no need to reload it here.
-        const legacy = DEFAULT_API_BASE;
-        if (apiBase !== legacy) {
+        // helper 绑定预留端口失败时会回退到系统新分配的端口，并把真实端口写进
+        // state/helper.port（壳的 get_helper_port 读的就是它）。连接失败时重取
+        // 一次 base：端口变了就换到新端口再试；没变才走原来的 13335 回落。
+        try {
+          const refreshed = await loadApiBase();
+          if (refreshed && refreshed !== apiBase) {
+            apiBase = refreshed;
+            response = await doFetch(apiBase, apiToken);
+          }
+        } catch (_) {
+          response = undefined;
+        }
+        if (!response) {
+          // A dead reserved port means either a not-yet-up helper or a mixed build:
+          // the shell dials a random port but the un-replaced old helper still sits
+          // on 13335. Retry once on the legacy port and remember it for this session
+          // so every later request (status polling, start/stop) reaches the helper.
+          // Both helpers read FREEV6_API_TOKEN from the shell, so the token still
+          // matches — no need to reload it here.
+          const legacy = DEFAULT_API_BASE;
+          if (apiBase === legacy) throw err;
           try {
             response = await doFetch(legacy, apiToken);
             apiBase = legacy;
           } catch (_) {
             throw err; // original error: the reserved port is the expected one
           }
-        } else {
-          throw err;
         }
       }
       // 401 → the token may be stale (shell reloaded) or was never fetched
