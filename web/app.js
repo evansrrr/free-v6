@@ -426,8 +426,13 @@ async function startProxyFlow(auto = false) {
         verdict = { ip: '', note: '', warning: `IPv6 检测失败（${e.message}）` };
       }
       if (verdict.warning) {
-        addLog(`IPv6 检测提醒：${verdict.warning}（不阻止启动，继续尝试）`);
-        showToast(`IPv6 检测提醒：${verdict.warning}`, 'warning');
+        // Auto-run retries every 5s; emit the same reminder at most once per
+        // automatic session instead of re-toasting/appending on every attempt.
+        if (!auto || autoRun.lastIPv6Warning !== verdict.warning) {
+          if (auto) autoRun.lastIPv6Warning = verdict.warning;
+          addLog(`IPv6 检测提醒：${verdict.warning}（不阻止启动，继续尝试）`);
+          showToast(`IPv6 检测提醒：${verdict.warning}`, 'warning');
+        }
       } else if (!auto) {
         addLog(`IPv6 检测通过: ${verdict.ip}${verdict.note ? `（${verdict.note}）` : ''}`);
       }
@@ -529,7 +534,7 @@ function reportStartFailure(res) {
 // 常落在网络就绪之前，因此接口异常 / 接入凭据未注册都视为“时机未到”，监听
 // online 事件并按间隔重试；核心缺失等确定性失败才弹出主窗口交给用户处理。
 // 每个会话只走一轮：启动成功、失败或用户手动接管（FAB 启动/停止）后不再自动尝试。
-const autoRun = { armed: false, done: false, startupHandled: false, tries: 0, offlineTries: 0, regTries: 0, timer: null, lastWhy: '' };
+const autoRun = { armed: false, done: false, startupHandled: false, tries: 0, offlineTries: 0, regTries: 0, timer: null, lastWhy: '', lastIPv6Warning: '' };
 const AUTO_RUN_RETRY_MS = 5000;
 const AUTO_RUN_MAX_TRIES = 60;       // 短预算：已联网但接口/凭据类瞬态未就绪（≈5 分钟）
 const AUTO_RUN_MAX_OFFLINE = 120;    // 长预算：开机冷启动「时机未到」类（≈10 分钟）
@@ -567,6 +572,7 @@ function maybeArmAutoRun() {
   autoRun.offlineTries = 0;
   autoRun.regTries = 0;
   autoRun.lastWhy = '';
+  autoRun.lastIPv6Warning = '';
   addLog('自动运行免流已就绪');
   // 自动启动期间按钮给过渡态反馈（排队/重试等待显示「启动中…」）
   fabPhase('启动中…');

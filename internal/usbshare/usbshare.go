@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -115,30 +116,28 @@ func isADBExecutable(path string) bool {
 	return base == "adb" || base == "adb.exe"
 }
 
-// verifyADBPath resolves symlinks/reparse points, requires an adb binary name,
-// verifies the target executable itself (Authenticode + Google LLC signer on
-// Windows), and returns the resolved path to execute. Verification runs on
-// every call: a cache keyed by metadata could be bypassed by replacing the
-// binary with one of the same size and timestamp.
-func verifyADBPath(path string) (string, error) {
+// verifyADBPath resolves symlinks/reparse points, requires an adb binary name
+// and verifies the target executable itself (Authenticode + Google LLC signer
+// on Windows). On Windows stageVerifiedADB copies the binary into a protected
+// staging directory and verifies that copy, returning the staged path + a
+// cleanup callback; the caller must execute the returned path, never the
+// original user-writable path (which could be swapped after verification).
+func verifyADBPath(path string) (string, func(), error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", fmt.Errorf("解析 adb 路径失败: %w", err)
+		return "", nil, fmt.Errorf("解析 adb 路径失败: %w", err)
 	}
 	if !isADBExecutable(resolved) {
-		return "", fmt.Errorf("adb 路径必须指向 adb 可执行文件: %s", filepath.Base(resolved))
+		return "", nil, fmt.Errorf("adb 路径必须指向 adb 可执行文件: %s", filepath.Base(resolved))
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("adb 路径不是可执行文件: %s", resolved)
+		return "", nil, fmt.Errorf("adb 路径不是可执行文件: %s", resolved)
 	}
-	if err := verifyADBExecutable(resolved); err != nil {
-		return "", err
-	}
-	return resolved, nil
+	return stageVerifiedADB(resolved)
 }
 
 // Run is the production Runner backed by os/exec.
@@ -146,14 +145,15 @@ func Run(ctx context.Context, name string, args ...string) (string, error) {
 	if !isADBExecutable(name) {
 		return "", fmt.Errorf("adb 路径必须指向 adb 可执行文件: %s", filepath.Base(name))
 	}
-	resolved, err := verifyADBPath(name)
+	execPath, cleanup, err := verifyADBPath(name)
 	if err != nil {
 		return "", err
 	}
-	// Execute the exact path that was verified (not the original name, which
-	// could still resolve through a swapped symlink/reparse point).
-	// nosemgrep: go.lang.security.audit.dangerous-exec-command -- resolved is verified as an adb binary above
-	cmd := exec.CommandContext(ctx, resolved, args...)
+	defer cleanup()
+	// Execute the verified staged copy (Windows) / verified resolved path
+	// (other platforms), never the user-writable original path.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command -- execPath is the verified staged adb copy
+	cmd := exec.CommandContext(ctx, execPath, args...)
 	out, err := cmd.CombinedOutput()
 	text := string(out)
 	if err != nil {
@@ -234,11 +234,58 @@ func Reverse(ctx context.Context, adb string, run Runner, serial string, port in
 	return ReverseTo(ctx, adb, run, serial, port, port)
 }
 
-// ReverseTo maps phone-local tcp:phonePort to PC-local tcp:pcPort. Success is
-// reported solely by the exit status: `adb reverse` normally prints nothing on
-// success, so empty stdout must not be treated as a failure.
+// ReverseMapping is one phone-side reverse port mapping reported by
+// `adb reverse --list`.
+type ReverseMapping struct {
+	PhonePort int
+	PcPort    int
+}
+
+// ReverseMappings lists the phone's existing reverse mappings for serial.
+func ReverseMappings(ctx context.Context, adb string, run Runner, serial string) ([]ReverseMapping, error) {
+	out, err := run(ctx, adb, adbSerialArgs(serial, "reverse", "--list")...)
+	if err != nil {
+		return nil, err
+	}
+	return parseReverseList(out), nil
+}
+
+func parseReverseList(out string) []ReverseMapping {
+	var mappings []ReverseMapping
+	for _, line := range strings.Split(out, "\n") {
+		var ports []int
+		for _, field := range strings.Fields(line) {
+			if !strings.HasPrefix(field, "tcp:") {
+				continue
+			}
+			if port, err := strconv.Atoi(strings.TrimPrefix(field, "tcp:")); err == nil && port > 0 {
+				ports = append(ports, port)
+			}
+		}
+		if len(ports) >= 2 {
+			mappings = append(mappings, ReverseMapping{PhonePort: ports[0], PcPort: ports[1]})
+		}
+	}
+	return mappings
+}
+
+// ReverseTo maps phone-local tcp:phonePort to PC-local tcp:pcPort. Before
+// creating the mapping it checks `adb reverse --list`: if the phone port is
+// already forwarded (possibly by another app), overwriting it would make this
+// feature later remove a mapping it does not own, so refuse instead. Success
+// is reported solely by the exit status: `adb reverse` normally prints
+// nothing on success, so empty stdout must not be treated as a failure.
 func ReverseTo(ctx context.Context, adb string, run Runner, serial string, phonePort, pcPort int) error {
-	_, err := run(ctx, adb, adbSerialArgs(serial, "reverse",
+	existing, err := ReverseMappings(ctx, adb, run, serial)
+	if err != nil {
+		return fmt.Errorf("读取手机现有 adb reverse 映射失败: %w", err)
+	}
+	for _, m := range existing {
+		if m.PhonePort == phonePort {
+			return fmt.Errorf("手机端口 tcp:%d 已有 adb reverse 映射（→ tcp:%d），未覆盖现有映射", phonePort, m.PcPort)
+		}
+	}
+	_, err = run(ctx, adb, adbSerialArgs(serial, "reverse",
 		fmt.Sprintf("tcp:%d", phonePort), fmt.Sprintf("tcp:%d", pcPort))...)
 	return err
 }

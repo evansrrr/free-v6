@@ -3,7 +3,12 @@
 package usbshare
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"unsafe"
 
@@ -26,10 +31,93 @@ type cryptProviderCert struct {
 	pCert *windows.CertContext
 }
 
-// verifyADBExecutable requires a valid Authenticode signature from Google LLC.
+// defaultADBStageBase returns an admin-only staging directory under
+// Program Files (Created with the elevated helper's Administrator owner and
+// inherited Program Files ACL, so a non-elevated user cannot modify it).
+func defaultADBStageBase() string {
+	dir, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	return filepath.Join(dir, "FreeV6-ADB-Stage")
+}
+
+// adbStageBase is a variable so tests can redirect staging to a temp dir.
+var adbStageBase = defaultADBStageBase
+
+// stageVerifiedADB copies the resolved source into a protected staging
+// directory under a content-addressed name, verifies that copy's Authenticode
+// signature and Google LLC signer, and returns the staged path. The original
+// path may be user-writable and replaced at any time; executing the staged
+// copy (in a directory non-elevated users cannot modify) closes the
+// verification-to-execution race. The staged file is kept for reuse by later
+// invocations (it may also be in use by the adb server the client spawned).
+func stageVerifiedADB(source string) (string, func(), error) {
+	base := strings.TrimSpace(adbStageBase())
+	if base == "" {
+		return "", nil, errors.New("无法定位受保护的 adb 暂存目录")
+	}
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", nil, fmt.Errorf("创建 adb 暂存目录失败: %w", err)
+	}
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return "", nil, fmt.Errorf("读取 adb 失败: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	staged := filepath.Join(base, fmt.Sprintf("adb-%x.exe", sum[:16]))
+	if info, statErr := os.Lstat(staged); statErr == nil {
+		if !info.Mode().IsRegular() {
+			return "", nil, fmt.Errorf("adb 暂存路径不是普通文件: %s", staged)
+		}
+		existing, readErr := os.ReadFile(staged)
+		if readErr == nil && bytes.Equal(existing, data) {
+			if err := verifyADBSignature(staged); err != nil {
+				return "", nil, err
+			}
+			return staged, func() {}, nil
+		}
+	}
+	tmp, err := os.CreateTemp(base, "stage-*.tmp")
+	if err != nil {
+		return "", nil, fmt.Errorf("创建 adb 暂存文件失败: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return "", nil, fmt.Errorf("写入 adb 暂存文件失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTmp()
+		return "", nil, err
+	}
+	if err := verifyADBSignature(tmpName); err != nil {
+		cleanupTmp()
+		return "", nil, err
+	}
+	if err := os.Rename(tmpName, staged); err != nil {
+		cleanupTmp()
+		return "", nil, fmt.Errorf("保存 adb 暂存文件失败: %w", err)
+	}
+	// Best-effort prune of older staged adb versions; a file still mapped by
+	// a running adb server will fail to delete and simply stays for next time.
+	if entries, readErr := os.ReadDir(base); readErr == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, "adb-") && strings.HasSuffix(name, ".exe") && name != filepath.Base(staged) {
+				_ = os.Remove(filepath.Join(base, name))
+			}
+		}
+	}
+	return staged, func() {}, nil
+}
+
+// verifyADBSignature requires a valid Authenticode signature from Google LLC.
 // The explicit adb path comes from settings and the helper is elevated, so a
 // renamed or self-signed binary must never be launched.
-func verifyADBExecutable(path string) error {
+func verifyADBSignature(path string) error {
 	path16, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err

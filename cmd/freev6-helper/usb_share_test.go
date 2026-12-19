@@ -115,12 +115,34 @@ func TestSettingsPutOmittedUSBShareKeepsStored(t *testing.T) {
 // 关掉再打开：UUID 保持不变（已导入手机的链接不会因重启开关而失效）。
 func TestSettingsUSBShareReEnableKeepsUUID(t *testing.T) {
 	h := &helper{root: t.TempDir()}
-	putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true}`)
-	first, _ := h.loadSettings()
-	putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":false}`)
-	putSettingsJSON(t, h, `{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true}`)
-	second, _ := h.loadSettings()
-	if second.USBShareUUID != first.USBShareUUID {
+	mustPut := func(body string) {
+		t.Helper()
+		rec := putSettingsJSON(t, h, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s -> %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	mustLoad := func() settings {
+		t.Helper()
+		loaded, err := h.loadSettings()
+		if err != nil {
+			t.Fatalf("loadSettings: %v", err)
+		}
+		return loaded
+	}
+	mustPut(`{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true}`)
+	first := mustLoad()
+	if !first.USBShare || !usbshare.ValidUUID(first.USBShareUUID) {
+		t.Fatalf("initial PUT must enable USB share with a valid UUID: %+v", first)
+	}
+	mustPut(`{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":false}`)
+	disabled := mustLoad()
+	if disabled.USBShare || disabled.USBShareUUID != first.USBShareUUID {
+		t.Fatalf("disabling must keep the UUID: %+v", disabled)
+	}
+	mustPut(`{"mode":"rule","campusCidrs":["edu.cn"],"usbShare":true}`)
+	second := mustLoad()
+	if !second.USBShare || second.USBShareUUID != first.USBShareUUID {
 		t.Fatalf("uuid must stay stable across toggles: %q -> %q", first.USBShareUUID, second.USBShareUUID)
 	}
 }
@@ -184,11 +206,14 @@ func TestApplyUSBShareSetsUpReverseTunnel(t *testing.T) {
 	if result["applied"] != true || result["port"] != usbshare.Port {
 		t.Fatalf("result = %v", result)
 	}
-	if len(calls) != 2 {
-		t.Fatalf("expected devices + reverse calls, got %v", calls)
+	if len(calls) != 3 {
+		t.Fatalf("expected devices + reverse list + reverse calls, got %v", calls)
+	}
+	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse --list" {
+		t.Fatalf("reverse list call = %q", got)
 	}
 	wantReverse := "adb.exe -s 3e6c7564 reverse tcp:17891 tcp:17891"
-	if got := strings.Join(calls[1], " "); got != wantReverse {
+	if got := strings.Join(calls[2], " "); got != wantReverse {
 		t.Fatalf("reverse call = %q, want %q", got, wantReverse)
 	}
 	info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid})
@@ -553,5 +578,73 @@ func TestApplyUSBShareRollsBackWhenClaimCannotBePersisted(t *testing.T) {
 	}
 	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
 		t.Fatalf("failed apply must not be reported as applied: %v", info)
+	}
+}
+
+type failingBodyReader struct{}
+
+func (failingBodyReader) Read([]byte) (int, error) { return 0, errors.New("request body aborted") }
+
+func TestSendUSBShareBodyReadErrorReturnsBadRequest(t *testing.T) {
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		return "", nil
+	})
+	h := usbClashHelper(t, true)
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", failingBodyReader{}))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "读取请求体失败") {
+		t.Fatalf("body must explain read failure: %s", rec.Body.String())
+	}
+	if len(calls) != 0 {
+		t.Fatalf("failed body read must not touch adb: %v", calls)
+	}
+}
+
+func TestSendUSBShareParsesBodyBeforeLifecycleLock(t *testing.T) {
+	stubUSB(t, nil, nil)
+	h := usbClashHelper(t, true)
+	// Hold the lifecycle lock: malformed JSON must still return 400 (body
+	// parsed before TryLock), not 409 (lock checked first).
+	h.mu.Lock()
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", strings.NewReader(`{bad`)))
+	h.mu.Unlock()
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 from body validation before lock: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestApplyUSBShareRefusesForeignReverseMapping(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			return "UsbFfs tcp:17891 tcp:17891\n", nil
+		default:
+			return "", nil
+		}
+	})
+	h := &helper{root: t.TempDir()}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid})
+	if result["applied"] != false || result["reason"] != "failed" {
+		t.Fatalf("existing mapping must block apply: %v", result)
+	}
+	if msg, _ := result["error"].(string); !strings.Contains(msg, "已有 adb reverse 映射") {
+		t.Fatalf("error must explain the port conflict: %v", result["error"])
+	}
+	for _, c := range calls {
+		joined := strings.Join(c, " ")
+		if strings.Contains(joined, "reverse tcp:17891") {
+			t.Fatalf("must not overwrite the existing mapping: %v", calls)
+		}
 	}
 }

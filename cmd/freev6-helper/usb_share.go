@@ -224,6 +224,25 @@ func removeReverseRetry(ctx context.Context, adb, serial string, port int) error
 	return err
 }
 
+// releaseUsbClaim removes a reverse mapping this feature previously recorded
+// for serial+port (left by a crashed helper or an earlier send) before that
+// port is created again. Foreign mappings are never touched: they are not in
+// the claims file and ReverseTo refuses to overwrite them.
+func (h *helper) releaseUsbClaim(ctx context.Context, adb, serial string, port int) {
+	claims, err := h.usbClaims()
+	if err != nil {
+		return
+	}
+	for _, c := range claims {
+		if c.Serial == serial && c.Port == port {
+			if removeErr := removeReverseRetry(ctx, adb, serial, port); removeErr == nil {
+				_ = h.removeUSBClaim(serial, port)
+			}
+			return
+		}
+	}
+}
+
 // selectUSBDevice picks the single authorized device to operate on. With two
 // phones attached adb rejects unqualified reverse/shell commands as ambiguous,
 // and guessing one could target the wrong phone, so ask for a single device.
@@ -273,6 +292,7 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 	if selectErr != nil {
 		return fail("failed", selectErr.Error())
 	}
+	h.releaseUsbClaim(ctx, adb, serial, usbshare.Port)
 	if err := usbshare.Reverse(ctx, adb, usbRunner, serial, usbshare.Port); err != nil {
 		return fail("failed", "adb reverse 失败: "+err.Error())
 	}
@@ -390,21 +410,15 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
-	// Serialize with the session lifecycle (start/stop/shutdown hold h.mu):
-	// a send racing stopProxy could create the 17892 mapping after
-	// clearUSBShare already ran, leaving a stale tunnel behind. Fail fast
-	// instead of blocking a start/stop that may take a long time.
-	if !h.mu.TryLock() {
-		writeJSON(writer, http.StatusConflict, map[string]string{"error": "免流正在启动或停止，请稍后再试"})
-		return
-	}
-	defer h.mu.Unlock()
-	if shutdownStarted() {
-		writeJSON(writer, http.StatusConflict, map[string]string{"error": "程序正在退出，请稍后再试"})
-		return
-	}
+	// Read and validate the bounded body BEFORE taking the lifecycle lock: a
+	// slow sender must not be able to hold h.mu for the server's ReadTimeout.
 	var input usbSendRequest
-	if body, readErr := io.ReadAll(io.LimitReader(request.Body, 1<<10)); readErr == nil && strings.TrimSpace(string(body)) != "" {
+	body, readErr := io.ReadAll(io.LimitReader(request.Body, 1<<10))
+	if readErr != nil {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "读取请求体失败: " + readErr.Error()})
+		return
+	}
+	if strings.TrimSpace(string(body)) != "" {
 		if err := json.Unmarshal(body, &input); err != nil {
 			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 			return
@@ -416,6 +430,19 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 	}
 	if client != "v2rayng" && client != "flclash" {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "不支持的手机客户端: " + input.Client})
+		return
+	}
+	// Serialize with the session lifecycle (start/stop/shutdown hold h.mu):
+	// a send racing stopProxy could create the 17892 mapping after
+	// clearUSBShare already ran, leaving a stale tunnel behind. Fail fast
+	// instead of blocking a start/stop that may take a long time.
+	if !h.mu.TryLock() {
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "免流正在启动或停止，请稍后再试"})
+		return
+	}
+	defer h.mu.Unlock()
+	if shutdownStarted() {
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "程序正在退出，请稍后再试"})
 		return
 	}
 	stored, err := h.loadSettings()
@@ -464,6 +491,7 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 		}
 		writeJSON(writer, http.StatusOK, map[string]any{"sent": true, "client": client})
 	case "flclash":
+		h.releaseUsbClaim(ctx, adb, serial, usbshare.ProfilePort)
 		if err := usbshare.ReverseTo(ctx, adb, usbRunner, serial, usbshare.ProfilePort, helperAPIPort()); err != nil {
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "建立配置订阅端口失败: " + err.Error()})
 			return

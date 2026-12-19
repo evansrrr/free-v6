@@ -75,7 +75,7 @@ func TestResolveADBRejectsNonADBExecutable(t *testing.T) {
 	if err := os.WriteFile(fakeADB, []byte("MZ fake adb"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := verifyADBPath(fakeADB); err == nil {
+	if _, _, err := verifyADBPath(fakeADB); err == nil {
 		t.Fatal("unsigned fake adb.exe must fail verification")
 	}
 }
@@ -190,5 +190,44 @@ func TestSendImportUsesV2rayNGShareIntent(t *testing.T) {
 	}
 	if err := SendImport(context.Background(), "adb", failing, "3e6c7564", link); err == nil {
 		t.Fatal("error output from am start must be surfaced")
+	}
+}
+
+func TestReverseToRefusesExistingPhonePortMapping(t *testing.T) {
+	var calls [][]string
+	runner := func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 3 && args[3] == "--list" {
+			return "UsbFfs tcp:17892 tcp:17892\n", nil
+		}
+		return "", nil
+	}
+	err := ReverseTo(context.Background(), "adb", runner, "3e6c7564", ProfilePort, 19999)
+	if err == nil || !strings.Contains(err.Error(), "已有 adb reverse 映射") {
+		t.Fatalf("existing phone port must block reverse, got %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("must not create reverse after conflict, calls = %v", calls)
+	}
+}
+
+func TestReverseToCreatesWhenListedPortsDiffer(t *testing.T) {
+	var calls [][]string
+	runner := func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) > 3 && args[3] == "--list" {
+			return "UsbFfs tcp:9999 tcp:9999\n", nil
+		}
+		return "", nil
+	}
+	if err := ReverseTo(context.Background(), "adb", runner, "3e6c7564", ProfilePort, 19999); err != nil {
+		t.Fatalf("ReverseTo: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected list + create calls, got %v", calls)
+	}
+	wantCreate := "adb -s 3e6c7564 reverse tcp:17892 tcp:19999"
+	if got := strings.Join(calls[1], " "); got != wantCreate {
+		t.Fatalf("create call = %q, want %q", got, wantCreate)
 	}
 }

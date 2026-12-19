@@ -102,16 +102,19 @@ func TestSendUSBShareFlClashDeepLink(t *testing.T) {
 	if body["profileUrl"] != usbshare.ProfileURL(clashTestUUID) {
 		t.Fatalf("profileUrl = %v, want %s", body["profileUrl"], usbshare.ProfileURL(clashTestUUID))
 	}
-	if len(calls) != 3 {
-		t.Fatalf("expected devices + reverse + am start, got %v", calls)
+	if len(calls) != 4 {
+		t.Fatalf("expected devices + reverse list + reverse + am start, got %v", calls)
 	}
-	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse tcp:17892 tcp:19999" {
+	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse --list" {
+		t.Fatalf("reverse list call = %q", got)
+	}
+	if got := strings.Join(calls[2], " "); got != "adb.exe -s 3e6c7564 reverse tcp:17892 tcp:19999" {
 		t.Fatalf("reverse call = %q", got)
 	}
-	if got := strings.Join(calls[2], " "); !strings.Contains(got, "-s 3e6c7564 shell") {
+	if got := strings.Join(calls[3], " "); !strings.Contains(got, "-s 3e6c7564 shell") {
 		t.Fatalf("deep link must target the selected device: %q", got)
 	}
-	joined := strings.Join(calls[2], " ")
+	joined := strings.Join(calls[3], " ")
 	if !strings.Contains(joined, "clash://install-config?url=") || !strings.Contains(joined, "-p com.follow.clash") {
 		t.Fatalf("am start call = %q", joined)
 	}
