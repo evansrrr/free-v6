@@ -116,7 +116,7 @@ func TestReverseBuildsPortMappingForSelectedDevice(t *testing.T) {
 	if err := Reverse(context.Background(), "adb.exe", runner, "3e6c7564", Port); err != nil {
 		t.Fatalf("Reverse: %v", err)
 	}
-	want := []string{"adb.exe", "-s", "3e6c7564", "reverse", "tcp:17891", "tcp:17891"}
+	want := []string{"adb.exe", "-s", "3e6c7564", "reverse", "--no-rebind", "tcp:17891", "tcp:17891"}
 	if !reflect.DeepEqual(gotArgs, want) {
 		t.Fatalf("args = %v, want %v", gotArgs, want)
 	}
@@ -198,7 +198,7 @@ func TestReverseToRefusesExistingPhonePortMapping(t *testing.T) {
 	runner := func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
 		if len(args) > 3 && args[3] == "--list" {
-			return "UsbFfs tcp:17892 tcp:17892\n", nil
+			return "tcp:17892 tcp:17892\n", nil
 		}
 		return "", nil
 	}
@@ -226,8 +226,50 @@ func TestReverseToCreatesWhenListedPortsDiffer(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("expected list + create calls, got %v", calls)
 	}
-	wantCreate := "adb -s 3e6c7564 reverse tcp:17892 tcp:19999"
+	wantCreate := "adb -s 3e6c7564 reverse --no-rebind tcp:17892 tcp:19999"
 	if got := strings.Join(calls[1], " "); got != wantCreate {
 		t.Fatalf("create call = %q, want %q", got, wantCreate)
+	}
+}
+
+func TestParseReverseListKeepsNonTCPDestination(t *testing.T) {
+	out := "tcp:17891 localfilesystem:/tmp/foreign.sock\ntcp:17892 tcp:19999\nlocalabstract:foo localabstract:bar\n"
+	mappings := parseReverseList(out)
+	if len(mappings) != 2 {
+		t.Fatalf("mappings = %+v, want 2 (localabstract line occupies no TCP port)", mappings)
+	}
+	if mappings[0].PhonePort != 17891 || mappings[0].DestIsTCP {
+		t.Fatalf("non-TCP destination must keep the phone port without a PcPort: %+v", mappings[0])
+	}
+	if mappings[1].PhonePort != 17892 || !mappings[1].DestIsTCP || mappings[1].PcPort != 19999 {
+		t.Fatalf("TCP destination must be recorded: %+v", mappings[1])
+	}
+}
+
+func TestReverseToRefusesNonTCPDestinationConflict(t *testing.T) {
+	runner := func(_ context.Context, name string, args ...string) (string, error) {
+		if len(args) > 3 && args[3] == "--list" {
+			return "tcp:17892 localfilesystem:/tmp/foreign.sock\n", nil
+		}
+		return "", nil
+	}
+	err := ReverseTo(context.Background(), "adb", runner, "3e6c7564", ProfilePort, 19999)
+	if err == nil || !strings.Contains(err.Error(), "非 TCP 目的地") {
+		t.Fatalf("occupied phone port with non-TCP destination must block reverse, got %v", err)
+	}
+}
+
+func TestRedactMasksVlessUserAndProfileKey(t *testing.T) {
+	in := "adb.exe shell am start --es android.intent.extra.TEXT 'vless://8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f@127.0.0.1:17891?encryption=none' " +
+		"-d 'clash://install-config?url=http%3A%2F%2F127.0.0.1%3A17892%2Fapi%2Fv1%2Fusb-share%2Fclash.yaml%3Fkey%3D8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f'"
+	out := Redact(in)
+	if strings.Contains(out, "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f@") {
+		t.Fatalf("vless userinfo must be masked: %s", out)
+	}
+	if strings.Contains(out, "key%3D8f9c2f4e") || strings.Contains(out, "key=8f9c2f4e") {
+		t.Fatalf("profile key must be masked: %s", out)
+	}
+	if !strings.Contains(out, "vless://***@") {
+		t.Fatalf("masked prefix missing: %s", out)
 	}
 }

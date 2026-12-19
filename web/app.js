@@ -1293,6 +1293,15 @@ function setMode(mode, persist = true, silent = false) {
 // 权限（数百 ms），这种慢响应携带的还是写入前的旧值——若照单全收，刚拨好
 // 的开关会被旧值拨回去，表现就是「自动运行免流按钮不显示状态切换」。
 let settingsWriteGen = 0;
+// 写入未落定（已 gen++ 但 PUT 还没成功/失败返回）时，任何 /status 快照都
+// 不回灌设置字段：慢响应携带的可能是写入开始前的旧值，照单全收会把刚拨好
+// 的开关拨回去。
+let settingsWritePending = 0;
+// USB 共享两个字段的"最后确认值"（= 最近一次成功 PUT 时发送的值，或最近
+// 一次轮询从服务器确认的值）。保存失败回滚必须回到确认值，而不是 optimistic
+// 期间被中间编辑覆盖的 state 快照。
+let usbShareConfirmed = null;
+let adbPathConfirmed = null;
 
 function persistSettings() {
   // 失败统一走这里：日志 + 红叉 toast + 隔一个宏任务才返回 false。
@@ -1306,9 +1315,20 @@ function persistSettings() {
   };
   if (!state.helperOnline) return fail('helper 未连接，设置未保存');
   settingsWriteGen += 1;
+  settingsWritePending += 1;
+  // PUT 发送的是整份 state，成功后服务器上的 USB 两个字段就等于此刻快照。
+  const snapshotUsbShare = state.usbShare;
+  const snapshotAdbPath = state.adbPath;
   return api('/settings', { method: 'PUT', body: JSON.stringify({ mode: state.mode, campusCidrs: state.cidrs, devMode: state.devMode, autoStart: state.autoStart, silentStart: state.silentStart, autoRunProxy: state.autoRunProxy, hotkeyEnabled: state.hotkeyEnabled, hotspotShare: state.hotspotShare, usbShare: state.usbShare, adbPath: state.adbPath, chainEnabled: state.chain.enabled, cloudEnabled: state.cloud.enabled }) })
-    .then(() => { settingsWriteGen += 1; addLog('设置已保存'); return true; })
-    .catch((e) => { settingsWriteGen += 1; return fail(`保存设置失败: ${e.message}`); });
+    .then(() => {
+      settingsWriteGen += 1;
+      usbShareConfirmed = snapshotUsbShare;
+      adbPathConfirmed = snapshotAdbPath;
+      addLog('设置已保存');
+      return true;
+    })
+    .catch((e) => { settingsWriteGen += 1; return fail(`保存设置失败: ${e.message}`); })
+    .finally(() => { settingsWritePending -= 1; });
 }
 
 /* ── Settings save feedback (toast) ─────────────────────────── */
@@ -2037,7 +2057,7 @@ async function refreshBackendState() {
     state.helperOnline = true;
     // helper 刚就绪：公告还没查过的话补查一次（不阻塞后续状态同步）
     ensureNoticeChecked();
-    if (genAtStart === settingsWriteGen) {
+    if (genAtStart === settingsWriteGen && settingsWritePending === 0) {
       state.mode = status.settings?.mode || state.mode;
       state.cidrs = status.settings?.campusCidrs || state.cidrs;
       if (typeof status.settings?.devMode === 'boolean') state.devMode = status.settings.devMode;
@@ -2047,6 +2067,9 @@ async function refreshBackendState() {
       if (typeof status.settings?.hotkeyEnabled === 'boolean') state.hotkeyEnabled = status.settings.hotkeyEnabled;
       if (typeof status.settings?.usbShare === 'boolean') state.usbShare = status.settings.usbShare;
       if (typeof status.settings?.adbPath === 'string') state.adbPath = status.settings.adbPath;
+      // 这份快照落定且没有写入在途：它就是最新的服务器确认值。
+      usbShareConfirmed = state.usbShare;
+      adbPathConfirmed = state.adbPath;
     }
     state.usbInfo = status.usbShare || null;
 
@@ -2303,7 +2326,7 @@ async function pollStatus() {
     // Not a user setting: the controller secret must follow the helper even
     // while a settings write is in flight, otherwise 9090 calls 401.
     if (typeof status.controllerSecret === 'string') state.controllerSecret = status.controllerSecret;
-    if (genAtStart === settingsWriteGen) {
+    if (genAtStart === settingsWriteGen && settingsWritePending === 0) {
       state.mode = status.settings?.mode || state.mode;
       // campusCidrs used to be synced only by refreshBackendState.
       if (Array.isArray(status.settings?.campusCidrs)) state.cidrs = status.settings.campusCidrs;
@@ -2328,6 +2351,8 @@ async function pollStatus() {
         state.adbPath = nextAdbPath;
         updateSettingsUI();
       }
+      usbShareConfirmed = state.usbShare;
+      adbPathConfirmed = state.adbPath;
     }
     // USB 共享隧道运行态每轮都同步（不影响设置写入代数）。
     state.usbInfo = status.usbShare || null;
@@ -3199,6 +3224,7 @@ function maskUrl(value) {
 // well-known credential parameters without hiding the rest of the message.
 function redactSecrets(text) {
   return String(text ?? '')
+    .replace(/vless:\/\/[^@\/\s]+@/g, 'vless://***@')
     .replace(/([?&](?:token|key|sub|auth|password|signature)=)[^&\s"']+/gi, '$1***');
 }
 
@@ -3586,7 +3612,7 @@ function wireSettingsEvents() {
   // 下次启动生效；保存失败拨回开关。
   $('#usbShareSwitch')?.addEventListener('change', async (e) => {
     const next = e.target.selected;
-    const previous = state.usbShare;
+    const previous = usbShareConfirmed !== null ? usbShareConfirmed : state.usbShare;
     if (next === previous) return;
     state.usbShare = next;
     const saved = await persistSettings();
@@ -3606,7 +3632,7 @@ function wireSettingsEvents() {
       showToast('adb 路径未变化');
       return;
     }
-    const previous = state.adbPath;
+    const previous = adbPathConfirmed !== null ? adbPathConfirmed : state.adbPath;
     state.adbPath = next;
     const saved = await persistSettings();
     if (!saved) {
@@ -3625,7 +3651,7 @@ function wireSettingsEvents() {
       await navigator.clipboard.writeText(link);
       showToast('VLESS 链接已复制');
     } catch (_) {
-      addLog('复制失败，请手动选择链接文本复制：' + link, true);
+      addLog('复制失败，请直接在设置页选中链接文本手动复制（链接不在日志中显示）', true);
       return;
     }
     addLog('已复制 USB 共享 VLESS 链接，在手机 v2rayNG 中从剪贴板导入即可');

@@ -75,12 +75,19 @@ func TestUSBClashProfileRejectsBadKeyOrDisabled(t *testing.T) {
 func TestSendUSBShareFlClashDeepLink(t *testing.T) {
 	t.Setenv("FREEV6_API_PORT", "19999")
 	var calls [][]string
+	live := ""
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
 		switch {
 		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
-		case len(args) > 3 && args[0] == "-s" && args[2] == "reverse":
+		case len(args) > 3 && args[3] == "--list":
+			return live, nil
+		case len(args) > 3 && args[3] == "--no-rebind":
+			live = "tcp:17892 tcp:19999\n"
+			return "", nil
+		case len(args) > 3 && args[3] == "--remove":
+			live = ""
 			return "", nil
 		default:
 			return "Starting: Intent { act=android.intent.action.VIEW }\n", nil
@@ -108,7 +115,7 @@ func TestSendUSBShareFlClashDeepLink(t *testing.T) {
 	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse --list" {
 		t.Fatalf("reverse list call = %q", got)
 	}
-	if got := strings.Join(calls[2], " "); got != "adb.exe -s 3e6c7564 reverse tcp:17892 tcp:19999" {
+	if got := strings.Join(calls[2], " "); got != "adb.exe -s 3e6c7564 reverse --no-rebind tcp:17892 tcp:19999" {
 		t.Fatalf("reverse call = %q", got)
 	}
 	if got := strings.Join(calls[3], " "); !strings.Contains(got, "-s 3e6c7564 shell") {
@@ -224,12 +231,27 @@ func TestClearUSBShareWithoutTrackedMappingsTouchesNoDevice(t *testing.T) {
 func TestClearUSBShareCleansProfileReverseWithoutAppliedTunnel(t *testing.T) {
 	t.Setenv("FREEV6_API_PORT", "19999")
 	var calls [][]string
+	live := ""
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
 		switch {
 		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
-		case len(args) > 3 && args[0] == "-s" && args[2] == "reverse":
+		case len(args) > 3 && args[3] == "--list":
+			return live, nil
+		case len(args) > 3 && args[3] == "--no-rebind":
+			if strings.Contains(strings.Join(args, " "), "tcp:17891") {
+				live += "tcp:17891 tcp:17891\n"
+			} else {
+				live += "tcp:17892 tcp:19999\n"
+			}
+			return "", nil
+		case len(args) > 3 && args[3] == "--remove":
+			if strings.Contains(strings.Join(args, " "), "tcp:17891") {
+				live = strings.Replace(live, "tcp:17891 tcp:17891\n", "", 1)
+			} else {
+				live = strings.Replace(live, "tcp:17892 tcp:19999\n", "", 1)
+			}
 			return "", nil
 		default:
 			return "Starting: Intent { act=android.intent.action.VIEW }\n", nil
@@ -291,10 +313,28 @@ func TestSendUSBShareRejectsWhileLifecycleBusy(t *testing.T) {
 func TestProfileReverseSurvivesApplyAndCleansBothPorts(t *testing.T) {
 	t.Setenv("FREEV6_API_PORT", "19999")
 	var calls [][]string
+	live := ""
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
-		if len(args) > 0 && args[0] == "devices" {
+		switch {
+		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			return live, nil
+		case len(args) > 3 && args[3] == "--no-rebind":
+			if strings.Contains(strings.Join(args, " "), "tcp:17891") {
+				live += "tcp:17891 tcp:17891\n"
+			} else {
+				live += "tcp:17892 tcp:19999\n"
+			}
+			return "", nil
+		case len(args) > 3 && args[3] == "--remove":
+			if strings.Contains(strings.Join(args, " "), "tcp:17891") {
+				live = strings.Replace(live, "tcp:17891 tcp:17891\n", "", 1)
+			} else {
+				live = strings.Replace(live, "tcp:17892 tcp:19999\n", "", 1)
+			}
+			return "", nil
 		}
 		return "", nil
 	})
@@ -398,15 +438,11 @@ func TestSendUSBShareFlClashRollsBackWhenClaimCannotBePersisted(t *testing.T) {
 	for _, c := range calls {
 		joined += strings.Join(c, " ") + "\n"
 	}
-	for _, want := range []string{
-		"reverse tcp:17892 tcp:19999",
-		"reverse --remove tcp:17892",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("expected %q in calls, got:\n%s", want, joined)
+	// Pending-claim order: persistence is attempted before adb reverse, so a
+	// failure must leave no mapping and no rollback round-trip behind.
+	for _, banned := range []string{"reverse --no-rebind", "reverse --remove", "am start"} {
+		if strings.Contains(joined, banned) {
+			t.Fatalf("no reverse/deep-link call may happen when the claim cannot be persisted, got:\n%s", joined)
 		}
-	}
-	if strings.Contains(joined, "am start") {
-		t.Fatalf("FlClash must not be opened when ownership cannot be persisted:\n%s", joined)
 	}
 }

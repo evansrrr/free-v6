@@ -693,6 +693,20 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 			// 合法 UUID 统一去除首尾空白，避免带换行的值写进 YAML / 配置对比。
 			if usbshare.ValidUUID(current.USBShareUUID) {
 				current.USBShareUUID = strings.TrimSpace(current.USBShareUUID)
+				// 运行中的内核只接受启动时渲染进 YAML 的旧 UUID；此时替换凭据
+				// 会让 /status、v2rayNG 链接和 FlClash profile 下发新 UUID 而
+				// 手机怎么都连不上，直到下次重启内核。启动/停止进行中同样拒绝。
+				oldUUID := strings.TrimSpace(s.USBShareUUID)
+				if usbshare.ValidUUID(oldUUID) && oldUUID != current.USBShareUUID {
+					if !h.mu.TryLock() {
+						return errUSBShareUUIDBusy
+					}
+					_, running, _ := mihomo.Status(filepath.Join(h.root, "state", "mihomo.pid"))
+					h.mu.Unlock()
+					if running {
+						return errUSBShareUUIDRunning
+					}
+				}
 			} else if current.USBShare {
 				if generated, genErr := usbshare.NewUUID(); genErr == nil {
 					current.USBShareUUID = generated
@@ -701,6 +715,12 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 			*s = current
 			return nil
 		}); err != nil {
+			// 运行中更换 USB 共享凭据会让下发的凭据与内核接受的不一致：409，
+			// 不回滚任何东西（本次事务没有写入）。
+			if errors.Is(err, errUSBShareUUIDBusy) || errors.Is(err, errUSBShareUUIDRunning) {
+				writeJSON(writer, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
 			// Side effect landed but the file did not: undo the task/registry
 			// change so the two stores cannot disagree.
 			if autoStartFlipped {
@@ -718,6 +738,14 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的请求方法"})
 	}
 }
+
+// errUSBShareUUIDBusy / errUSBShareUUIDRunning：运行中的免流（或进行中的
+// 启动/停止）不接受更换 USB 共享凭据——内核只认启动时渲染的旧 UUID，此刻
+// 替换会让下发的凭据与内核接受的不一致，直到下次重启才恢复一致。
+var (
+	errUSBShareUUIDBusy    = errors.New("免流正在启动或停止，请稍后再修改 USB 共享凭据")
+	errUSBShareUUIDRunning = errors.New("免流运行中不能更换 USB 共享凭据：内核仍接受启动时的凭据，请先停止免流")
+)
 
 // describeDNSChanges 把自动修复的改动排成一行日志：WiFi (ipv4/ipv6), Ethernet (ipv4)。
 func describeDNSChanges(changes []network.DNSResetChange) string {

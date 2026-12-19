@@ -62,7 +62,7 @@ func TestReverseToMapsDistinctPorts(t *testing.T) {
 	if err := ReverseTo(context.Background(), "adb.exe", runner, "3e6c7564", ProfilePort, 19999); err != nil {
 		t.Fatalf("ReverseTo: %v", err)
 	}
-	want := []string{"adb.exe", "-s", "3e6c7564", "reverse", "tcp:17892", "tcp:19999"}
+	want := []string{"adb.exe", "-s", "3e6c7564", "reverse", "--no-rebind", "tcp:17892", "tcp:19999"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("args = %v, want %v", got, want)
 	}

@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/yourname/freev6/internal/fsutil"
 	"github.com/yourname/freev6/internal/usbshare"
 )
 
@@ -194,12 +196,19 @@ func TestApplyUSBShareNoDeviceIsNonBlocking(t *testing.T) {
 func TestApplyUSBShareSetsUpReverseTunnel(t *testing.T) {
 	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
 	var calls [][]string
+	live := ""
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
-		if len(args) > 0 && args[0] == "devices" {
+		switch {
+		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			return live, nil
+		case len(args) > 3 && args[3] == "--no-rebind":
+			live = "tcp:17891 tcp:17891\n"
+			return "", nil
 		}
-		return "17891\n", nil
+		return "", nil
 	})
 	h := &helper{root: t.TempDir()}
 	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid})
@@ -212,7 +221,7 @@ func TestApplyUSBShareSetsUpReverseTunnel(t *testing.T) {
 	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse --list" {
 		t.Fatalf("reverse list call = %q", got)
 	}
-	wantReverse := "adb.exe -s 3e6c7564 reverse tcp:17891 tcp:17891"
+	wantReverse := "adb.exe -s 3e6c7564 reverse --no-rebind tcp:17891 tcp:17891"
 	if got := strings.Join(calls[2], " "); got != wantReverse {
 		t.Fatalf("reverse call = %q, want %q", got, wantReverse)
 	}
@@ -237,16 +246,22 @@ func TestApplyUSBShareResolveFailure(t *testing.T) {
 func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
 	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
 	var calls [][]string
+	live := ""
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
 		switch {
 		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
-		case len(args) > 3 && args[3] == "--remove":
+		case len(args) > 3 && args[3] == "--list":
+			return live, nil
+		case len(args) > 3 && args[3] == "--no-rebind":
+			live = "tcp:17891 tcp:17891\n"
 			return "", nil
-		default:
+		case len(args) > 3 && args[3] == "--remove":
+			live = ""
 			return "", nil
 		}
+		return "", nil
 	})
 	h := &helper{root: t.TempDir()}
 	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: uuid}); err != nil {
@@ -257,13 +272,13 @@ func TestClearUSBShareRemovesReverseMapping(t *testing.T) {
 	}
 	calls = nil
 	h.clearUSBShare()
-	if len(calls) != 1 {
-		t.Fatalf("expected only the owned 17891 mapping on the selected device to be removed, got %v", calls)
+	if len(calls) != 2 || strings.Join(calls[0], " ") != "adb.exe -s 3e6c7564 reverse --list" {
+		t.Fatalf("cleanup must verify the live mapping first, got %v", calls)
 	}
-	if got := strings.Join(calls[0], " "); got != "adb.exe -s 3e6c7564 reverse --remove tcp:17891" {
+	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse --remove tcp:17891" {
 		t.Fatalf("remove call = %q", got)
 	}
-	if strings.Contains(strings.Join(calls[0], " "), "otherphone") {
+	if strings.Contains(strings.Join(calls[1], " "), "otherphone") {
 		t.Fatalf("cleanup must not touch another device: %v", calls)
 	}
 	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
@@ -430,10 +445,20 @@ func TestUSBClaimsPersistAcrossHelperRestarts(t *testing.T) {
 	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
 	dir := t.TempDir()
 	var calls [][]string
+	live := ""
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, append([]string{name}, args...))
-		if len(args) > 0 && args[0] == "devices" {
+		switch {
+		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			return live, nil
+		case len(args) > 3 && args[3] == "--no-rebind":
+			live = "tcp:17891 tcp:17891\n"
+			return "", nil
+		case len(args) > 3 && args[3] == "--remove":
+			live = ""
+			return "", nil
 		}
 		return "", nil
 	})
@@ -449,15 +474,18 @@ func TestUSBClaimsPersistAcrossHelperRestarts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ownership claim must be persisted after apply: %v", err)
 	}
-	if !strings.Contains(string(raw), `"3e6c7564"`) || !strings.Contains(string(raw), "17891") {
+	if !strings.Contains(string(raw), `"3e6c7564"`) || !strings.Contains(string(raw), "17891") || !strings.Contains(string(raw), `"dest": 17891`) {
 		t.Fatalf("claims file content = %s", raw)
 	}
 	// Simulate a restarted helper: same root, no in-memory state at all.
 	h2 := &helper{root: dir}
 	calls = nil
 	h2.clearUSBShare()
-	if len(calls) != 1 || strings.Join(calls[0], " ") != "adb.exe -s 3e6c7564 reverse --remove tcp:17891" {
-		t.Fatalf("restarted helper must clean the persisted claim, got %v", calls)
+	if len(calls) != 2 {
+		t.Fatalf("restarted helper must verify then clean the persisted claim, got %v", calls)
+	}
+	if got := strings.Join(calls[1], " "); got != "adb.exe -s 3e6c7564 reverse --remove tcp:17891" {
+		t.Fatalf("remove call = %q", got)
 	}
 	if _, err := os.Stat(claimsPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("claims file must be removed after successful cleanup, err=%v", err)
@@ -467,11 +495,20 @@ func TestUSBClaimsPersistAcrossHelperRestarts(t *testing.T) {
 func TestUSBClaimsRetainedWhenRemovalFails(t *testing.T) {
 	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
 	var removeCalls int
+	live := ""
 	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
 		switch {
 		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			return live, nil
+		case len(args) > 3 && args[3] == "--no-rebind":
+			live = "tcp:17891 tcp:17891\n"
+			return "", nil
 		case len(args) > 3 && args[3] == "--remove":
+			if removeCalls > 2 {
+				live = ""
+			}
 			removeCalls++
 			if removeCalls <= 2 {
 				return "error: device offline\n", errors.New("exit status 1")
@@ -568,12 +605,11 @@ func TestApplyUSBShareRollsBackWhenClaimCannotBePersisted(t *testing.T) {
 	for _, c := range calls {
 		joined += strings.Join(c, " ") + "\n"
 	}
-	for _, want := range []string{
-		"reverse tcp:17891 tcp:17891",
-		"reverse --remove tcp:17891",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("expected %q in calls, got:\n%s", want, joined)
+	// Pending-claim order: persistence is attempted before adb reverse, so a
+	// failure must leave no mapping and no rollback round-trip behind.
+	for _, banned := range []string{"reverse --no-rebind", "reverse --remove"} {
+		if strings.Contains(joined, banned) {
+			t.Fatalf("no reverse call may happen when the claim cannot be persisted, got:\n%s", joined)
 		}
 	}
 	if info := h.usbShareInfo(settings{USBShare: true, USBShareUUID: uuid}); info["applied"] != false {
@@ -628,7 +664,7 @@ func TestApplyUSBShareRefusesForeignReverseMapping(t *testing.T) {
 		case len(args) > 0 && args[0] == "devices":
 			return "List of devices attached\n3e6c7564\tdevice\n", nil
 		case len(args) > 3 && args[3] == "--list":
-			return "UsbFfs tcp:17891 tcp:17891\n", nil
+			return "tcp:17891 tcp:17891\n", nil
 		default:
 			return "", nil
 		}
@@ -645,6 +681,174 @@ func TestApplyUSBShareRefusesForeignReverseMapping(t *testing.T) {
 		joined := strings.Join(c, " ")
 		if strings.Contains(joined, "reverse tcp:17891") {
 			t.Fatalf("must not overwrite the existing mapping: %v", calls)
+		}
+	}
+}
+
+func TestClearUSBShareDropsStaleClaimWithoutRemoving(t *testing.T) {
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			// The phone port now forwards somewhere else: a foreign mapping.
+			return "tcp:17891 tcp:54321\n", nil
+		case len(args) > 3 && args[3] == "--remove":
+			t.Fatal("a mapping with a different destination must never be removed")
+		}
+		return "", nil
+	})
+	h := &helper{root: t.TempDir()}
+	if err := os.MkdirAll(filepath.Join(h.root, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claimsPath := h.usbClaimsPath()
+	claim := []usbClaim{{Serial: "3e6c7564", Port: usbshare.Port, Dest: usbshare.Port}}
+	data, err := json.MarshalIndent(claim, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fsutil.WriteFileAtomic(claimsPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.clearUSBShare()
+	for _, c := range calls {
+		if strings.Contains(strings.Join(c, " "), "--remove") {
+			t.Fatalf("stale claim must not trigger a removal: %v", calls)
+		}
+	}
+	if _, err := os.Stat(claimsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale claim must be dropped: err=%v", err)
+	}
+}
+
+func TestClearUSBShareLeavesLegacyClaimMappingUntouched(t *testing.T) {
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			return "tcp:17891 tcp:17891\n", nil
+		case len(args) > 3 && args[3] == "--remove":
+			t.Fatal("a legacy claim without a recorded destination must never remove a mapping")
+		}
+		return "", nil
+	})
+	h := &helper{root: t.TempDir()}
+	if err := os.MkdirAll(filepath.Join(h.root, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claimsPath := h.usbClaimsPath()
+	legacy := []usbClaim{{Serial: "3e6c7564", Port: usbshare.Port}}
+	data, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fsutil.WriteFileAtomic(claimsPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.clearUSBShare()
+	for _, c := range calls {
+		if strings.Contains(strings.Join(c, " "), "--remove") {
+			t.Fatalf("legacy claim must not trigger a removal: %v", calls)
+		}
+	}
+	if _, err := os.Stat(claimsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy claim must be dropped: err=%v", err)
+	}
+}
+
+func TestSettingsPUTRejectsUSBUUIDSwapWhileCoreRunning(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	const swapped = "a75c5575-00bd-452c-9fa6-590f149cb1c5"
+	h := &helper{root: t.TempDir()}
+	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	// Point the pid file at this very process: mihomo.Status then reports the
+	// core as running.
+	if err := os.MkdirAll(filepath.Join(h.root, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.root, "state", "mihomo.pid"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"usbShareUuid":"` + swapped + `"}`
+	rec := httptest.NewRecorder()
+	h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 while the core runs: %s", rec.Code, rec.Body.String())
+	}
+	stored, err := h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.USBShareUUID != uuid {
+		t.Fatalf("UUID must stay untouched on rejection, got %q", stored.USBShareUUID)
+	}
+	// Without a live core the same swap is accepted.
+	if err := os.Remove(filepath.Join(h.root, "state", "mihomo.pid")); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 without a running core: %s", rec.Code, rec.Body.String())
+	}
+	stored, err = h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.USBShareUUID != swapped {
+		t.Fatalf("UUID swap must land without a running core, got %q", stored.USBShareUUID)
+	}
+}
+
+func TestSettingsPUTRejectsUSBUUIDSwapWhileLifecycleBusy(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	h := &helper{root: t.TempDir()}
+	if err := h.saveSettings(settings{Mode: "rule", CampusCIDRs: []string{"edu.cn"}, USBShare: true, USBShareUUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock() // simulate an in-flight start/stop
+	rec := httptest.NewRecorder()
+	h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"usbShareUuid":"a75c5575-00bd-452c-9fa6-590f149cb1c5"}`)))
+	h.mu.Unlock()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 while lifecycle is busy: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestApplyUSBShareReverseFailureRemovesPendingClaim(t *testing.T) {
+	const uuid = "8f9c2f4e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"
+	var calls [][]string
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			// A foreign mapping holds the phone port.
+			return "tcp:17891 tcp:54321\n", nil
+		}
+		return "", nil
+	})
+	h := &helper{root: t.TempDir()}
+	result := h.applyUSBShare(settings{USBShare: true, USBShareUUID: uuid})
+	if result["applied"] != false {
+		t.Fatalf("foreign mapping must block apply: %v", result)
+	}
+	claimsPath := h.usbClaimsPath()
+	if _, err := os.Stat(claimsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pending claim must be removed when reverse fails: err=%v", err)
+	}
+	for _, c := range calls {
+		if strings.Contains(strings.Join(c, " "), "--remove") {
+			t.Fatalf("a foreign mapping must never be removed: %v", calls)
 		}
 	}
 }

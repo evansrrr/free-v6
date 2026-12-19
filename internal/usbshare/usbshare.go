@@ -108,6 +108,25 @@ func Link(uuid string) string {
 // It returns the combined output (stdout+stderr) and an error on non-zero exit.
 type Runner func(ctx context.Context, name string, args ...string) (string, error)
 
+// Credentials appear inside adb arguments (v2rayNG import links, FlClash
+// profile deep links). Combined adb output and the error text we build from
+// it can echo them back, so every string that may carry arguments or raw adb
+// output passes through Redact before it reaches logs or HTTP responses.
+var (
+	redactVlessUser     = regexp.MustCompile(`vless://[^@/\s]+@`)
+	redactProfileKey    = regexp.MustCompile(`([?&]key=)[0-9a-fA-F-]{8,}`)
+	redactProfileKeyEnc = regexp.MustCompile(`((?:[?&]|%3F)key(?:=|%3D|%3d))[0-9a-fA-F-]{8,}`)
+)
+
+// Redact masks the VLESS userinfo UUID and the FlClash profile key in free
+// text (adb output, error messages). The key is masked both raw (key=…) and
+// URL-encoded (key%3D… as it appears inside install-config deep links).
+func Redact(s string) string {
+	s = redactVlessUser.ReplaceAllString(s, "vless://***@")
+	s = redactProfileKey.ReplaceAllString(s, "${1}***")
+	return redactProfileKeyEnc.ReplaceAllString(s, "${1}***")
+}
+
 // isADBExecutable reports whether path names an adb binary. The helper runs
 // elevated and takes the configured path from settings.json, so only adb /
 // adb.exe may be executed (no arbitrary local binary).
@@ -157,11 +176,14 @@ func Run(ctx context.Context, name string, args ...string) (string, error) {
 	out, err := cmd.CombinedOutput()
 	text := string(out)
 	if err != nil {
-		message := strings.TrimSpace(text)
+		// args/output can carry the vless link or the profile key; never echo
+		// them into the error that callers surface in logs and HTTP bodies.
+		message := Redact(strings.TrimSpace(text))
+		redactedArgs := Redact(strings.Join(args, " "))
 		if message != "" {
-			return text, fmt.Errorf("%s %s: %w: %s", filepath.Base(name), strings.Join(args, " "), err, message)
+			return text, fmt.Errorf("%s %s: %w: %s", filepath.Base(name), redactedArgs, err, message)
 		}
-		return text, fmt.Errorf("%s %s: %w", filepath.Base(name), strings.Join(args, " "), err)
+		return text, fmt.Errorf("%s %s: %w", filepath.Base(name), redactedArgs, err)
 	}
 	return text, nil
 }
@@ -235,10 +257,25 @@ func Reverse(ctx context.Context, adb string, run Runner, serial string, port in
 }
 
 // ReverseMapping is one phone-side reverse port mapping reported by
-// `adb reverse --list`.
+// `adb reverse --list`. DestIsTCP is false when the destination is not a
+// tcp: endpoint (e.g. localfilesystem:); PcPort is only meaningful then, but
+// the occupied phone port still blocks creation of our own mapping.
 type ReverseMapping struct {
 	PhonePort int
 	PcPort    int
+	DestIsTCP bool
+}
+
+// parseTCPEndpoint parses a `tcp:<port>` adb endpoint.
+func parseTCPEndpoint(s string) (int, bool) {
+	if !strings.HasPrefix(s, "tcp:") {
+		return 0, false
+	}
+	port, err := strconv.Atoi(strings.TrimPrefix(s, "tcp:"))
+	if err != nil || port <= 0 {
+		return 0, false
+	}
+	return port, true
 }
 
 // ReverseMappings lists the phone's existing reverse mappings for serial.
@@ -250,21 +287,29 @@ func ReverseMappings(ctx context.Context, adb string, run Runner, serial string)
 	return parseReverseList(out), nil
 }
 
+// parseReverseList parses `adb reverse --list` output. Each line is
+// "<phone-endpoint> <dest-endpoint>". The phone endpoint decides whether the
+// line occupies a TCP port we care about; the destination is recorded as TCP
+// when parseable so callers can verify ownership before removing anything.
 func parseReverseList(out string) []ReverseMapping {
 	var mappings []ReverseMapping
 	for _, line := range strings.Split(out, "\n") {
-		var ports []int
-		for _, field := range strings.Fields(line) {
-			if !strings.HasPrefix(field, "tcp:") {
-				continue
-			}
-			if port, err := strconv.Atoi(strings.TrimPrefix(field, "tcp:")); err == nil && port > 0 {
-				ports = append(ports, port)
-			}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
 		}
-		if len(ports) >= 2 {
-			mappings = append(mappings, ReverseMapping{PhonePort: ports[0], PcPort: ports[1]})
+		phone, ok := parseTCPEndpoint(fields[0])
+		if !ok {
+			// Not a tcp: phone endpoint (localabstract:, localfilesystem:, …):
+			// it does not occupy a phone TCP port, so it cannot conflict.
+			continue
 		}
+		mapping := ReverseMapping{PhonePort: phone}
+		if dest, ok := parseTCPEndpoint(fields[1]); ok {
+			mapping.DestIsTCP = true
+			mapping.PcPort = dest
+		}
+		mappings = append(mappings, mapping)
 	}
 	return mappings
 }
@@ -282,10 +327,17 @@ func ReverseTo(ctx context.Context, adb string, run Runner, serial string, phone
 	}
 	for _, m := range existing {
 		if m.PhonePort == phonePort {
-			return fmt.Errorf("手机端口 tcp:%d 已有 adb reverse 映射（→ tcp:%d），未覆盖现有映射", phonePort, m.PcPort)
+			dest := "非 TCP 目的地"
+			if m.DestIsTCP {
+				dest = fmt.Sprintf("→ tcp:%d", m.PcPort)
+			}
+			return fmt.Errorf("手机端口 tcp:%d 已有 adb reverse 映射（%s），未覆盖现有映射", phonePort, dest)
 		}
 	}
-	_, err = run(ctx, adb, adbSerialArgs(serial, "reverse",
+	// --no-rebind: a mapping created by another adb client between our --list
+	// check and this create must make adb fail instead of silently replacing
+	// the foreign mapping (the helper lock cannot stop other adb clients).
+	_, err = run(ctx, adb, adbSerialArgs(serial, "reverse", "--no-rebind",
 		fmt.Sprintf("tcp:%d", phonePort), fmt.Sprintf("tcp:%d", pcPort))...)
 	return err
 }

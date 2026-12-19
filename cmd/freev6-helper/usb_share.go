@@ -52,6 +52,11 @@ func (h *helper) setUSBShareState(state usbShareState) {
 type usbClaim struct {
 	Serial string `json:"serial"`
 	Port   int    `json:"port"`
+	// Dest is the PC-side port the mapping pointed at when the claim was
+	// recorded. Legacy claims written before this field existed have Dest==0:
+	// their destination cannot be verified, so they are dropped without
+	// touching any live mapping.
+	Dest int `json:"dest,omitempty"`
 }
 
 const usbClaimsFilename = "usb-share-claims.json"
@@ -118,10 +123,14 @@ func (h *helper) usbClaims() ([]usbClaim, error) {
 	return h.readUSBClaimsLocked()
 }
 
-func (h *helper) addUSBClaim(serial string, port int) error {
+// addUSBClaim persists ownership of a mapping about to be created. Callers
+// write the claim BEFORE running adb reverse: a helper that crashes between
+// the two steps still leaves a record, so the next stop/shutdown can clean
+// the mapping up. dest is the PC-side port of the intended mapping.
+func (h *helper) addUSBClaim(serial string, port, dest int) error {
 	serial = strings.TrimSpace(serial)
-	if serial == "" || (port != usbshare.Port && port != usbshare.ProfilePort) {
-		return fmt.Errorf("无效的 USB 共享映射记录: serial=%q port=%d", serial, port)
+	if serial == "" || (port != usbshare.Port && port != usbshare.ProfilePort) || dest <= 0 {
+		return fmt.Errorf("无效的 USB 共享映射记录: serial=%q port=%d dest=%d", serial, port, dest)
 	}
 	h.usbMu.Lock()
 	defer h.usbMu.Unlock()
@@ -134,7 +143,7 @@ func (h *helper) addUSBClaim(serial string, port int) error {
 			return nil
 		}
 	}
-	return h.writeUSBClaimsLocked(append(claims, usbClaim{Serial: serial, Port: port}))
+	return h.writeUSBClaimsLocked(append(claims, usbClaim{Serial: serial, Port: port, Dest: dest}))
 }
 
 func (h *helper) removeUSBClaim(serial string, port int) error {
@@ -235,12 +244,59 @@ func (h *helper) releaseUsbClaim(ctx context.Context, adb, serial string, port i
 	}
 	for _, c := range claims {
 		if c.Serial == serial && c.Port == port {
-			if removeErr := removeReverseRetry(ctx, adb, serial, port); removeErr == nil {
-				_ = h.removeUSBClaim(serial, port)
-			}
+			_, _ = h.removeClaimedMapping(ctx, adb, c)
 			return
 		}
 	}
+}
+
+// removeClaimedMapping verifies the live `adb reverse --list` mapping against
+// the claim before touching anything. A claim identifies a phone port we once
+// mapped, not the live mapping: another tool may have re-used the phone port
+// for a different destination, so only a matching destination is removed.
+// Results: (true, nil) the mapping was removed and the claim dropped;
+// (false, nil) nothing was removed — the mapping is absent (stale claim,
+// dropped) or belongs to a different destination (dropped, mapping left
+// alone); (false, err) adb/list failed and the claim stays persisted.
+func (h *helper) removeClaimedMapping(ctx context.Context, adb string, claim usbClaim) (bool, error) {
+	mappings, err := usbshare.ReverseMappings(ctx, adb, usbRunner, claim.Serial)
+	if err != nil {
+		return false, err
+	}
+	var live *usbshare.ReverseMapping
+	for i := range mappings {
+		if mappings[i].PhonePort == claim.Port {
+			live = &mappings[i]
+			break
+		}
+	}
+	switch {
+	case live == nil:
+		// Mapping no longer exists (removed externally or never created): the
+		// claim is stale, drop it without any adb call.
+		_ = h.removeUSBClaim(claim.Serial, claim.Port)
+		return false, nil
+	case claim.Dest <= 0:
+		// Legacy claim without a recorded destination: ownership cannot be
+		// confirmed, leave the mapping alone and drop the claim.
+		fmt.Fprintf(os.Stderr, "helper: usb share claim tcp:%d on %s has no recorded destination; leaving the mapping untouched\n",
+			claim.Port, claim.Serial)
+		_ = h.removeUSBClaim(claim.Serial, claim.Port)
+		return false, nil
+	case !live.DestIsTCP || live.PcPort != claim.Dest:
+		// The phone port now forwards somewhere else: not ours anymore.
+		fmt.Fprintf(os.Stderr, "helper: usb share claim tcp:%d on %s points to tcp:%d but the live mapping does not match; leaving it alone\n",
+			claim.Port, claim.Serial, claim.Dest)
+		_ = h.removeUSBClaim(claim.Serial, claim.Port)
+		return false, nil
+	}
+	if removeErr := removeReverseRetry(ctx, adb, claim.Serial, claim.Port); removeErr != nil {
+		return false, removeErr
+	}
+	if claimErr := h.removeUSBClaim(claim.Serial, claim.Port); claimErr != nil {
+		fmt.Fprintf(os.Stderr, "helper: usb share claim update after removal failed (will retry): %v\n", claimErr)
+	}
+	return true, nil
 }
 
 // selectUSBDevice picks the single authorized device to operate on. With two
@@ -293,15 +349,18 @@ func (h *helper) applyUSBShare(stored settings) map[string]any {
 		return fail("failed", selectErr.Error())
 	}
 	h.releaseUsbClaim(ctx, adb, serial, usbshare.Port)
-	if err := usbshare.Reverse(ctx, adb, usbRunner, serial, usbshare.Port); err != nil {
-		return fail("failed", "adb reverse 失败: "+err.Error())
+	// Persist the claim BEFORE creating the mapping: a helper exit between
+	// adb reverse and a later claim write would leave a mapping no claim
+	// records. RemoveReverse tolerates a mapping that was never created, so
+	// cleanup after a failed reverse just drops the pending claim.
+	if claimErr := h.addUSBClaim(serial, usbshare.Port, usbshare.Port); claimErr != nil {
+		return fail("failed", "保存 USB 共享映射记录失败，隧道未创建: "+claimErr.Error())
 	}
-	if claimErr := h.addUSBClaim(serial, usbshare.Port); claimErr != nil {
-		fmt.Fprintf(os.Stderr, "helper: usb share persist claim failed: %v; rolling back reverse mapping\n", claimErr)
-		if rollbackErr := removeReverseRetry(ctx, adb, serial, usbshare.Port); rollbackErr != nil {
-			fmt.Fprintf(os.Stderr, "helper: usb share rollback reverse failed: %v\n", rollbackErr)
+	if err := usbshare.Reverse(ctx, adb, usbRunner, serial, usbshare.Port); err != nil {
+		if claimErr := h.removeUSBClaim(serial, usbshare.Port); claimErr != nil {
+			fmt.Fprintf(os.Stderr, "helper: usb share claim update after failed reverse failed (will retry): %v\n", claimErr)
 		}
-		return fail("failed", "保存 USB 共享映射记录失败，已撤销隧道: "+claimErr.Error())
+		return fail("failed", "adb reverse 失败: "+err.Error())
 	}
 	h.usbMu.Lock()
 	h.usbState.applied = true
@@ -336,13 +395,14 @@ func (h *helper) clearUSBShare() {
 		if adb, resolveErr := usbResolveADB(adbPath); resolveErr == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), usbAdbTimeout)
 			for _, c := range claims {
-				if removeErr := removeReverseRetry(ctx, adb, c.Serial, c.Port); removeErr != nil {
+				removed, removeErr := h.removeClaimedMapping(ctx, adb, c)
+				switch {
+				case removeErr != nil:
 					fmt.Fprintf(os.Stderr, "helper: usb share remove reverse tcp:%d on %s failed (kept for retry): %v\n", c.Port, c.Serial, removeErr)
-				} else {
+				case removed:
 					fmt.Fprintf(os.Stderr, "helper: usb share reverse tcp:%d removed on %s\n", c.Port, c.Serial)
-					if claimErr := h.removeUSBClaim(c.Serial, c.Port); claimErr != nil {
-						fmt.Fprintf(os.Stderr, "helper: usb share claim update after removal failed (will retry): %v\n", claimErr)
-					}
+				default:
+					fmt.Fprintf(os.Stderr, "helper: usb share stale claim tcp:%d on %s dropped without removal\n", c.Port, c.Serial)
 				}
 			}
 			cancel()
@@ -492,27 +552,36 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusOK, map[string]any{"sent": true, "client": client})
 	case "flclash":
 		h.releaseUsbClaim(ctx, adb, serial, usbshare.ProfilePort)
-		if err := usbshare.ReverseTo(ctx, adb, usbRunner, serial, usbshare.ProfilePort, helperAPIPort()); err != nil {
-			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "建立配置订阅端口失败: " + err.Error()})
+		profileDest := helperAPIPort()
+		// Pending claim first: see applyUSBShare for the crash-window reason.
+		if claimErr := h.addUSBClaim(serial, usbshare.ProfilePort, profileDest); claimErr != nil {
+			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "保存 USB 共享映射记录失败，配置端口未创建: " + claimErr.Error()})
 			return
 		}
-		if claimErr := h.addUSBClaim(serial, usbshare.ProfilePort); claimErr != nil {
-			fmt.Fprintf(os.Stderr, "helper: usb share persist profile claim failed: %v; rolling back reverse mapping\n", claimErr)
-			if removeErr := removeReverseRetry(ctx, adb, serial, usbshare.ProfilePort); removeErr != nil {
-				fmt.Fprintf(os.Stderr, "helper: usb share rollback profile reverse failed: %v\n", removeErr)
+		if err := usbshare.ReverseTo(ctx, adb, usbRunner, serial, usbshare.ProfilePort, profileDest); err != nil {
+			if claimErr := h.removeUSBClaim(serial, usbshare.ProfilePort); claimErr != nil {
+				fmt.Fprintf(os.Stderr, "helper: usb share claim update after failed reverse failed (will retry): %v\n", claimErr)
 			}
-			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "保存 USB 共享映射记录失败，已撤销配置端口: " + claimErr.Error()})
+			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "建立配置订阅端口失败: " + err.Error()})
 			return
 		}
 		profileURL := usbshare.ProfileURL(uuid)
 		deepLink := usbshare.ClashDeepLink(profileURL)
 		if err := usbshare.OpenDeepLink(ctx, adb, usbRunner, serial, "com.follow.clash", deepLink); err != nil {
-			if removeErr := removeReverseRetry(ctx, adb, serial, usbshare.ProfilePort); removeErr != nil {
-				fmt.Fprintf(os.Stderr, "helper: usb share rollback profile reverse failed: %v\n", removeErr)
-			} else if claimErr := h.removeUSBClaim(serial, usbshare.ProfilePort); claimErr != nil {
-				fmt.Fprintf(os.Stderr, "helper: usb share claim update after rollback failed (will retry): %v\n", claimErr)
+			// Rollback on a fresh, bounded context: the request context may be
+			// at (or near) its deadline after the launch timeout, and a
+			// compensation that reuses it would fail without removing
+			// anything while claiming success.
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), usbAdbTimeout)
+			removed, rbErr := h.removeClaimedMapping(rbCtx, adb, usbClaim{Serial: serial, Port: usbshare.ProfilePort, Dest: profileDest})
+			rbCancel()
+			message := "发送到 FlClash 失败: " + err.Error()
+			if rbErr != nil {
+				message += "；撤销配置订阅映射失败，映射可能仍存在（下次停止免流时会重试清理）"
+			} else if removed {
+				message += "，已撤销配置订阅映射"
 			}
-			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "发送到 FlClash 失败: " + err.Error()})
+			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": message})
 			return
 		}
 		writeJSON(writer, http.StatusOK, map[string]any{"sent": true, "client": client, "profileUrl": profileURL})

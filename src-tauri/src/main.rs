@@ -161,10 +161,13 @@ fn update_apply(app: tauri::AppHandle) -> Result<String, String> {
     mark_helper_stopping(&app);
     match request_helper_shutdown(&app, Duration::from_secs(6)) {
         ShutdownRequest::Accepted => {
-            if !wait_helper_terminated(Duration::from_secs(6)) {
+            // helper 确认 /shutdown 后还要在退出前做 USB 反向映射清理（adb
+            // 预算 8s + 服务监听关闭 5s），退出可能比以前慢；预算放宽到 15s，
+            // 保持"安装必须等 helper 真正退出"的要求不变。
+            if !wait_helper_terminated(Duration::from_secs(15)) {
                 // 已确认收尾、只是还没退出：stopping 保持置位（它随后会退），
                 // 但文件还被占着，安装必须中止。
-                return Err("helper 已接受停止请求，但未在 6 秒内退出，已中止更新。请稍后重试。".into());
+                return Err("helper 已接受停止请求，但未在 15 秒内退出，已中止更新。请稍后重试。".into());
             }
         }
         ShutdownRequest::StoppedOnly => {
