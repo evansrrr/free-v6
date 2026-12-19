@@ -61,6 +61,15 @@ func beginShutdown() bool {
 	return true
 }
 
+// shutdownStarted reports whether final shutdown has begun. Callers holding
+// h.mu use it to reject new side effects that would otherwise outlive the
+// final cleanup (e.g. a USB send arriving during the exit window).
+func shutdownStarted() bool {
+	shutdownState.mu.Lock()
+	defer shutdownState.mu.Unlock()
+	return shutdownState.done
+}
+
 // resetShutdownState 只给测试用。
 func resetShutdownState() {
 	shutdownState.mu.Lock()
@@ -138,7 +147,10 @@ func (h *helper) shutdown(writer http.ResponseWriter, request *http.Request) {
 	)
 	if beginShutdown() {
 		// 收尾用 WithoutCancel：壳侧只等一会儿就会断开连接，断开不能把热点
-		// 还原砍掉。
+		// 还原砍掉。USB 清理不在这条响应路径上：它的 adb 预算（8s）加上热点
+		// 还原很容易超过壳侧 6s 的确认窗口，慢一点更新就会被判成 refused。
+		// 清理挪进 scheduleExit（响应写出、监听关闭之后），凭据记录在 claims
+		// 文件里，即使这一步失败也会由下一次启动的清理重试。
 		ctx := context.WithoutCancel(request.Context())
 		result, stopErr = runStopSession(ctx, h.root)
 		h.logStopResult(result)
@@ -169,6 +181,9 @@ func (h *helper) scheduleExit() {
 			}
 			cancel()
 		}
+		// USB 清理在退出前执行（独立预算，不再受壳侧确认窗口约束）；失败会
+		// 留在 claims 文件里，由下次启动的 stop/shutdown 重试。
+		h.clearUSBShare()
 		exitProcess(0)
 	}()
 }
@@ -188,6 +203,7 @@ func (h *helper) shutdownFromParent() {
 	if beginShutdown() {
 		result, _ := runStopSession(ctx, h.root)
 		h.logStopResult(result)
+		h.clearUSBShare()
 	}
 	h.mu.Unlock()
 	exitProcess(0)

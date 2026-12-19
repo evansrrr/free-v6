@@ -119,6 +119,7 @@ func TestRenderCloudProfileWithoutWarpDevice(t *testing.T) {
 	for _, want := range []string{
 		"校园节点-01", "校园节点-02",
 		"device: FreeV6TUN",
+		"mtu: 1500",
 		"MATCH,🚀 节点选择",
 		"external-controller: 127.0.0.1:9090",
 	} {

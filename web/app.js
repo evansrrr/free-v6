@@ -18,6 +18,11 @@ const state = {
   hotspotShare: false,
   // /status 下报的热点共享运行态（下降沿弹“下次生效”提示用）
   hotspotActive: false,
+  // USB 共享（手机 VPN 经 adb reverse 走免流）：设置开关 + 可选 adb 路径；
+  // usbInfo 是 /status 下报的隧道运行态（applied/reason/vlessLink）。
+  usbShare: false,
+  adbPath: '',
+  usbInfo: null,
   // FAB 忙碌指示：'starting'|'stopping' 期间 setRunning 不覆盖按钮文字
   transition: null,
   // Update
@@ -379,11 +384,9 @@ function fabDone() {
 
 /* ── start ── */
 
-// core detect → IPv6 gatekeeper → /proxy/start。
+// core detect → IPv6 check (advisory) → /proxy/start.
 // output { ok: true } or { ok: false, reason, message, detail }：
 //   core    no runtime core detected
-//   offline no internet
-//   net     not cernet2 IPv6
 //   busy    last start still in progress
 //   api     /proxy/start failed
 // auto=true
@@ -411,23 +414,28 @@ async function startProxyFlow(auto = false) {
     } catch (_) { /* 保持上次已知状态 */ }
     if (!state.runtimePresent) return { ok: false, reason: 'core', message: '未检测到运行内核' };
 
-    // IPv6 gate: only works on campus IPv6. Developer mode skips it.
+    // IPv6 check: advisory only. No usable campus IPv6 → remind the user and
+    // still try to start: whether the tunnel really works is decided by
+    // /proxy/start, not by this hint. Developer mode skips the probe.
     if (!state.devMode) {
       if (!auto) addLog('检测本机 IPv6…');
-      let ip = '';
-      let detail = '';
+      let verdict;
       try {
-        ip = await detectPublicIPv6();
+        verdict = await detectPublicIPv6();
       } catch (e) {
-        detail = `（检测失败: ${e.message}）`;
+        verdict = { ip: '', note: '', warning: `IPv6 检测失败（${e.message}）` };
       }
-      if (!ip) {
-        return { ok: false, reason: 'offline', message: `IPv6 检测失败${detail}`, detail };
+      if (verdict.warning) {
+        // Auto-run retries every 5s; emit the same reminder at most once per
+        // automatic session instead of re-toasting/appending on every attempt.
+        if (!auto || autoRun.lastIPv6Warning !== verdict.warning) {
+          if (auto) autoRun.lastIPv6Warning = verdict.warning;
+          addLog(`IPv6 检测提醒：${verdict.warning}（不阻止启动，继续尝试）`);
+          showToast(`IPv6 检测提醒：${verdict.warning}`, 'warning');
+        }
+      } else if (!auto) {
+        addLog(`IPv6 检测通过: ${verdict.ip}${verdict.note ? `（${verdict.note}）` : ''}`);
       }
-      if (!isInCampusIPv6(ip)) {
-        return { ok: false, reason: 'net', message: `当前网络不支持免流${detail}`, detail };
-      }
-      if (!auto) addLog(`IPv6 检测通过: ${ip}${ipv6CheckNote ? `（${ipv6CheckNote}）` : ''}`);
     } else if (!auto) {
       addLog('开发者模式：跳过 IPv6 检测');
     }
@@ -495,9 +503,6 @@ function reportStartFailure(res) {
   if (res.reason === 'core') {
     showCoreDialog();
     addLog('启动已取消：未检测到运行内核，请先下载', true);
-  } else if (res.reason === 'net' || res.reason === 'offline') {
-    showNetGateDialog();
-    addLog(`启动已取消：当前网络不支持免流${res.detail || ''}`, true);
   } else {
     addLog(`操作失败: ${res.message}`, true);
     // helper 现在把英文原文放在 detail（port-conflict / warp-register 等），
@@ -526,11 +531,10 @@ function reportStartFailure(res) {
 /* ── 自动运行免流 (设置 → 通用) ──────────────────────────────── */
 
 // 开关打开后：软件被打开（helper 首次连上）即自动尝试启动免流。开机自启动
-// 常落在网络就绪之前，因此离线 / IPv6 探测失败 / 接入凭据未注册都视为
-// “时机未到”，监听 online 事件并按间隔重试；核心缺失、非校园网、启动接口
-// 报错等确定性失败才弹出主窗口交给用户处理。
+// 常落在网络就绪之前，因此接口异常 / 接入凭据未注册都视为“时机未到”，监听
+// online 事件并按间隔重试；核心缺失等确定性失败才弹出主窗口交给用户处理。
 // 每个会话只走一轮：启动成功、失败或用户手动接管（FAB 启动/停止）后不再自动尝试。
-const autoRun = { armed: false, done: false, startupHandled: false, tries: 0, offlineTries: 0, regTries: 0, timer: null, lastWhy: '' };
+const autoRun = { armed: false, done: false, startupHandled: false, tries: 0, offlineTries: 0, regTries: 0, timer: null, lastWhy: '', lastIPv6Warning: '' };
 const AUTO_RUN_RETRY_MS = 5000;
 const AUTO_RUN_MAX_TRIES = 60;       // 短预算：已联网但接口/凭据类瞬态未就绪（≈5 分钟）
 const AUTO_RUN_MAX_OFFLINE = 120;    // 长预算：开机冷启动「时机未到」类（≈10 分钟）
@@ -568,6 +572,7 @@ function maybeArmAutoRun() {
   autoRun.offlineTries = 0;
   autoRun.regTries = 0;
   autoRun.lastWhy = '';
+  autoRun.lastIPv6Warning = '';
   addLog('自动运行免流已就绪');
   // 自动启动期间按钮给过渡态反馈（排队/重试等待显示「启动中…」）
   fabPhase('启动中…');
@@ -616,8 +621,6 @@ async function autoRunFail(res) {
   try { await tauriInvoke('window_show'); } catch (_) { /* 浏览器预览无宿主 */ }
   if (res.reason === 'core') {
     showCoreDialog();
-  } else if (res.reason === 'net') {
-    showNetGateDialog();
   } else {
     // 没有专用弹窗：直接展开日志，让用户看到失败原因
     $('#logDrawer')?.classList.add('open');
@@ -651,12 +654,8 @@ async function runAutoStart() {
     fabDone(); // 成功：按钮定形「停止免流」（setRunning 的文案被过渡态挡住）
     return;
   }
-  // 开机冷启动的「时机未到」用长预算重试：v6 探测失败、此刻 v6 尚非校园
-  // 前缀（网卡半就绪的瞬态假象）都不该一击致命地弹窗放弃。
-  if (res.reason === 'offline' || res.reason === 'net') {
-    autoRunRetry(res.message, true);
-    return;
-  }
+  // 开机冷启动的网络未就绪不在检测阶段拦停（IPv6 检测只是提醒），由
+  // /proxy/start 的真实失败（api）按瞬态错误重试。
   if (res.reason === 'busy' || res.reason === 'helper') {
     autoRunRetry(res.message);
     return;
@@ -674,34 +673,25 @@ async function runAutoStart() {
   await autoRunFail(res);
 }
 
-/* ── IPv6 gate (启动免流前检测) ─────────────────────────────── */
+/* ── IPv6 check (启动免流前的提示性检测) ────────────────────── */
 
 // 判定逻辑全在 web/ipv6gate.js（纯函数，node:test 里跑同一份代码）：
-// 校园前缀、逐地址取舍、放行/拦停全在那里，这里只负责发请求与打日志。
+// 校园前缀、逐地址取舍、提醒文案全在那里，这里只负责发请求与打日志。
 const IPv6Gate = typeof FreeV6IPv6Gate !== 'undefined' ? FreeV6IPv6Gate : null;
-
-function isInCampusIPv6(ip) {
-  return IPv6Gate ? IPv6Gate.isInCampusIPv6(ip) : false;
-}
-
-// 最近一次检测的补充说明（哪张网卡、出站 RTT），只用于日志。
-let ipv6CheckNote = '';
 
 // IPv6 前置检查。helper 只做两件事：列出本机的全局 IPv6（纯本地，微秒级），
 // 再逐个地址绑源做一次 TCP 握手确认"这个地址"能出网（字面量地址，不查 DNS、
 // 不调回显 API）。
 //
-// 放行/拦停的判断在 FreeV6IPv6Gate.decideIPv6Gate（web/ipv6gate.js），这里只
-// 执行它给出的结论：记它要求的日志、把备注写进 ipv6CheckNote、必要时抛出原因。
+// 结论只用于提醒（FreeV6IPv6Gate.decideIPv6Gate，web/ipv6gate.js）：记它要求
+// 的日志，把 warning 交给调用方弹 toast，然后照常启动免流。请求本身失败也
+// 绝不拦停——由调用方把异常折叠成提醒。
 async function detectPublicIPv6() {
-  ipv6CheckNote = '';
   if (!IPv6Gate) throw new Error('检测模块未加载（ipv6gate.js）');
   const res = await api('/ipv6/probe');
   const decision = IPv6Gate.decideIPv6Gate(res);
   for (const message of decision.messages || []) addLog(message);
-  if (decision.action === 'block') throw new Error(decision.error);
-  ipv6CheckNote = decision.note || '';
-  return decision.ip;
+  return { ip: decision.ip || '', note: decision.note || '', warning: decision.warning || '' };
 }
 
 /* ── Dialog layers: focus, inert, Escape ─────────────────────── */
@@ -801,14 +791,6 @@ function installDialogKeyboard() {
     }
     if (e.key === 'Tab') trapDialogTab(e);
   });
-}
-
-function showNetGateDialog() {
-  openDialogLayer($('#netDialogScrim'));
-}
-
-function closeNetGateDialog() {
-  closeDialogLayer($('#netDialogScrim'));
 }
 
 /* ── Missing core (启动免流前的下载引导) ────────────────────── */
@@ -1311,6 +1293,15 @@ function setMode(mode, persist = true, silent = false) {
 // 权限（数百 ms），这种慢响应携带的还是写入前的旧值——若照单全收，刚拨好
 // 的开关会被旧值拨回去，表现就是「自动运行免流按钮不显示状态切换」。
 let settingsWriteGen = 0;
+// 写入未落定（已 gen++ 但 PUT 还没成功/失败返回）时，任何 /status 快照都
+// 不回灌设置字段：慢响应携带的可能是写入开始前的旧值，照单全收会把刚拨好
+// 的开关拨回去。
+let settingsWritePending = 0;
+// USB 共享两个字段的"最后确认值"（= 最近一次成功 PUT 时发送的值，或最近
+// 一次轮询从服务器确认的值）。保存失败回滚必须回到确认值，而不是 optimistic
+// 期间被中间编辑覆盖的 state 快照。
+let usbShareConfirmed = null;
+let adbPathConfirmed = null;
 
 function persistSettings() {
   // 失败统一走这里：日志 + 红叉 toast + 隔一个宏任务才返回 false。
@@ -1324,9 +1315,20 @@ function persistSettings() {
   };
   if (!state.helperOnline) return fail('helper 未连接，设置未保存');
   settingsWriteGen += 1;
-  return api('/settings', { method: 'PUT', body: JSON.stringify({ mode: state.mode, campusCidrs: state.cidrs, devMode: state.devMode, autoStart: state.autoStart, silentStart: state.silentStart, autoRunProxy: state.autoRunProxy, hotkeyEnabled: state.hotkeyEnabled, hotspotShare: state.hotspotShare, chainEnabled: state.chain.enabled, cloudEnabled: state.cloud.enabled }) })
-    .then(() => { settingsWriteGen += 1; addLog('设置已保存'); return true; })
-    .catch((e) => { settingsWriteGen += 1; return fail(`保存设置失败: ${e.message}`); });
+  settingsWritePending += 1;
+  // PUT 发送的是整份 state，成功后服务器上的 USB 两个字段就等于此刻快照。
+  const snapshotUsbShare = state.usbShare;
+  const snapshotAdbPath = state.adbPath;
+  return api('/settings', { method: 'PUT', body: JSON.stringify({ mode: state.mode, campusCidrs: state.cidrs, devMode: state.devMode, autoStart: state.autoStart, silentStart: state.silentStart, autoRunProxy: state.autoRunProxy, hotkeyEnabled: state.hotkeyEnabled, hotspotShare: state.hotspotShare, usbShare: state.usbShare, adbPath: state.adbPath, chainEnabled: state.chain.enabled, cloudEnabled: state.cloud.enabled }) })
+    .then(() => {
+      settingsWriteGen += 1;
+      usbShareConfirmed = snapshotUsbShare;
+      adbPathConfirmed = snapshotAdbPath;
+      addLog('设置已保存');
+      return true;
+    })
+    .catch((e) => { settingsWriteGen += 1; return fail(`保存设置失败: ${e.message}`); })
+    .finally(() => { settingsWritePending -= 1; });
 }
 
 /* ── Settings save feedback (toast) ─────────────────────────── */
@@ -1339,10 +1341,11 @@ function showToast(message, type = 'success') {
   const icon = el?.querySelector('.toast-icon');
   if (!el || !text) return;
   text.textContent = message;
-  // 失败提示用红叉（Material Symbols 的 close 字形），成功保持绿勾；
-  // md-icon 的字形来自 light DOM 文本，textContent 直接换字形即可。
-  if (icon) icon.textContent = type === 'error' ? 'close' : 'check_circle';
+  // 失败提示用红叉（Material Symbols 的 close 字形）、提醒用黄色感叹号，
+  // 成功保持绿勾；md-icon 的字形来自 light DOM 文本，textContent 直接换字形即可。
+  if (icon) icon.textContent = type === 'error' ? 'close' : type === 'warning' ? 'warning' : 'check_circle';
   el.classList.toggle('toast-error', type === 'error');
+  el.classList.toggle('toast-warning', type === 'warning');
   el.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
@@ -2054,7 +2057,7 @@ async function refreshBackendState() {
     state.helperOnline = true;
     // helper 刚就绪：公告还没查过的话补查一次（不阻塞后续状态同步）
     ensureNoticeChecked();
-    if (genAtStart === settingsWriteGen) {
+    if (genAtStart === settingsWriteGen && settingsWritePending === 0) {
       state.mode = status.settings?.mode || state.mode;
       state.cidrs = status.settings?.campusCidrs || state.cidrs;
       if (typeof status.settings?.devMode === 'boolean') state.devMode = status.settings.devMode;
@@ -2062,7 +2065,13 @@ async function refreshBackendState() {
       if (typeof status.settings?.silentStart === 'boolean') state.silentStart = status.settings.silentStart;
       if (typeof status.settings?.autoRunProxy === 'boolean') state.autoRunProxy = status.settings.autoRunProxy;
       if (typeof status.settings?.hotkeyEnabled === 'boolean') state.hotkeyEnabled = status.settings.hotkeyEnabled;
+      if (typeof status.settings?.usbShare === 'boolean') state.usbShare = status.settings.usbShare;
+      if (typeof status.settings?.adbPath === 'string') state.adbPath = status.settings.adbPath;
+      // 这份快照落定且没有写入在途：它就是最新的服务器确认值。
+      usbShareConfirmed = state.usbShare;
+      adbPathConfirmed = state.adbPath;
     }
+    state.usbInfo = status.usbShare || null;
 
     setMode(state.mode, false, true);
     setRunning(Boolean(status.proxy?.running));
@@ -2317,7 +2326,7 @@ async function pollStatus() {
     // Not a user setting: the controller secret must follow the helper even
     // while a settings write is in flight, otherwise 9090 calls 401.
     if (typeof status.controllerSecret === 'string') state.controllerSecret = status.controllerSecret;
-    if (genAtStart === settingsWriteGen) {
+    if (genAtStart === settingsWriteGen && settingsWritePending === 0) {
       state.mode = status.settings?.mode || state.mode;
       // campusCidrs used to be synced only by refreshBackendState.
       if (Array.isArray(status.settings?.campusCidrs)) state.cidrs = status.settings.campusCidrs;
@@ -2329,16 +2338,25 @@ async function pollStatus() {
       const nextAutoRunProxy = typeof status.settings?.autoRunProxy === 'boolean' ? status.settings.autoRunProxy : state.autoRunProxy;
       const nextHotkeyEnabled = typeof status.settings?.hotkeyEnabled === 'boolean' ? status.settings.hotkeyEnabled : state.hotkeyEnabled;
       const nextHotspotShare = typeof status.settings?.hotspotShare === 'boolean' ? status.settings.hotspotShare : state.hotspotShare;
-      if (nextDevMode !== state.devMode || nextAutoStart !== state.autoStart || nextSilentStart !== state.silentStart || nextAutoRunProxy !== state.autoRunProxy || nextHotkeyEnabled !== state.hotkeyEnabled || nextHotspotShare !== state.hotspotShare) {
+      const nextUsbShare = typeof status.settings?.usbShare === 'boolean' ? status.settings.usbShare : state.usbShare;
+      const nextAdbPath = typeof status.settings?.adbPath === 'string' ? status.settings.adbPath : state.adbPath;
+      if (nextDevMode !== state.devMode || nextAutoStart !== state.autoStart || nextSilentStart !== state.silentStart || nextAutoRunProxy !== state.autoRunProxy || nextHotkeyEnabled !== state.hotkeyEnabled || nextHotspotShare !== state.hotspotShare || nextUsbShare !== state.usbShare || nextAdbPath !== state.adbPath) {
         state.devMode = nextDevMode;
         state.autoStart = nextAutoStart;
         state.silentStart = nextSilentStart;
         state.autoRunProxy = nextAutoRunProxy;
         state.hotkeyEnabled = nextHotkeyEnabled;
         state.hotspotShare = nextHotspotShare;
+        state.usbShare = nextUsbShare;
+        state.adbPath = nextAdbPath;
         updateSettingsUI();
       }
+      usbShareConfirmed = state.usbShare;
+      adbPathConfirmed = state.adbPath;
     }
+    // USB 共享隧道运行态每轮都同步（不影响设置写入代数）。
+    state.usbInfo = status.usbShare || null;
+    updateUsbShareUI();
     // 热点共享下降沿：仍在共享但 active 掉线 → 弹“下次启动生效”提示，
     // 每次断开只弹一次（hotspotActive 记上次值；停止免流后不弹）。
     const hsStatus = status.hotspot;
@@ -2428,12 +2446,6 @@ function wireEvents() {
 
   // Log drawer
   $('#logsButton')?.addEventListener('click', openLogsDrawer);
-
-  // Unsupported-network dialog: dismiss via button, backdrop or Escape
-  $('#netDialogOk')?.addEventListener('click', closeNetGateDialog);
-  $('#netDialogScrim')?.addEventListener('click', (e) => {
-    if (e.target?.id === 'netDialogScrim') closeNetGateDialog();
-  });
 
   // Missing-core dialog: 下载 / 取消 / 遮罩 / Escape（下载成功后自动关闭）
   $('#coreDialogDownload')?.addEventListener('click', async () => {
@@ -2939,6 +2951,26 @@ function renderCidrs() {
 // SettingsDecisions 是 lib/settings-decisions.js（阶段三拆出的纯决策核心）。
 const SettingsDecisions = globalThis.FreeV6SettingsDecisions;
 
+// USB 共享子页：状态行 / 链接文本 / 按钮显隐。决策在
+// lib/settings-decisions.js（decideUsbShare，node:test 覆盖），这里只写 DOM。
+function updateUsbShareUI() {
+  const decision = SettingsDecisions.decideUsbShare({
+    usbShare: state.usbShare,
+    proxyRunning: Boolean(state.proxyRunning),
+    usbInfo: state.usbInfo,
+  });
+  const statusEl = $('#usbStatusLine');
+  if (statusEl) statusEl.textContent = decision.statusText;
+  const linkEl = $('#usbLinkText');
+  if (linkEl) linkEl.textContent = decision.linkText;
+  const copyBtn = $('#usbCopyLink');
+  if (copyBtn) copyBtn.hidden = !decision.showLink;
+  const sendBtn = $('#usbSendLink');
+  if (sendBtn) sendBtn.hidden = !decision.canSend;
+  const sendFlBtn = $('#usbSendFlClash');
+  if (sendFlBtn) sendFlBtn.hidden = !decision.canSend;
+}
+
 function updateSettingsUI() {
   // Mode segmented chips (md-filter-chip)
   $$('#settingsModeGroup .setting-seg').forEach(seg => {
@@ -2961,6 +2993,11 @@ function updateSettingsUI() {
   if (hotkeySwitch) hotkeySwitch.selected = state.hotkeyEnabled;
   const hotspotSwitch = $('#hotspotShareSwitch');
   if (hotspotSwitch) hotspotSwitch.selected = state.hotspotShare;
+  const usbShareSwitch = $('#usbShareSwitch');
+  if (usbShareSwitch) usbShareSwitch.selected = state.usbShare;
+  const adbPathInput = $('#adbPathInput');
+  if (adbPathInput && document.activeElement !== adbPathInput) adbPathInput.value = state.adbPath;
+  updateUsbShareUI();
   const dynSwitch = $('#dynamicColorSwitch');
   if (dynSwitch) dynSwitch.selected = state.dynamicColor;
   const oledSwitch = $('#pureBlackSwitch');
@@ -3187,6 +3224,7 @@ function maskUrl(value) {
 // well-known credential parameters without hiding the rest of the message.
 function redactSecrets(text) {
   return String(text ?? '')
+    .replace(/vless:\/\/[^@\/\s]+@/g, 'vless://***@')
     .replace(/([?&](?:token|key|sub|auth|password|signature)=)[^&\s"']+/gi, '$1***');
 }
 
@@ -3321,7 +3359,7 @@ function wireSettingsEvents() {
   });
   // 使用说明: 直接在系统浏览器打开使用说明页面
   $('#readmeItem')?.addEventListener('click', () => {
-    openExternal('https://freev6.cc.cd');
+    openExternal('https://www.free-v6.com/guide/usage');
   });
 
   // 重置设置：弹确认弹窗，不直接执行
@@ -3384,6 +3422,7 @@ function wireSettingsEvents() {
   wireSubPage('#cidrSettingItem', '#cidrPage', '#cidrBack');
   wireSubPage('#chainSettingItem', '#chainPage', '#chainBack');
   wireSubPage('#cloudSettingItem', '#cloudPage', '#cloudBack');
+  wireSubPage('#usbShareItem', '#usbPage', '#usbBack');
 
   // 备用配置子页：获取/刷新、清除、开关
   $('#cloudFetch')?.addEventListener('click', submitCloudProfile);
@@ -3567,6 +3606,81 @@ function wireSettingsEvents() {
     }
     addLog(next ? '已开启共享移动热点' : '已关闭共享移动热点');
     notifyEffectiveNextStart(saved);
+  });
+
+  // USB 共享（手机 VPN 经 adb reverse 走免流）—— 同热点共享：运行中改动
+  // 下次启动生效；保存失败拨回开关。
+  $('#usbShareSwitch')?.addEventListener('change', async (e) => {
+    const next = e.target.selected;
+    const previous = usbShareConfirmed !== null ? usbShareConfirmed : state.usbShare;
+    if (next === previous) return;
+    state.usbShare = next;
+    const saved = await persistSettings();
+    if (!saved) {
+      state.usbShare = previous;
+      e.target.selected = previous;
+      return;
+    }
+    addLog(next ? '已开启 USB 共享（启动免流时建立 adb reverse 隧道）' : '已关闭 USB 共享');
+    notifyEffectiveNextStart(saved);
+  });
+
+  $('#saveAdbPath')?.addEventListener('click', async () => {
+    const input = $('#adbPathInput');
+    const next = String(input?.value || '').trim();
+    if (next === state.adbPath) {
+      showToast('adb 路径未变化');
+      return;
+    }
+    const previous = adbPathConfirmed !== null ? adbPathConfirmed : state.adbPath;
+    state.adbPath = next;
+    const saved = await persistSettings();
+    if (!saved) {
+      state.adbPath = previous;
+      if (input) input.value = previous;
+      return;
+    }
+    addLog(next ? `已保存 adb 路径: ${next}` : '已清空 adb 路径（自动探测）');
+    showToast('adb 路径已保存');
+  });
+
+  $('#usbCopyLink')?.addEventListener('click', async () => {
+    const link = state.usbInfo?.vlessLink || '';
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      showToast('VLESS 链接已复制');
+    } catch (_) {
+      addLog('复制失败，请直接在设置页选中链接文本手动复制（链接不在日志中显示）', true);
+      return;
+    }
+    addLog('已复制 USB 共享 VLESS 链接，在手机 v2rayNG 中从剪贴板导入即可');
+  });
+
+  $('#usbSendLink')?.addEventListener('click', async () => {
+    try {
+      await api('/usb-share/send', { method: 'POST', body: JSON.stringify({ client: 'v2rayng' }) });
+      showToast('已推送到手机，请在手机上确认导入');
+      addLog('已通过 adb 把 VLESS 链接发送到手机 v2rayNG');
+    } catch (e) {
+      const message = e?.message || '发送失败';
+      showToast(message, 'error');
+      addLog('发送到 v2rayNG 失败: ' + message, true);
+    }
+  });
+
+  // FlClash：先 adb reverse 一个配置订阅端口，再用 clash://install-config
+  // 深链让 FlClash 拉取“MATCH→VLESS”的全量配置（不绕过国内流量）。
+  $('#usbSendFlClash')?.addEventListener('click', async () => {
+    try {
+      await api('/usb-share/send', { method: 'POST', body: JSON.stringify({ client: 'flclash' }) });
+      showToast('已在 FlClash 打开导入');
+      addLog('已把 USB 共享配置推送到手机 FlClash，请在手机上确认导入并开启 VPN');
+    } catch (e) {
+      const message = e?.message || '发送失败';
+      showToast(message, 'error');
+      addLog('发送到 FlClash 失败: ' + message, true);
+    }
   });
 
   // Dynamic color — seed from the wallpaper (system accent as fallback) via
@@ -4015,7 +4129,7 @@ function init() {
   wireSettingsEvents();
   wireBackgroundEvents();
   installDialogKeyboard();
-  ['#wallpaperItem', '#cidrSettingItem', '#chainSettingItem', '#cloudSettingItem',
+  ['#wallpaperItem', '#cidrSettingItem', '#chainSettingItem', '#cloudSettingItem', '#usbShareItem',
     '#resetSettingsItem', '#readmeItem', '#feedbackItem', '#githubItem']
     .forEach(sel => makeButtonLike($(sel)));
   renderLogs();

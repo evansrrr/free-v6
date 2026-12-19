@@ -1,22 +1,23 @@
-/* IPv6 gate decision core.
+/* IPv6 pre-start check (advisory).
  *
- * The start-up gate answers one question: may this machine run 免流, and if not,
- * why. The answer depends only on the helper's /ipv6/probe payload, so it lives
- * here as a pure function — no DOM, no logging, no app state — and both the UI
- * and node:test load the same code.
+ * The check answers one question: does this machine have a usable campus IPv6
+ * address, and if not, why. It is a hint, never a gate — the UI only reminds
+ * the user and lets 免流 start anyway; a start on an unusable path surfaces
+ * immediately as a real error from /proxy/start. The answer depends only on
+ * the helper's /ipv6/probe payload, so it lives here as a pure function — no
+ * DOM, no logging, no app state — and both the UI and node:test load the same
+ * code.
  *
- * Rules, in order:
- *   1. no address at all        -> block ("no IPv6 address")
- *   2. no campus-prefix address -> pass a non-campus address; the caller turns
- *                                  that into "this network cannot run 免流"
- *   3. a campus address that was measured as reachable -> pass
+ * Outcomes, in order (none of them blocks; `warning` is non-empty exactly
+ * when no usable campus address was found):
+ *   1. no address at all        -> warning ("no IPv6 address")
+ *   2. no campus-prefix address -> warning naming the address handed back
+ *   3. a campus address measured reachable -> no warning; note/messages carry
+ *                                  RTT, campus-only scope and retry hints
  *   4. no campus address measured reachable:
- *        a. any campus address measured as unreachable -> block, naming it
+ *        a. any campus address measured unreachable -> warning naming it
  *        b. otherwise (older helper without egress, or the source address could
- *           not be bound) -> pass as "unverified"
- * Rule 4b matters: this gate is a hint, and the failure it protects against
- * (starting on a dead path) surfaces immediately as a real error. Blocking on
- * missing evidence is the more annoying mistake.
+ *           not be bound) -> no warning, passes as "unverified"
  */
 (function (root, factory) {
   const api = factory();
@@ -76,21 +77,27 @@
   }
 
   /**
-   * @returns {{action: 'pass'|'block', ip?: string, note?: string,
-   *            messages?: string[], error?: string}}
+   * @returns {{ip: string, note: string, warning: string, messages: string[]}}
+   *   `warning` non-empty means "no usable campus IPv6 address" — the caller
+   *   reminds the user and still starts 免流.
    */
   function decideIPv6Gate(res) {
     const list = normalizeProbeAddresses(res);
     if (!list.length) {
-      return { action: 'block', error: res?.error || '本机没有 IPv6 地址' };
+      return { ip: '', note: '', warning: res?.error || '本机没有 IPv6 地址', messages: [] };
     }
 
     const campus = list.filter((item) => isInCampusIPv6(item.ip));
     if (!campus.length) {
-      // No campus address: hand back something so the caller can say
-      // "this network cannot run 免流" with an actual address in the log.
+      // No campus address: still hand back something so the reminder can
+      // name the address the machine would have used.
       const usable = list.find((item) => item.egress === true) || list[0];
-      return { action: 'pass', ip: usable.ip, note: '', messages: [] };
+      return {
+        ip: usable.ip,
+        note: '',
+        warning: `当前 IPv6 地址不属于教育网（${usable.ip}）`,
+        messages: [],
+      };
     }
 
     const usable = campus.find((item) => item.egress === true);
@@ -99,16 +106,18 @@
       if (!blocked.length) {
         const unknown = campus[0];
         return {
-          action: 'pass',
           ip: unknown.ip,
           note: noteFor(unknown, res, '出站未验证'),
+          warning: '',
           messages: [`IPv6 出站未验证（${unknown.ip}），按可用继续`],
         };
       }
       const first = blocked[0];
       return {
-        action: 'block',
-        error: `校园 IPv6 地址 ${first.ip} 出站不通${first.detail ? `（${first.detail}）` : ''}`,
+        ip: first.ip,
+        note: '',
+        warning: `校园 IPv6 地址 ${first.ip} 出站不通${first.detail ? `（${first.detail}）` : ''}`,
+        messages: [],
       };
     }
 
@@ -134,7 +143,7 @@
     const attempts = usable.attempts || res?.attempts || 0;
     if (attempts > 1) messages.push(`IPv6 出站检测重试 ${attempts - 1} 次后通过`);
 
-    return { action: 'pass', ip: usable.ip, note, messages };
+    return { ip: usable.ip, note, warning: '', messages };
   }
 
   return { expandIPv6, isInCampusIPv6, normalizeProbeAddresses, decideIPv6Gate, CAMPUS_PREFIX32 };

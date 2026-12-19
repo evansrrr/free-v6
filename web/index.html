@@ -376,8 +376,7 @@
                 <md-icon>keyboard</md-icon>
               </div>
               <div class="setting-text">
-                <div class="setting-label">快捷键</div>
-                <div class="setting-desc">按 F6 打开主窗口，需要软件后台运行</div>
+                <div class="setting-label">快捷键（F6）</div>
               </div>
               <button class="glass-switch" id="hotkeySwitch" role="switch" aria-checked="false" aria-label="快捷键"><span class="gs-handle"></span></button>
             </div>
@@ -387,10 +386,19 @@
                 <md-icon>wifi_tethering</md-icon>
               </div>
               <div class="setting-text">
-                <div class="setting-label">共享移动热点</div>
-                <div class="setting-desc">向连接 Windows 热点的设备共享免流</div>
+                <div class="setting-label">热点共享</div>
               </div>
               <button class="glass-switch" id="hotspotShareSwitch" role="switch" aria-checked="false" aria-label="共享移动热点"><span class="gs-handle"></span></button>
+            </div>
+            <md-divider></md-divider>
+            <div class="setting-item clickable" id="usbShareItem">
+              <div class="setting-icon">
+                <md-icon>link</md-icon>
+              </div>
+              <div class="setting-text">
+                <div class="setting-label">USB 共享（Beta）</div>
+              </div>
+              <md-icon class="setting-arrow">chevron_right</md-icon>
             </div>
             <md-divider></md-divider>
             <div class="setting-item clickable" id="resetSettingsItem">
@@ -469,7 +477,6 @@
               </div>
               <div class="setting-text">
                 <div class="setting-label">注册接入凭据</div>
-              <div class="setting-desc">向 Cloudflare 注册 WARP 设备并保存本机凭据，免流隧道依赖它</div>
               </div>
               <md-filled-button id="registerWarp">注册</md-filled-button>
             </div>
@@ -564,7 +571,7 @@
             </md-icon-button>
             <h2>链式代理</h2>
           </div>
-          <p class="cidr-hint">导入 Clash/mihomo 格式的 yaml 文件或订阅链接</p>
+          <p class="cidr-hint">导入 Clash/mihomo 格式的 yaml 文件或订阅链接，将自有节点作为后置代理</p>
           <div class="cidr-input-row">
             <md-outlined-text-field id="chainUrlInput" label="订阅链接 https://…" autocomplete="off"></md-outlined-text-field>
             <md-filled-button id="chainImportUrl">导入</md-filled-button>
@@ -579,7 +586,6 @@
             </div>
             <div class="setting-text">
               <div class="setting-label">启用链式代理</div>
-              <div class="setting-desc">启用后，出口 IP 为自有代理</div>
             </div>
             <button class="glass-switch" id="chainEnabledSwitch" role="switch" aria-checked="false" aria-label="启用链式代理"><span class="gs-handle"></span></button>
           </div>
@@ -623,6 +629,49 @@
             <md-filled-button id="cloudClear" hidden>清除</md-filled-button>
           </div>
         </div>
+
+        <div class="cidr-page" id="usbPage" style="display:none">
+          <div class="cidr-page-header">
+            <md-icon-button id="usbBack" aria-label="返回">
+              <md-icon>arrow_back</md-icon>
+            </md-icon-button>
+            <h2>USB 共享</h2>
+          </div>
+          <p class="cidr-hint">手机开启 USB 调试并连接电脑，使用 v2rayNG 或 FlClash 一键导入（v2rayNG 需要手动设置全局代理）。开启 VPN 后手机全部流量经 USB 连接电脑免流。需要 adb（Android platform-tools）</p>
+          <div class="setting-item">
+            <div class="setting-icon">
+              <md-icon>toggle_on</md-icon>
+            </div>
+            <div class="setting-text">
+              <div class="setting-label">启用 USB 共享</div>
+            </div>
+            <button class="glass-switch" id="usbShareSwitch" role="switch" aria-checked="false" aria-label="启用 USB 共享"><span class="gs-handle"></span></button>
+          </div>
+          <md-divider></md-divider>
+          <div class="setting-item">
+            <div class="setting-text">
+              <div class="setting-label">运行状态</div>
+              <div class="setting-desc" id="usbStatusLine">未启用</div>
+            </div>
+            <md-filled-button id="usbCopyLink" hidden>复制链接</md-filled-button>
+            <md-filled-button id="usbSendLink" hidden>发送到 v2rayNG</md-filled-button>
+            <md-filled-button id="usbSendFlClash" hidden>发送到 FlClash</md-filled-button>
+          </div>
+          <md-divider></md-divider>
+          <br>
+          <p class="cidr-hint">adb 路径（留空自动探测）</p>
+          <div class="cidr-input-row">
+            <md-outlined-text-field id="adbPathInput" label="例如 C:\platform-tools\adb.exe" autocomplete="off"></md-outlined-text-field>
+            <md-filled-button id="saveAdbPath">保存</md-filled-button>
+          </div>
+          <md-divider></md-divider>
+          <div class="setting-item">
+            <div class="setting-text">
+              <div class="setting-label">VLESS 导入链接</div>
+              <div class="setting-desc" id="usbLinkText" style="word-break:break-all">启用 USB 共享后生成</div>
+            </div>
+          </div>
+        </div>
       </section>
 
       </div><!-- /view-stack -->
@@ -633,7 +682,7 @@
   <aside class="log-drawer" id="logDrawer" aria-label="运行日志" inert>
     <div class="drawer-header">
       <h2>运行日志</h2>
-      <md-text-button id="copyLogs" class="drawer-copy">复制日志</md-text-button>
+      <md-text-button id="copyLogs" class="drawer-copy">复制</md-text-button>
       <md-icon-button id="closeLogs" aria-label="关闭日志">
         <md-icon>close</md-icon>
       </md-icon-button>
@@ -653,15 +702,6 @@
       <md-circular-progress id="fabProgress" class="fab-progress" indeterminate hidden></md-circular-progress>
       <span class="fab-label">测试延迟</span>
     </button>
-  </div>
-
-  <div class="net-dialog-scrim" inert id="netDialogScrim">
-    <div class="net-dialog" role="alertdialog" aria-labelledby="netDialogTitle">
-      <md-icon class="net-dialog-icon">language</md-icon>
-      <h3 id="netDialogTitle">当前网络不支持免流</h3>
-      <p>未检测到 IPv6 地址，或 IPv6 不属于教育网。请连接支持 IPv6 的校园网后再启动免流模式。</p>
-      <md-filled-button id="netDialogOk">知道了</md-filled-button>
-    </div>
   </div>
 
   <div class="net-dialog-scrim" inert id="quitDialogScrim">
@@ -788,9 +828,9 @@
           <section class="guide-page" data-guide-page="0">
             <p>本软件开源免费</p>
             <ul class="guide-tips">
-              <li><md-icon>lan</md-icon><span>需要教育网 IPv6 网络，校外或纯 IPv4 无法免流</span></li>
+              <li><md-icon>lan</md-icon><span>需要教育网 IPv6 网络，纯 IPv4 无法使用</span></li>
               <li><md-icon>download</md-icon><span>首次使用需下载约 12 MB 定制内核</span></li>
-              <li><md-icon><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2zm-2 1H8v-6c0-2.48 1.51-4.5 4-4.5s4 2.02 4 4.5v6z"/></svg></md-icon><span>关闭窗口会驻留托盘，托盘右键可退出</span></li>
+              <li><md-icon><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2zm-2 1H8v-6c0-2.48 1.51-4.5 4-4.5s4 2.02 4 4.5v6z"/></svg></md-icon><span>关闭窗口最小化至托盘，右键可退出</span></li>
             </ul>
             <p class="guide-note">继续使用即代表你同意<a class="guide-link" id="guideAgreementLink" href="https://freev6.cc.cd/about/agreement">用户协议</a>与<a class="guide-link" id="guidePrivacyLink" href="https://freev6.cc.cd/about/privacy">隐私政策</a></p>
           </section>

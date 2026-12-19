@@ -6,7 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { decideCoreRow } = require('../web/lib/settings-decisions.js');
+const { decideCoreRow, decideUsbShare } = require('../web/lib/settings-decisions.js');
 
 test('offline helper: no pill, no button', () => {
   const row = decideCoreRow({ helperOnline: false, runtimeChecked: false, runtimePresent: false, runtimeVersion: '', coreUpdate: null, appVersion: '1.0.0' });
@@ -85,4 +85,70 @@ test('checked but absent runtime with an update still offers the download', () =
   assert.equal(row.pillVisible, false);
   assert.equal(row.showButton, true);
   assert.equal(row.buttonLabel, '下载');
+});
+
+// ── USB 共享子页状态决策 ─────────────────────────────────────────────
+
+test('usb share: disabled shows 未启用 and hides the link', () => {
+  const row = decideUsbShare({ usbShare: false, proxyRunning: false, usbInfo: { enabled: false, applied: false } });
+  assert.equal(row.statusText, '未启用');
+  assert.equal(row.showLink, false);
+  assert.equal(row.linkText, '启用后生成');
+  assert.equal(row.canSend, false);
+  assert.equal(row.isError, false);
+});
+
+test('usb share: disabled hides a stale link too', () => {
+  const row = decideUsbShare({
+    usbShare: false, proxyRunning: false,
+    usbInfo: { enabled: false, applied: false, vlessLink: 'vless://x@127.0.0.1:17891#FreeV6-USB' },
+  });
+  assert.equal(row.statusText, '未启用');
+  assert.equal(row.showLink, false);
+  assert.equal(row.linkText, '启用后生成');
+  assert.equal(row.canSend, false);
+});
+
+test('usb share: enabled but not running yet waits for proxy start', () => {
+  const row = decideUsbShare({
+    usbShare: true, proxyRunning: false,
+    usbInfo: { enabled: true, applied: false, vlessLink: 'vless://x@127.0.0.1:17891#FreeV6-USB' },
+  });
+  assert.equal(row.statusText, '启动免流时自动建立隧道');
+  assert.equal(row.showLink, true);
+  assert.equal(row.linkText, 'vless://x@127.0.0.1:17891#FreeV6-USB');
+  assert.equal(row.canSend, true);
+});
+
+test('usb share: applied tunnel reports success', () => {
+  const row = decideUsbShare({
+    usbShare: true, proxyRunning: true,
+    usbInfo: { enabled: true, applied: true, vlessLink: 'vless://x@127.0.0.1:17891#FreeV6-USB' },
+  });
+  assert.match(row.statusText, /隧道已建立/);
+  assert.equal(row.isError, false);
+});
+
+test('usb share: stale applied state is ignored once the proxy has stopped', () => {
+  const row = decideUsbShare({
+    usbShare: true, proxyRunning: false,
+    usbInfo: { enabled: true, applied: true, vlessLink: 'vless://x@127.0.0.1:17891#FreeV6-USB' },
+  });
+  assert.equal(row.statusText, '启动免流时自动建立隧道');
+  assert.equal(row.isError, false);
+});
+
+test('usb share: no-device and failed reasons are surfaced', () => {
+  const noDevice = decideUsbShare({ usbShare: true, proxyRunning: true, usbInfo: { applied: false, reason: 'no-device' } });
+  assert.match(noDevice.statusText, /未检测到已授权的 USB 调试设备/);
+  assert.equal(noDevice.isError, false);
+  const failed = decideUsbShare({ usbShare: true, proxyRunning: true, usbInfo: { applied: false, reason: 'failed', error: '未找到 adb' } });
+  assert.equal(failed.statusText, '未找到 adb');
+  assert.equal(failed.isError, true);
+});
+
+test('usb share: running without a reason yet is pending', () => {
+  const row = decideUsbShare({ usbShare: true, proxyRunning: true, usbInfo: null });
+  assert.equal(row.statusText, '等待建立隧道');
+  assert.equal(row.showLink, false);
 });

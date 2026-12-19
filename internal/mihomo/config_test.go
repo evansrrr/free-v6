@@ -19,6 +19,9 @@ func TestRenderMasqueConfig(t *testing.T) {
 		"log-level: error", "mode: rule", "tun:", "enable: true",
 		// 固定设备名：ICS 热点共享按 FreeV6TUN 识别 TUN 适配器
 		"device: FreeV6TUN",
+		// 与热点/以太网 1500 对齐：mihomo 默认 9000 会在 ICS 转发时触发
+		// 分片/PMTU 黑洞，手机经热点下载被压到 1MB/s 以下
+		"mtu: 1500",
 		"♻️ 自动选择", "🔄 故障转移", "rule-providers:", "RULE-SET,banad,🛑 全球拦截", "rules:",
 		"2606:4700:4700::1111", "2606:4700:4700::1001", "2400:3200::1", "2400:3200:baba::1",
 	} {
