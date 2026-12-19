@@ -6,6 +6,8 @@
 //! - local-time formatting for helper.log lines (GetLocalTime — std has UTC
 //!   only, and one local timestamp doesn't justify a chrono dependency)
 //! - the update-setup path lookup (mirrors updateSetupDest in the helper)
+//! - process-table selection behind the dashboard memory card and the
+//!   stale-helper reap (pure: the Windows sampler in main.rs feeds it rows)
 
 // RtlGenRandom: one Advapi32 syscall for OS-grade randomness. Raw Win32 FFI
 // per the hotkey block's rationale — no extra crate, Cargo.lock untouched.
@@ -91,6 +93,116 @@ pub fn log_tail(body: &[u8], keep: usize) -> &[u8] {
     }
 }
 
+/// Image names the desktop shell recognizes in the process table.
+pub const WEBVIEW_EXE: &str = "msedgewebview2.exe";
+pub const HELPER_EXE: &str = "freev6-helper.exe";
+
+/// How a process image is classified for the shell's bookkeeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessKind {
+    Other,
+    /// WebView2 runtime process — part of the dashboard's app-memory tree.
+    WebView,
+    /// freev6-helper.exe — waited for / cleaned up around updates and exit.
+    Helper,
+}
+
+/// One row of the process table, reduced to what the shell needs.
+///
+/// `parent_pid` and `private_working_set` are only filled for rows the Windows
+/// sampler actually opened (WebView2 children, the desktop process, the
+/// kernel); every other row only contributes its image classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub private_working_set: u64,
+    pub kind: ProcessKind,
+}
+
+/// Classify a full NT image path (as returned by the kernel's
+/// SystemProcessIdInformation class, e.g. `\Device\HarddiskVolume3\...\x.exe`)
+/// by its file name, ASCII case-insensitively.
+pub fn classify_image_utf16(path: &[u16]) -> ProcessKind {
+    let name = path
+        .rsplit(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
+        .next()
+        .unwrap_or(path);
+    if wide_eq_ascii(name, WEBVIEW_EXE) {
+        ProcessKind::WebView
+    } else if wide_eq_ascii(name, HELPER_EXE) {
+        ProcessKind::Helper
+    } else {
+        ProcessKind::Other
+    }
+}
+
+fn wide_eq_ascii(wide: &[u16], ascii: &str) -> bool {
+    wide.len() == ascii.len()
+        && wide
+            .iter()
+            .zip(ascii.bytes())
+            .all(|(&unit, byte)| unit < 128 && (unit as u8).eq_ignore_ascii_case(&byte))
+}
+
+/// 应用段专用工作集：主进程 + 其下所有 msedgewebview2.exe 子孙进程的合计。
+///
+/// 只沿 WebView2 子进程向下展开（Chromium 的 browser → renderer/GPU 都是
+/// msedgewebview2.exe）；壳自己拉起的非 WebView 子进程（helper 等）不计入。
+/// kernel_pid 命中时跳过：内核段单独统计，避免重复计入。
+pub fn app_private_working_set(rows: &[ProcessRow], root_pid: u32, kernel_pid: Option<u32>) -> u64 {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut by_pid: HashMap<u32, &ProcessRow> = HashMap::with_capacity(rows.len());
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for row in rows {
+        by_pid.insert(row.pid, row);
+        children.entry(row.parent_pid).or_default().push(row.pid);
+    }
+
+    let mut total = by_pid
+        .get(&root_pid)
+        .map(|row| row.private_working_set)
+        .unwrap_or(0);
+    let mut seen: HashSet<u32> = HashSet::from([root_pid]);
+    let mut queue: VecDeque<u32> = VecDeque::from([root_pid]);
+    while let Some(parent) = queue.pop_front() {
+        let Some(kids) = children.get(&parent) else {
+            continue;
+        };
+        for &pid in kids {
+            if pid == 0 || !seen.insert(pid) || Some(pid) == kernel_pid {
+                continue;
+            }
+            let Some(row) = by_pid.get(&pid) else {
+                continue;
+            };
+            if row.kind != ProcessKind::WebView {
+                continue;
+            }
+            total = total.saturating_add(row.private_working_set);
+            queue.push_back(pid);
+        }
+    }
+    total
+}
+
+/// 所有 freev6-helper.exe 的 PID（保持扫描顺序）。
+pub fn helper_pids(rows: &[ProcessRow]) -> Vec<u32> {
+    rows.iter()
+        .filter(|row| row.kind == ProcessKind::Helper)
+        .map(|row| row.pid)
+        .collect()
+}
+
+/// 指定 PID 的专用工作集；不在表中或未能采样时为 0。
+pub fn private_working_set_of(rows: &[ProcessRow], pid: u32) -> u64 {
+    rows.iter()
+        .find(|row| row.pid == pid)
+        .map(|row| row.private_working_set)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +274,95 @@ mod tests {
     fn log_tail_keeps_everything_when_under_the_limit() {
         let body = "short\n".as_bytes();
         assert_eq!(log_tail(body, 4096), body);
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn row(pid: u32, parent_pid: u32, kind: ProcessKind, megabytes: u64) -> ProcessRow {
+        ProcessRow {
+            pid,
+            parent_pid,
+            kind,
+            private_working_set: megabytes * 1024 * 1024,
+        }
+    }
+
+    // 内核给的映像名是完整 NT 路径；分类必须只看文件名，且大小写不敏感。
+    #[test]
+    fn classifies_image_paths_by_basename() {
+        let webview = wide(
+            r"\Device\HarddiskVolume3\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.55\msedgewebview2.exe",
+        );
+        assert_eq!(classify_image_utf16(&webview), ProcessKind::WebView);
+        assert_eq!(
+            classify_image_utf16(&wide(r"C:\FreeV6\freev6-helper.exe")),
+            ProcessKind::Helper
+        );
+        assert_eq!(
+            classify_image_utf16(&wide(r"C:\x\MSEDGEWEBVIEW2.EXE")),
+            ProcessKind::WebView
+        );
+        assert_eq!(
+            classify_image_utf16(&wide(r"C:\x\msedgewebview2.exe.bak")),
+            ProcessKind::Other
+        );
+        assert_eq!(
+            classify_image_utf16(&wide(r"C:\x\freev6-desktop.exe")),
+            ProcessKind::Other
+        );
+        assert_eq!(classify_image_utf16(&[]), ProcessKind::Other);
+    }
+
+    // 应用段只算 root 与沿 WebView2 链可达的子孙；非 WebView 子进程及其
+    // 后代不计，别的应用的 WebView2 进程也不计。
+    #[test]
+    fn app_tree_sums_root_and_webview_descendants_only() {
+        const MB: u64 = 1024 * 1024;
+        let rows = vec![
+            row(100, 1, ProcessKind::Other, 2),    // desktop root
+            row(200, 100, ProcessKind::WebView, 50), // browser
+            row(201, 200, ProcessKind::WebView, 30), // renderer
+            row(202, 200, ProcessKind::WebView, 5),  // gpu
+            row(300, 100, ProcessKind::Helper, 38),  // 壳的 helper：不算，也不向下走
+            row(301, 300, ProcessKind::WebView, 99), // helper 的子进程不属于应用树
+            row(400, 999, ProcessKind::WebView, 7),  // 另一个应用的 WebView2
+        ];
+        assert_eq!(app_private_working_set(&rows, 100, None), (2 + 50 + 30 + 5) * MB);
+    }
+
+    // 内核段单独统计：kernel_pid 命中时不并入应用段。未知 PID 取 0。
+    #[test]
+    fn app_tree_skips_kernel_and_unknown_pids() {
+        const MB: u64 = 1024 * 1024;
+        let rows = vec![
+            row(100, 0, ProcessKind::Other, 2),
+            row(200, 100, ProcessKind::WebView, 50),
+            row(201, 200, ProcessKind::WebView, 30),
+        ];
+        assert_eq!(app_private_working_set(&rows, 100, Some(200)), 2 * MB);
+        assert_eq!(private_working_set_of(&rows, 201), 30 * MB);
+        assert_eq!(private_working_set_of(&rows, 999), 0);
+    }
+
+    // 自引用/环路不能把 BFS 拖死；root 不在表中时返回 0 而不是 panic。
+    #[test]
+    fn app_tree_survives_self_parent_and_missing_root() {
+        const MB: u64 = 1024 * 1024;
+        let rows = vec![row(101, 101, ProcessKind::WebView, 9)];
+        assert_eq!(app_private_working_set(&rows, 101, None), 9 * MB);
+        assert_eq!(app_private_working_set(&rows, 404, None), 0);
+    }
+
+    #[test]
+    fn helper_pids_only_returns_helper_images() {
+        let rows = vec![
+            row(7, 1, ProcessKind::Helper, 0),
+            row(8, 1, ProcessKind::WebView, 0),
+            row(9, 1, ProcessKind::Helper, 0),
+            row(10, 1, ProcessKind::Other, 0),
+        ];
+        assert_eq!(helper_pids(&rows), vec![7, 9]);
     }
 }
