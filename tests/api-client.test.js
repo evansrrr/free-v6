@@ -197,3 +197,182 @@ test('the fallback tier still covers a long start when the table is missing', ()
   if (saved === undefined) delete globalThis.FreeV6ApiTimeouts;
   else globalThis.FreeV6ApiTimeouts = saved;
 });
+
+// ---- 评审修正（#11–#14）：刷新端口后的超时/失败/并发语义 -------------------
+
+function connectionRefused() {
+  return Object.assign(new Error('connection refused'), { name: 'TypeError' });
+}
+
+test('an AbortError on the refreshed-port retry is a timeout, not a connection error', async () => {
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => {
+      if (cmd === 'get_api_token') return 'tok';
+      return 38911; // the port did not change: the refreshed retry uses the same base
+    },
+  };
+  globalThis.FreeV6ApiTimeouts = { timeoutFor: () => 30 };
+  let calls = 0;
+  globalThis.fetch = async (url, options) => {
+    calls++;
+    if (calls === 1) throw connectionRefused();
+    return new Promise((resolve, reject) => {
+      const abort = () => {
+        const e = new Error('aborted');
+        e.name = 'AbortError';
+        reject(e);
+      };
+      if (options.signal.aborted) abort();
+      else options.signal.addEventListener('abort', abort);
+    });
+  };
+  const client = loadClient();
+  await assert.rejects(
+    client.api('/status'),
+    (err) => {
+      assert.equal(err.code, 'timeout', `got ${err.code}/${err.message}`);
+      assert.match(err.message, /请求超时/);
+      return true;
+    },
+  );
+  assert.equal(calls, 2, 'initial attempt + one refreshed retry, never the legacy fallback');
+  delete globalThis.FreeV6ApiTimeouts;
+});
+
+test('a failed refreshed-port retry surfaces its own error and never falls back to or pins 13335', async () => {
+  const seen = [];
+  let portQueries = 0;
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => {
+      if (cmd === 'get_api_token') return 'tok';
+      portQueries++;
+      return portQueries === 1 ? 38911 : 38912;
+    },
+  };
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    seen.push(target);
+    if (target.startsWith('http://127.0.0.1:38912/')) {
+      throw Object.assign(new Error('refreshed port dropped'), { name: 'TypeError' });
+    }
+    throw connectionRefused();
+  };
+  const client = loadClient();
+  // The reserved port died and the host published the fallback port 38912; the
+  // retry on 38912 fails with its own connection error, which must surface.
+  const err = await client.api('/status').then(
+    () => assert.fail('a failed refreshed retry must reject'),
+    (e) => e,
+  );
+  assert.equal(err.message, 'refreshed port dropped');
+  assert.deepEqual(seen, [
+    'http://127.0.0.1:38911/api/v1/status',
+    'http://127.0.0.1:38912/api/v1/status',
+  ]);
+  assert.ok(!seen.some((u) => u.includes(':13335/')), 'legacy base must not be tried');
+  // The session base stays on the refreshed port: the next request still
+  // targets 38912 and, when it recovers, succeeds without ever pinning 13335.
+  seen.length = 0;
+  globalThis.fetch = async (url) => {
+    seen.push(String(url));
+    return respond(200, { ok: true });
+  };
+  assert.deepEqual(await client.api('/status'), { ok: true });
+  assert.deepEqual(seen, ['http://127.0.0.1:38912/api/v1/status']);
+});
+
+test('two concurrent requests on the same dead port both retry the refreshed port', async () => {
+  const seen = [];
+  let initialFetches = 0;
+  let releaseInitial;
+  const initialGate = new Promise((resolve) => { releaseInitial = resolve; });
+  let portQueries = 0;
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => {
+      if (cmd === 'get_api_token') return 'tok';
+      portQueries++;
+      return portQueries <= 2 ? 38911 : 38912;
+    },
+  };
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    seen.push(target);
+    if (target.startsWith('http://127.0.0.1:38911/')) {
+      // Hold both first attempts until both requests are in flight, so each
+      // has already captured its own sentBase before any refresh is published.
+      initialFetches++;
+      if (initialFetches === 2) releaseInitial();
+      await initialGate;
+      throw connectionRefused();
+    }
+    if (target.startsWith('http://127.0.0.1:38912/')) {
+      return respond(200, { ok: true, via: 'fresh' });
+    }
+    throw new Error(`unexpected fetch ${target}`);
+  };
+  const client = loadClient();
+  const [a, b] = await Promise.all([client.api('/status'), client.api('/status')]);
+  assert.deepEqual(a, { ok: true, via: 'fresh' });
+  assert.deepEqual(b, { ok: true, via: 'fresh' });
+  const fresh = seen.filter((u) => u.startsWith('http://127.0.0.1:38912/api/v1/status'));
+  assert.equal(fresh.length, 2, `both requests must retry the refreshed port, saw ${seen.join(', ')}`);
+  assert.ok(!seen.some((u) => u.includes(':13335/')), `no legacy fallback when a new port was found: ${seen.join(', ')}`);
+  // An extra request confirms apiBase converged on the refreshed port.
+  await client.api('/status');
+  assert.equal(seen[seen.length - 1], 'http://127.0.0.1:38912/api/v1/status');
+});
+
+test('a slow legacy success does not overwrite a base another request already published', async () => {
+  const seen = [];
+  let hostPort = 38911;
+  let releaseLegacy;
+  const legacyCalls = [];
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => (cmd === 'get_api_token' ? 'tok' : hostPort),
+  };
+  globalThis.fetch = (url) => {
+    const target = String(url);
+    seen.push(target);
+    if (target.startsWith('http://127.0.0.1:38911/')) {
+      return Promise.reject(connectionRefused());
+    }
+    if (target.startsWith('http://127.0.0.1:13335/')) {
+      legacyCalls.push(target);
+      if (legacyCalls.length === 1) {
+        // Request A's legacy fallback parks here until the test releases it.
+        return new Promise((resolve) => { releaseLegacy = () => resolve(respond(200, { via: 'legacy' })); });
+      }
+      return Promise.resolve(respond(200, { via: 'legacy' }));
+    }
+    if (target.startsWith('http://127.0.0.1:38912/')) {
+      return Promise.resolve(respond(200, { via: 'fresh' }));
+    }
+    return Promise.reject(new Error(`unexpected fetch ${target}`));
+  };
+  const client = loadClient();
+  const requestA = client.api('/status');
+  for (let i = 0; i < 200 && legacyCalls.length === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(legacyCalls.length, 1, 'A fell back to legacy and is parked there');
+  assert.ok(seen.includes('http://127.0.0.1:38911/api/v1/status'), 'A first tried the reserved port');
+
+  // While A is parked on legacy, the host publishes helper port 38912 and
+  // request B lands on it.
+  hostPort = 38912;
+  assert.deepEqual(await client.api('/status'), { via: 'fresh' });
+
+  // A's slow legacy response arrives after B published the newer base.
+  releaseLegacy();
+  assert.deepEqual(await requestA, { via: 'legacy' });
+
+  // The session must still point at 38912: the legacy pin cannot win.
+  assert.deepEqual(await client.api('/status'), { via: 'fresh' });
+  assert.equal(legacyCalls.length, 1, 'later requests must not go to the legacy port');
+  assert.ok(seen.includes('http://127.0.0.1:38912/api/v1/status'));
+});
+

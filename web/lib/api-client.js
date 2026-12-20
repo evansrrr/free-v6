@@ -70,6 +70,11 @@
   async function api(path, options = {}) {
     if (apiToken === null) apiToken = await loadApiToken();
     if (apiBase === null) apiBase = (await loadApiBase()) || DEFAULT_API_BASE;
+    // The base this request actually sends to. Concurrent requests share the
+    // module-level apiBase, so a retry must compare any refreshed port against
+    // this request's own base — not against a value another request just
+    // published — and must only publish when it still owns the shared slot.
+    const sentBase = apiBase;
 
     // 每个请求自带截止时间：helper 挂死时调用方不能永远等下去（/status 轮询会
     // 一直排队，节点列表会停在旧数据上）。fetch 与其后的 body 读取共用这个
@@ -89,8 +94,9 @@
       });
     try {
       let response;
+      let responseBase = sentBase;
       try {
-        response = await doFetch(apiBase, apiToken);
+        response = await doFetch(sentBase, apiToken);
       } catch (err) {
         // 超时不是"端口不对"。回落 13335 会让等待翻倍，而且 13335 上的旧 helper
         // 也不会更快——只对连接失败回落。
@@ -98,28 +104,46 @@
         // helper 绑定预留端口失败时会回退到系统新分配的端口，并把真实端口写进
         // state/helper.port（壳的 get_helper_port 读的就是它）。连接失败时重取
         // 一次 base：端口变了就换到新端口再试；没变才走原来的 13335 回落。
+        let refreshed = null;
         try {
-          const refreshed = await loadApiBase();
-          if (refreshed && refreshed !== apiBase) {
-            apiBase = refreshed;
-            response = await doFetch(apiBase, apiToken);
-          }
+          refreshed = await loadApiBase();
         } catch (_) {
-          response = undefined;
+          refreshed = null;
         }
-        if (!response) {
+        if (refreshed && refreshed !== sentBase) {
+          if (apiBase === sentBase) apiBase = refreshed;
+          responseBase = refreshed;
+          try {
+            response = await doFetch(refreshed, apiToken);
+          } catch (retryErr) {
+            // The new port is the helper's real address: a timeout there is a
+            // timeout, and any other failure is surfaced as-is instead of
+            // falling back to (and pinning) the legacy port for the session.
+            if (retryErr && retryErr.name === 'AbortError') {
+              throw apiTimeoutError(path, timeoutMs);
+            }
+            throw retryErr;
+          }
+        } else {
           // A dead reserved port means either a not-yet-up helper or a mixed build:
           // the shell dials a random port but the un-replaced old helper still sits
           // on 13335. Retry once on the legacy port and remember it for this session
           // so every later request (status polling, start/stop) reaches the helper.
           // Both helpers read FREEV6_API_TOKEN from the shell, so the token still
-          // matches — no need to reload it here.
+          // matches — no need to reload it here. Only taken when no new port was
+          // found: a failed refreshed-port retry must not land here.
           const legacy = DEFAULT_API_BASE;
-          if (apiBase === legacy) throw err;
+          if (sentBase === legacy) throw err;
           try {
             response = await doFetch(legacy, apiToken);
-            apiBase = legacy;
-          } catch (_) {
+            responseBase = legacy;
+            // A slow legacy success must not overwrite a newer base another
+            // request published meanwhile (nor pin legacy over it).
+            if (apiBase === sentBase) apiBase = legacy;
+          } catch (legacyErr) {
+            if (legacyErr && legacyErr.name === 'AbortError') {
+              throw apiTimeoutError(path, timeoutMs);
+            }
             throw err; // original error: the reserved port is the expected one
           }
         }
@@ -130,7 +154,14 @@
         const fresh = await loadApiToken();
         if (fresh && fresh !== apiToken) {
           apiToken = fresh;
-          response = await doFetch(apiBase, apiToken);
+          try {
+            response = await doFetch(responseBase, apiToken);
+          } catch (retryErr) {
+            if (retryErr && retryErr.name === 'AbortError') {
+              throw apiTimeoutError(path, timeoutMs);
+            }
+            throw retryErr;
+          }
         }
       }
       // 204/空体不是错误，但也不能让 JSON.parse 的报错盖住状态码。
