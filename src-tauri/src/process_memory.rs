@@ -56,7 +56,10 @@ struct SystemProcessIdInformation {
 /// 采样一次仪表盘内存：应用树（主进程 + WebView2 子孙）与内核的专用工作集。
 pub fn sample(kernel_pid: Option<u32>) -> MemoryUsage {
     let root_pid = std::process::id();
-    let pids = enum_processes();
+    let Ok(pids) = enum_processes() else {
+        // 仪表盘内存只是展示值：枚举失败时显示 0，不参与安全判定。
+        return MemoryUsage { app: 0, kernel: 0 };
+    };
     let mut rows = Vec::with_capacity(pids.len());
     let mut name_buf = vec![0u16; IMAGE_NAME_CAPACITY];
     for pid in pids {
@@ -99,9 +102,11 @@ pub fn sample(kernel_pid: Option<u32>) -> MemoryUsage {
 }
 
 /// 当前所有 freev6-helper.exe 的 PID（只查映像名，不打开句柄）。
-pub fn helper_pids() -> Vec<u32> {
+/// Err 表示进程表拿不到或不完整——调用方绝不能把它当成"没有 helper"。
+pub fn helper_pids() -> Result<Vec<u32>, EnumProcessesError> {
+    let pids = enum_processes()?;
     let mut name_buf = vec![0u16; IMAGE_NAME_CAPACITY];
-    let rows: Vec<ProcessRow> = enum_processes()
+    let rows: Vec<ProcessRow> = pids
         .into_iter()
         .filter(|&pid| pid != 0)
         .filter_map(|pid| {
@@ -114,17 +119,66 @@ pub fn helper_pids() -> Vec<u32> {
             })
         })
         .collect();
-    select_helper_pids(&rows)
+    Ok(select_helper_pids(&rows))
+}
+
+/// 无法取得可信的完整进程表。调用方必须把它和"空表"区分开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumProcessesError {
+    /// EnumProcesses 调用失败或没有报告所需字节数。
+    Failed,
+    /// 缓冲扩到 Win32 接口能表示的上限仍装不下全部 PID。
+    Incomplete,
+}
+
+/// Win32 EnumProcesses 的 cbNeeded 是 32 位，可表示的最大 PID 缓冲。
+const MAX_ENUM_PIDS: usize = (u32::MAX as usize) / size_of::<u32>();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnumStep {
+    /// 已完整枚举，保留前 count 个 PID。
+    Complete(usize),
+    /// 缓冲装不下：下一次按该容量重试。
+    Grow(usize),
+    /// 调用失败或没有报告任何字节：没有可信的 PID 集合。
+    Failed,
+    /// 已达到 API 可表示的最大容量仍装不下：结果不完整。
+    Incomplete,
+}
+
+fn enum_step(capacity: usize, ok: bool, needed_bytes: u32) -> EnumStep {
+    if !ok || needed_bytes == 0 {
+        return EnumStep::Failed;
+    }
+    let count = needed_bytes as usize / size_of::<u32>();
+    if count < capacity {
+        return EnumStep::Complete(count);
+    }
+    if capacity >= MAX_ENUM_PIDS {
+        return EnumStep::Incomplete;
+    }
+    // 至少翻倍、至少比报告的 count 多一个槽位，但不超过 API 可表示的
+    // 最大容量：翻倍会越过上限时，先用最大容量再试一次，而不是提前放弃。
+    let next = capacity
+        .saturating_mul(2)
+        .max(count.saturating_add(1))
+        .min(MAX_ENUM_PIDS);
+    if next <= capacity {
+        EnumStep::Incomplete
+    } else {
+        EnumStep::Grow(next)
+    }
 }
 
 /// EnumProcesses 的缓冲可能比进程数小（进程表在两次调用之间变大），
 /// 装不下时按返回的所需大小扩容重试，直到一趟枚举完整返回为止。
-/// 不能把调用次数封顶后悄悄返回空表：空表会让内存采样报 0，更糟的是
+/// 不能把调用失败或达到上限后悄悄当成空表：空表会让内存采样报 0，更糟的是
 /// `helper_pids()` 变空，`reap_stray_helpers` 与更新前检查都会误判
-/// "没有 helper 在跑"。
-fn enum_processes() -> Vec<u32> {
+/// "没有 helper 在跑"。失败/不完整一律返回 Err，由调用方决定如何降级。
+fn enum_processes() -> Result<Vec<u32>, EnumProcessesError> {
     let mut capacity = 1024usize;
     loop {
+        debug_assert!(capacity <= MAX_ENUM_PIDS);
         let mut pids = vec![0u32; capacity];
         let mut needed: u32 = 0;
         let ok = unsafe {
@@ -134,23 +188,14 @@ fn enum_processes() -> Vec<u32> {
                 &mut needed,
             )
         };
-        if ok == 0 || needed == 0 {
-            // 枚举本身失败（或返回 0 字节）：没有可信的 PID 集合。
-            return Vec::new();
-        }
-        let count = needed as usize / size_of::<u32>();
-        if count < capacity {
-            pids.truncate(count);
-            return pids;
-        }
-        // A full (or overflowing) buffer means the table grew past the buffer;
-        // double it. `count <= capacity` (count == capacity is the common full
-        // case), so `capacity << 1` strictly grows; saturate at usize::MAX to
-        // never wrap.
-        capacity = capacity.max(count).saturating_mul(2);
-        if capacity <= count || capacity > (u32::MAX as usize) / size_of::<u32>() {
-            // 32 位接口无法表达比这更大的缓冲（实际不可能有 10 亿个进程）。
-            return Vec::new();
+        match enum_step(capacity, ok != 0, needed) {
+            EnumStep::Complete(count) => {
+                pids.truncate(count);
+                return Ok(pids);
+            }
+            EnumStep::Grow(next) => capacity = next,
+            EnumStep::Failed => return Err(EnumProcessesError::Failed),
+            EnumStep::Incomplete => return Err(EnumProcessesError::Incomplete),
         }
     }
 }
@@ -314,6 +359,36 @@ mod tests {
     // helper_pids 是纯映像名筛选；测试进程本身不是 helper。
     #[test]
     fn helper_pids_does_not_include_self() {
-        assert!(!helper_pids().contains(&std::process::id()));
+        let pids = helper_pids().expect("enumerating processes must succeed");
+        assert!(!pids.contains(&std::process::id()));
+    }
+
+    // 缓冲规划：装得下就完成；装不下就扩容；连 API 可表示的最大容量都装
+    // 不下时必须是 Incomplete，调用失败必须是 Failed，绝不能悄悄变成空表。
+    #[test]
+    fn enum_step_plans_growth_up_to_api_limit_and_reports_incomplete() {
+        assert_eq!(enum_step(1024, true, 317 * 4), EnumStep::Complete(317));
+        assert_eq!(enum_step(1024, true, 1024 * 4), EnumStep::Grow(2048));
+        assert_eq!(enum_step(1024, true, 5000 * 4), EnumStep::Grow(5001));
+        assert_eq!(
+            enum_step(600_000_000, true, u32::MAX - 3),
+            EnumStep::Grow(MAX_ENUM_PIDS)
+        );
+
+        // 536,870,912 个 PID（2 GiB 缓冲）填满时，翻倍会超出 32 位 cbNeeded，
+        // 但更大的缓冲仍然可表示：应重试最大可表示容量，而不是提前报错。
+        let half = 1usize << 29;
+        assert_eq!(
+            enum_step(half, true, (half * 4) as u32),
+            EnumStep::Grow(MAX_ENUM_PIDS)
+        );
+        // 最大容量仍装满：结果不完整，返回错误而不是空表。
+        assert_eq!(
+            enum_step(MAX_ENUM_PIDS, true, (MAX_ENUM_PIDS * 4) as u32),
+            EnumStep::Incomplete
+        );
+
+        assert_eq!(enum_step(1024, false, 4096), EnumStep::Failed);
+        assert_eq!(enum_step(1024, true, 0), EnumStep::Failed);
     }
 }

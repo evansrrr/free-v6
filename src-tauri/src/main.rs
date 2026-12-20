@@ -217,9 +217,20 @@ fn update_apply(app: tauri::AppHandle) -> Result<String, String> {
     // helper, so anything left with that image name is a stray.
     reap_stray_helpers(Duration::from_secs(3));
     // 兜底：reap 之后还有 helper 活着说明杀不掉，此时安装会把 exe 写成半截。
-    if !process_memory::helper_pids().is_empty() {
-        clear_helper_stopping(&app);
-        return Err("仍有 freev6-helper 进程在运行，已中止更新。请手动退出 FreeV6 后重试。".into());
+    // 进程表枚举失败/不完整时同样不能放行：不知道是否还有 helper 占着 exe。
+    match classify_helper_pids(process_memory::helper_pids()) {
+        HelperScan::None => {}
+        HelperScan::Running => {
+            clear_helper_stopping(&app);
+            return Err(
+                "仍有 freev6-helper 进程在运行，已中止更新。请手动退出 FreeV6 后重试。".into(),
+            );
+        }
+        HelperScan::Unknown => {
+            eprintln!("update_apply: helper process scan failed or incomplete; aborting update");
+            clear_helper_stopping(&app);
+            return Err("无法确认 freev6-helper 进程是否仍在运行，已中止更新。请稍后重试。".into());
+        }
     }
 
     std::process::Command::new(&installer)
@@ -1030,19 +1041,54 @@ fn clear_helper_stopping(app: &tauri::AppHandle) {
     }
 }
 
+/// helper 进程枚举的三态结论。`Unknown`（API 失败或结果不完整）绝不能当成
+/// `None`：那会让更新误以为没有 helper 占着 exe，或让残留清理跳过强杀。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperScan {
+    None,
+    Running,
+    Unknown,
+}
+
+fn classify_helper_pids(
+    result: Result<Vec<u32>, process_memory::EnumProcessesError>,
+) -> HelperScan {
+    match result {
+        Ok(pids) if pids.is_empty() => HelperScan::None,
+        Ok(_) => HelperScan::Running,
+        Err(_) => HelperScan::Unknown,
+    }
+}
+
 /// 先等残留 helper 自己退，等不到再强杀。
 ///
 /// 单实例互斥成立时，任何还在跑的 freev6-helper.exe 都是上一任留下的孤儿。它
 /// 现在有父进程监视，父一死就会先还原网络再退出——直接 taskkill 会把这次还原
 /// 切成半截，热点客户端就此断网到下次启动。
+/// 只有明确枚举到"没有 helper"才直接返回；枚举失败/不完整按未知处理，等完
+/// 预算后照常强杀，不能因为读不到进程表就跳过清理。
 fn reap_stray_helpers(budget: Duration) {
     let deadline = Instant::now() + budget;
-    while !process_memory::helper_pids().is_empty() && Instant::now() < deadline {
+    let mut logged_unknown = false;
+    loop {
+        match classify_helper_pids(process_memory::helper_pids()) {
+            HelperScan::None => return,
+            HelperScan::Running => {}
+            HelperScan::Unknown => {
+                if !logged_unknown {
+                    eprintln!(
+                        "helper reap: process enumeration failed or incomplete; treating helper presence as unknown"
+                    );
+                    logged_unknown = true;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if !process_memory::helper_pids().is_empty() {
-        kill_stray_helpers();
-    }
+    kill_stray_helpers();
 }
 
 fn stop_helper(app: &tauri::AppHandle) {
@@ -1113,6 +1159,23 @@ mod tests {
             "wait must return as soon as the flag is set"
         );
         HELPER_TERMINATED.store(false, Ordering::Release);
+    }
+
+    // 进程表枚举失败/不完整必须归为 Unknown：更新前检查要中止、残留清理要
+    // 继续保守强杀，都不能把"读不到"当成"没有 helper"。
+    #[test]
+    fn helper_scan_distinguishes_empty_from_unknown() {
+        use process_memory::EnumProcessesError;
+        assert_eq!(classify_helper_pids(Ok(Vec::new())), HelperScan::None);
+        assert_eq!(classify_helper_pids(Ok(vec![4242])), HelperScan::Running);
+        assert_eq!(
+            classify_helper_pids(Err(EnumProcessesError::Failed)),
+            HelperScan::Unknown
+        );
+        assert_eq!(
+            classify_helper_pids(Err(EnumProcessesError::Incomplete)),
+            HelperScan::Unknown
+        );
     }
 
     // End-to-end over the real Win32 thread: enable → register, WM_HOTKEY →
