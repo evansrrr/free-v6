@@ -30,7 +30,13 @@ import (
 //     (the caller exits, exactly like the pre-takeover behavior).
 //
 // The port-ownership probe is a package variable so unit tests can drive the
-// three outcomes without spawning real Windows processes.
+// three outcomes without spawning real Windows processes. isHelperPID is the
+// matching seam for holder classification: its lookup error must stay an error
+// (not collapse to false), so bindAPIListener can fail closed instead of
+// mistaking an unreadable live helper for a foreign squatter. It is a variable
+// so tests can also simulate unreadable holders without spawning processes.
+var isHelperPID = lookupHelperPID
+
 var bindAPIListener = func(addr string) (listener net.Listener, fallbackAllowed bool, err error) {
 	listener, err = net.Listen("tcp", addr)
 	if err == nil {
@@ -60,7 +66,18 @@ var bindAPIListener = func(addr string) (listener net.Listener, fallbackAllowed 
 	if owner <= 0 {
 		return nil, false, err
 	}
-	helper := owner != 0 && owner != self && isHelperPID(owner)
+	if owner == self {
+		// Our own process in unit tests (e.g. a second Server on the same
+		// address): nothing to take over, and a fresh port is safe.
+		return nil, true, err
+	}
+	// The identity probe is fail-closed too: if the holder's image cannot be
+	// read, we cannot prove it is a harmless foreign squatter. Treat it like
+	// an unreadable live helper and never shadow it with a second helper.
+	helper, lookupErr := isHelperPID(owner)
+	if lookupErr != nil {
+		return nil, false, err
+	}
 	orphaned := helper && isOrphaned(owner)
 	if !recoverableBindConflict(owner, self, helper, orphaned) {
 		// A live helper (another instance) or an unreadable parent: never
@@ -68,8 +85,8 @@ var bindAPIListener = func(addr string) (listener net.Listener, fallbackAllowed 
 		return nil, false, err
 	}
 	if !helper {
-		// Our own process in unit tests or a foreign (non-helper) squatter:
-		// nothing to take over, and a fresh port is safe.
+		// A foreign (non-helper) squatter: nothing to take over, and a fresh
+		// port is safe.
 		return nil, true, err
 	}
 	// The holder is an orphaned helper — kill it and poll for the port.

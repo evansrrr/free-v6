@@ -8,7 +8,7 @@ import "errors"
 // before reaching any of these, but the file still has to compile so that
 // `go build ./...` and the linux CI job keep working.
 
-func isHelperPID(int) bool { return false }
+func lookupHelperPID(int) (bool, error) { return false, nil }
 
 func isOrphaned(int) bool { return false }
 

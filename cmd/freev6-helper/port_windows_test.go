@@ -26,3 +26,18 @@ func TestProcessImagePathResolvesSelf(t *testing.T) {
 		t.Fatal("processImagePath(self) returned an empty path")
 	}
 }
+
+// Kernel identity lookups keep failures separate from "confirmed not a helper"
+// so the bind probe can fail closed on an unreadable live process.
+func TestLookupHelperPIDReportsLookupFailure(t *testing.T) {
+	helper, err := lookupHelperPID(0)
+	if err == nil {
+		t.Fatalf("lookupHelperPID(0) = %v, nil; want a lookup error", helper)
+	}
+	if helper {
+		t.Fatal("a failed identity lookup must not report a confirmed helper")
+	}
+	if _, err := lookupHelperPID(os.Getpid()); err != nil {
+		t.Fatalf("lookupHelperPID(self): %v", err)
+	}
+}

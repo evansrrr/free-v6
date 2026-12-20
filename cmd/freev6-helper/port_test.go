@@ -335,6 +335,104 @@ func TestBindProbeAllowsFallbackWhenNoListenerRowExists(t *testing.T) {
 	fallbackListener.Close()
 }
 
+// A holder whose image cannot be read is not a confirmed foreign squatter: the
+// probe must fail closed with the original bind error instead of letting a
+// second helper start and shadow a live helper whose identity lookup failed.
+// Own-process and confirmed-foreign conflicts keep their fallback path.
+func TestBindProbeIdentityLookupFailures(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("owner probing is Windows-only")
+	}
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	reserved := blocker.Addr().String()
+
+	originalNetstat, originalIdentity := netstatText, isHelperPID
+	t.Cleanup(func() {
+		netstatText = originalNetstat
+		isHelperPID = originalIdentity
+	})
+	probe := bindAPIListener
+	lookupErr := errors.New("OpenProcess: Access is denied.")
+
+	t.Run("unreadable holder fails closed", func(t *testing.T) {
+		netstatText = func() (string, error) {
+			return "  TCP    " + reserved + "    0.0.0.0:0    LISTENING    4242\n", nil
+		}
+		isHelperPID = func(int) (bool, error) { return false, lookupErr }
+		listener, fallbackAllowed, bindErr := probe(reserved)
+		if bindErr == nil || listener != nil {
+			t.Fatalf("unreadable holder: listener=%v err=%v, want original bind error", listener, bindErr)
+		}
+		if fallbackAllowed {
+			t.Fatal("unreadable holder must not allow fallback: a live helper may hold the port")
+		}
+		fallbackListener, fallback, fallbackErr := listenWithFallback(reserved)
+		if fallbackErr == nil || fallback || fallbackListener != nil {
+			if fallbackListener != nil {
+				fallbackListener.Close()
+			}
+			t.Fatalf("listenWithFallback: listener=%v fallback=%v err=%v, want original bind error only", fallbackListener, fallback, fallbackErr)
+		}
+		if fallbackErr.Error() != bindErr.Error() {
+			t.Fatalf("surfaced error %q, want original %q", fallbackErr, bindErr)
+		}
+	})
+
+	t.Run("confirmed foreign squatter still allows fallback", func(t *testing.T) {
+		netstatText = func() (string, error) {
+			return "  TCP    " + reserved + "    0.0.0.0:0    LISTENING    4242\n", nil
+		}
+		calls := 0
+		isHelperPID = func(pid int) (bool, error) {
+			calls++
+			if pid != 4242 {
+				t.Errorf("identity lookup pid = %d, want 4242", pid)
+			}
+			return false, nil
+		}
+		listener, fallbackAllowed, bindErr := probe(reserved)
+		if bindErr == nil || listener != nil || !fallbackAllowed {
+			t.Fatalf("foreign squatter: listener=%v fallbackAllowed=%v err=%v, want fallback allowed with original error", listener, fallbackAllowed, bindErr)
+		}
+		if calls != 1 {
+			t.Fatalf("identity lookup calls = %d, want 1", calls)
+		}
+		fallbackListener, fallback, fallbackErr := listenWithFallback(reserved)
+		if fallbackErr != nil || !fallback || fallbackListener == nil {
+			t.Fatalf("foreign squatter fallback: listener=%v fallback=%v err=%v", fallbackListener, fallback, fallbackErr)
+		}
+		fallbackListener.Close()
+	})
+
+	t.Run("own process needs no identity lookup", func(t *testing.T) {
+		self := os.Getpid()
+		netstatText = func() (string, error) {
+			return "  TCP    " + reserved + "    0.0.0.0:0    LISTENING    " + strconv.Itoa(self) + "\n", nil
+		}
+		calls := 0
+		isHelperPID = func(int) (bool, error) {
+			calls++
+			return false, lookupErr
+		}
+		listener, fallbackAllowed, bindErr := probe(reserved)
+		if bindErr == nil || listener != nil || !fallbackAllowed {
+			t.Fatalf("own process: listener=%v fallbackAllowed=%v err=%v, want fallback allowed with original error", listener, fallbackAllowed, bindErr)
+		}
+		fallbackListener, fallback, fallbackErr := listenWithFallback(reserved)
+		if fallbackErr != nil || !fallback || fallbackListener == nil {
+			t.Fatalf("own process fallback: listener=%v fallback=%v err=%v", fallbackListener, fallback, fallbackErr)
+		}
+		fallbackListener.Close()
+		if calls != 0 {
+			t.Fatalf("own process identity lookup calls = %d, want 0", calls)
+		}
+	})
+}
+
 // A failed handshake after fallback must abort startup (error), while the same
 // failure on the reserved port is only logged and stays non-fatal.
 func TestPublishHelperPortIsFatalOnlyAfterFallback(t *testing.T) {
