@@ -51,8 +51,8 @@ func TestWinRTPowerShellScriptsParse(t *testing.T) {
 // 回归：缓存的两个 manager 只覆盖本次切换涉及的连接配置。真实热点挂在另一条
 // 配置上时两者都报 Off，旧判定会让 Test-HeatUp 忽略活着的网关 —— 切换
 // preflight 拒绝可恢复的热点、还原报 not-running 而不拉起。在线网关必须覆盖
-// 缓存的 Off/读空；同时缓存 On 的常快路径不能退回去查网关，单独读到 Starting
-// 等过渡态时也不查网关、不被改写，真正关闭时仍要能让 Test-HeatDown 成立。
+// 缓存的 Off/读空；同时缓存 On 的常快路径不能退回去查网关，单独读到 InTransition
+// 等过渡态或 Unknown 时也不查网关、不被改写，真正关闭时仍要能让 Test-HeatDown 成立。
 func TestWinRTHeatHelpersTreatOnlineGatewayAsRunningHotspot(t *testing.T) {
 	const utf8BOM = "\xef\xbb\xbf"
 	harness := `
@@ -76,7 +76,7 @@ function Invoke-HeatCase {
   $heatMgrs = @()
   foreach ($state in $States) {
     if ($null -eq $state) { $heatMgrs += $null }
-    else { $heatMgrs += [pscustomobject]@{ TetheringState = [string]$state } }
+    else { $heatMgrs += [pscustomobject]@{ TetheringOperationalState = [string]$state } }
   }
   $st = [string](Get-HeatState)
   $up = [bool](Test-HeatUp)
@@ -90,10 +90,11 @@ Invoke-HeatCase 'mixed-cached-off-live-gateway' @('Off', $null) $true
 Invoke-HeatCase 'cached-off-no-gateway' @('Off', 'Off') $false
 Invoke-HeatCase 'unknown-cached-live-gateway' @($null, $null) $true
 Invoke-HeatCase 'unknown-cached-no-gateway' @($null, $null) $false
-Invoke-HeatCase 'transitional-no-gateway' @('Starting', 'Off') $false
-Invoke-HeatCase 'transitional-live-gateway' @('Starting', 'Off') $true
-Invoke-HeatCase 'stopping-live-gateway' @('Stopping', 'On') $true
-Invoke-HeatCase 'mix-off-and-starting-live-gateway' @('Off', 'Starting') $true
+Invoke-HeatCase 'transitional-no-gateway' @('InTransition', 'Off') $false
+Invoke-HeatCase 'transitional-live-gateway' @('InTransition', 'Off') $true
+Invoke-HeatCase 'unknown-live-gateway' @('Unknown', 'Off') $true
+Invoke-HeatCase 'transitional-with-cached-on-live-gateway' @('InTransition', 'On') $true
+Invoke-HeatCase 'mix-off-and-in-transition-live-gateway' @('Off', 'InTransition') $true
 `
 	file := filepath.Join(t.TempDir(), "heat-helpers.ps1")
 	if err := os.WriteFile(file, append([]byte(utf8BOM), harness...), 0o600); err != nil {
@@ -119,12 +120,13 @@ Invoke-HeatCase 'mix-off-and-starting-live-gateway' @('Off', 'Starting') $true
 		"cached-off-no-gateway":         {"Off", false, true, "used"},
 		"unknown-cached-live-gateway":   {"On", true, false, "used"},
 		"unknown-cached-no-gateway":     {"", false, true, "used"},
-		"transitional-no-gateway":       {"Starting", false, false, "never"},
-		"transitional-live-gateway":     {"Starting", false, false, "never"},
-		// 任一缓存候选报 On 旧逻辑就返回 On，即使另一个候选仍在 Stopping。
-		"stopping-live-gateway": {"On", true, false, "never"},
-		// 首读到的非空状态是 Off、第二个候选还在 Starting：Off 组仍受网关证据约束。
-		"mix-off-and-starting-live-gateway": {"On", true, false, "used"},
+		"transitional-no-gateway":       {"InTransition", false, false, "never"},
+		"transitional-live-gateway":     {"InTransition", false, false, "never"},
+		"unknown-live-gateway":          {"Unknown", false, false, "never"},
+		// 任一缓存候选报 On 旧逻辑就返回 On，即使另一个候选仍在 InTransition。
+		"transitional-with-cached-on-live-gateway": {"On", true, false, "never"},
+		// 首读到的非空状态是 Off、第二个候选还在 InTransition：Off 组仍受网关证据约束。
+		"mix-off-and-in-transition-live-gateway": {"On", true, false, "used"},
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("expected %d heat helper results, got %d:\n%s\n--- harness ---\n%s", len(want), len(lines), output, harness)

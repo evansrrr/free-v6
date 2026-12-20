@@ -142,7 +142,7 @@ func ParsePowerShellSharing(data []byte) ([]SharingSnapshot, error) {
 
 // PowerShellHotspotDetectCommand 探测移动热点是否在运行：
 //  1. 经典信号：ICS 网关地址（192.168.137.1）落在某块网卡上；
-//  2. 新 WDI 兜底：WinRT NetworkOperatorTetheringManager.TetheringState == On。
+//  2. 新 WDI 兜底：WinRT NetworkOperatorTetheringManager.TetheringOperationalState == On。
 const PowerShellHotspotDetectCommand = psHeader + `
 $ErrorActionPreference='SilentlyContinue'
 $active=$false; $alias=''; $ip=''; $tether=$false
@@ -154,7 +154,7 @@ try {
   foreach ($p in $ni::GetConnectionProfiles()) {
     try {
       $mgr=$tm::CreateFromConnectionProfile($p)
-      if ([string]$mgr.TetheringState -eq 'On') { $tether=$true; $active=$true; break }
+      if ([string]$mgr.TetheringOperationalState -eq 'On') { $tether=$true; $active=$true; break }
     } catch {}
   }
 } catch {}
@@ -316,9 +316,9 @@ ConvertTo-Json -InputObject ([pscustomobject]@{originalProfile=$orig}) -Compress
 // winRTHeatHelpers 是切换/还原/恢复脚本共用的 tethering 状态判定与轮询。
 //
 // 旧脚本每个 tick 都对全部连接配置调用 CreateFromConnectionProfile 再读
-// TetheringState：本机 27 条配置一次要 ~0.5s，再加上 500ms 的 sleep，相当于
+// TetheringOperationalState：本机 27 条配置一次要 ~0.5s，再加上 500ms 的 sleep，相当于
 // 每秒才前进一格，是现场 4–18s 停止长尾的主要来源。现在只轮询脚本已解析出
-// 的目标 manager（原上游 / TUN / 目标上游），每 tick 只读它们的 TetheringState
+// 的目标 manager（原上游 / TUN / 目标上游），每 tick 只读它们的 TetheringOperationalState
 // （27 个全部读一遍也只要 ~6ms）。
 //
 // 但缓存的 manager 只覆盖本次切换涉及的两个连接配置：Windows 上真正在对外
@@ -329,8 +329,8 @@ ConvertTo-Json -InputObject ([pscustomobject]@{originalProfile=$orig}) -Compress
 // 私有侧网卡上，是独立于 tethering manager 的活跃证据：缓存读到的非 On 状态
 // 不得压过它。Get-HeatState 因此统一返回"有效状态"：任一缓存 manager 为 On
 // 照旧直接返回（正常路径不查网卡）；缓存都不为 On 时，只有首读到的非空状态
-// 是 Off 或全部读空，才用在线网关把它覆盖为 On。其它过渡态（Starting /
-// Stopping 等）保持原逻辑原样返回，不查网关、不被改写。tick 仍为 200ms，
+// 是 Off 或全部读空，才用在线网关把它覆盖为 On。其它过渡态（InTransition）
+// 与 Unknown 保持原逻辑原样返回，不查网关、不被改写。tick 仍为 200ms，
 // 各 Wait-Heat 的 ticks 按原总预算等比放大（8s Down / 20s Up / 10s rollback /
 // 15s restore）。
 const winRTHeatHelpers = `function Test-HeatGateway {
@@ -342,7 +342,7 @@ function Get-HeatState {
   foreach ($m in $heatMgrs) {
     if ($null -eq $m) { continue }
     try {
-      $st = [string]$m.TetheringState
+      $st = [string]$m.TetheringOperationalState
       if (-not [string]::IsNullOrWhiteSpace($st)) {
         if ($st -eq 'On') { return 'On' }
         if ($found -eq '') { $found = $st }
@@ -384,7 +384,7 @@ function Wait-Heat([string]$want, [int]$ticks) {
 // 失败回滚也就恒为空转）。现在上游由参数给定，脚本只校验它还在不在，并且
 // 必须在任何停止动作之前完成。
 //
-// 成败判定是双层的，任何一层可用即可：优先 TetheringState（读到非空值），
+// 成败判定是双层的，任何一层可用即可：优先 TetheringOperationalState（读到非空值），
 // 投影读空的机器退回热点网关 IP 探测（与 DetectHotspot 同一信号，已在
 // 故障机验证可用）。绝不读异步 op 的 .Status/GetResults —— 部分机器上
 // 该属性为空，曾把进行中的启动误判为“未完成”的假失败。
@@ -462,7 +462,7 @@ ConvertTo-Json -InputObject ([pscustomobject]@{ok=$done; stage=$stage; originalP
 // BuildWinRTRestoreScript 构造 winrt 路径的还原：停掉绑在 TUN 上的
 // tethering，再用切换前记录的上游连接配置重新拉起热点。
 // 输出 {restarted, reason}；reason 为 not-running 表示热点本就关闭（不算警告）。
-// 与切换脚本同理：双层判定（TetheringState 优先，读空退回网关 IP 探测），
+// 与切换脚本同理：双层判定（TetheringOperationalState 优先，读空退回网关 IP 探测），
 // 不读异步 op 的 .Status/GetResults。
 //
 // 热点本来就关着时不做任何事：会话期间用户可能自己把它关了，停止免流不该

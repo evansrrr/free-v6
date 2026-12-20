@@ -97,6 +97,9 @@ func TestBuildHotspotDetectCommandAndParse(t *testing.T) {
 	if !strings.Contains(cmd, "'"+DefaultHotspotGateway+"'") {
 		t.Fatalf("detect command must embed gateway literal:\n%s", cmd)
 	}
+	if !strings.Contains(cmd, "$mgr.TetheringOperationalState") || strings.Contains(cmd, ".TetheringState") {
+		t.Fatalf("detect command must read the real WinRT TetheringOperationalState member:\n%s", cmd)
+	}
 	status, err := ParseHotspotStatus([]byte(`{"active":true,"privateAlias":"Local Area Connection* 3","privateIP":"192.168.137.1","tethering":false}`))
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +161,7 @@ func TestBuildICSRestoreScript(t *testing.T) {
 }
 
 // WinRT 切换脚本：改绑目标必须是 TunDeviceName 字面量（回归：字符串拼接
-// 曾把 Go 表达式原样写进 PowerShell）；成败以 TetheringState 轮询为准，
+// 曾把 Go 表达式原样写进 PowerShell）；成败以 TetheringOperationalState 轮询为准，
 // 绝不读异步 op 的 .Status/GetResults（部分机器上该属性为空，曾把进行中
 // 的启动误判为“启动热点未完成”的假失败）；定位失败必须发生在停止之前。
 func TestBuildWinRTSwitchScript(t *testing.T) {
@@ -204,7 +207,7 @@ func TestBuildWinRTSwitchScript(t *testing.T) {
 	if !strings.Contains(script, "$stage = 'recovered'") {
 		t.Fatal("switch script must mark a successful in-script rollback")
 	}
-	for _, expected := range []string{"StartTetheringAsync", "StopTetheringAsync", "originalProfile", "TetheringState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace"} {
+	for _, expected := range []string{"StartTetheringAsync", "StopTetheringAsync", "originalProfile", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace"} {
 		if !strings.Contains(script, expected) {
 			t.Errorf("winrt switch missing %q", expected)
 		}
@@ -215,7 +218,7 @@ func TestBuildWinRTSwitchScript(t *testing.T) {
 		t.Fatal("switch script must fall back to gateway IP probing when state reads are empty")
 	}
 	if strings.Contains(script, "Wait-Op") || strings.Contains(script, "op2.Status") || strings.Contains(script, ".GetResults") {
-		t.Fatal("switch script must judge by TetheringState polling, never by async op .Status/GetResults")
+		t.Fatal("switch script must judge by TetheringOperationalState polling, never by async op .Status/GetResults")
 	}
 	// 先定位 tunP（含 not-found 抛错），再发生任何停止动作：否则热点
 	// 停了之后才发现目标不存在，就没人把它拉起来。
@@ -267,13 +270,13 @@ func TestBuildWinRTRestoreScript(t *testing.T) {
 	if !strings.Contains(script, "'WLAN'") {
 		t.Fatalf("restore must embed original profile:\n%s", script)
 	}
-	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress"} {
+	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress"} {
 		if !strings.Contains(script, expected) {
 			t.Errorf("winrt restore missing %q", expected)
 		}
 	}
 	if strings.Contains(script, "Wait-Op") || strings.Contains(script, "op2.Status") || strings.Contains(script, ".GetResults") {
-		t.Fatal("restore script must judge by TetheringState polling, never by async op .Status/GetResults")
+		t.Fatal("restore script must judge by TetheringOperationalState polling, never by async op .Status/GetResults")
 	}
 	// 单引号注入防护
 	script = BuildWinRTRestoreScript("it's wlan")
@@ -389,7 +392,7 @@ func TestBuildWinRTRecoverScript(t *testing.T) {
 }
 
 // P0-2：Wait-Heat 的每个 tick 以前都对全部连接配置重新
-// CreateFromConnectionProfile 并读 TetheringState（本机 27 条 ~0.5 s/tick），
+// CreateFromConnectionProfile 并读 TetheringOperationalState（本机 27 条 ~0.5 s/tick），
 // 再加 500 ms sleep，是停止 4–18 s 长尾的主因。现在只轮询脚本已缓存的
 // 目标 manager，tick 200 ms；各阶段 ticks 等比放大，总预算不变。
 func TestWinRTHeatPollingUsesCachedTargetManagersAndShortTick(t *testing.T) {
@@ -408,8 +411,11 @@ func TestWinRTHeatPollingUsesCachedTargetManagersAndShortTick(t *testing.T) {
 		if strings.Contains(script, "Start-Sleep -Milliseconds 500") {
 			t.Errorf("%s: old 500 ms tick must be gone", name)
 		}
-		if strings.Contains(script, "CreateFromConnectionProfile($p).TetheringState") {
+		if strings.Contains(script, "CreateFromConnectionProfile($p).TetheringOperationalState") {
 			t.Errorf("%s: per-tick manager creation must be gone", name)
+		}
+		if strings.Contains(script, ".TetheringState") || !strings.Contains(script, "$m.TetheringOperationalState") {
+			t.Errorf("%s: heat polling must read the real WinRT TetheringOperationalState member", name)
 		}
 		// 缓存的两个 manager 可能都不知道真实热点挂在另一条配置上：它们报 Off
 		// 或读空时，在线网关必须仍把状态判成 On（见 Windows 行为测试；过渡态
