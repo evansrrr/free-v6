@@ -319,10 +319,25 @@ ConvertTo-Json -InputObject ([pscustomobject]@{originalProfile=$orig}) -Compress
 // TetheringState：本机 27 条配置一次要 ~0.5s，再加上 500ms 的 sleep，相当于
 // 每秒才前进一格，是现场 4–18s 停止长尾的主要来源。现在只轮询脚本已解析出
 // 的目标 manager（原上游 / TUN / 目标上游），每 tick 只读它们的 TetheringState
-// （27 个全部读一遍也只要 ~6ms）；状态读空时仍按原逻辑退回热点网关 IP 探测。
-// tick 从 500ms 缩到 200ms，各 Wait-Heat 的 ticks 按原总预算等比放大
-// （8s Down / 20s Up / 10s rollback / 15s restore）。
-const winRTHeatHelpers = `function Get-HeatState {
+// （27 个全部读一遍也只要 ~6ms）。
+//
+// 但缓存的 manager 只覆盖本次切换涉及的两个连接配置：Windows 上真正在对外
+// 提供热点的 tethering 可能挂在另一条已保存配置（例如同网卡的另一个 Wi-Fi
+// 配置、或媒体/网络共享所用的配置）上，此时两个缓存 manager 都报 Off，单看
+// 它们会把活着的热点判成关闭 —— 切换 preflight 拒绝可恢复的热点、还原报
+// not-running 甚至不尝试拉起。热点网关 IP（$gateway）只在热点开启期间落在
+// 私有侧网卡上，是独立于 tethering manager 的活跃证据：缓存读到的非 On 状态
+// 不得压过它。Get-HeatState 因此统一返回"有效状态"：任一缓存 manager 为 On
+// 照旧直接返回（正常路径不查网卡）；缓存都不为 On 时，只有首读到的非空状态
+// 是 Off 或全部读空，才用在线网关把它覆盖为 On。其它过渡态（Starting /
+// Stopping 等）保持原逻辑原样返回，不查网关、不被改写。tick 仍为 200ms，
+// 各 Wait-Heat 的 ticks 按原总预算等比放大（8s Down / 20s Up / 10s rollback /
+// 15s restore）。
+const winRTHeatHelpers = `function Test-HeatGateway {
+  $a = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $gateway } | Select-Object -First 1
+  return ($null -ne $a)
+}
+function Get-HeatState {
   $found = ''
   foreach ($m in $heatMgrs) {
     if ($null -eq $m) { continue }
@@ -334,18 +349,20 @@ const winRTHeatHelpers = `function Get-HeatState {
       }
     } catch {}
   }
+  # 缓存的两个 manager 都没报 On，且只看到 Off 或读空：实时热点可能由另一个
+  # 连接配置承载，网关在线是热点确实开着的正面证据，覆盖这组局部读数。
+  if ($found -eq '' -or $found -eq 'Off') {
+    if (Test-HeatGateway) { return 'On' }
+  }
   return $found
 }
 function Test-HeatUp {
-  $st = Get-HeatState
-  if ($st -ne '') { return ($st -eq 'On') }
-  $a = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $gateway } | Select-Object -First 1
-  return ($null -ne $a)
+  return ((Get-HeatState) -eq 'On')
 }
 function Test-HeatDown {
   $st = Get-HeatState
-  if ($st -ne '') { return ($st -eq 'Off') }
-  return (-not (Test-HeatUp))
+  if ($st -eq '') { return $true }
+  return ($st -eq 'Off')
 }
 function Wait-Heat([string]$want, [int]$ticks) {
   for ($i = 0; $i -lt $ticks; $i++) {

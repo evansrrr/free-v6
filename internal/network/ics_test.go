@@ -411,6 +411,13 @@ func TestWinRTHeatPollingUsesCachedTargetManagersAndShortTick(t *testing.T) {
 		if strings.Contains(script, "CreateFromConnectionProfile($p).TetheringState") {
 			t.Errorf("%s: per-tick manager creation must be gone", name)
 		}
+		// 缓存的两个 manager 可能都不知道真实热点挂在另一条配置上：它们报 Off
+		// 或读空时，在线网关必须仍把状态判成 On（见 Windows 行为测试；过渡态
+		// 不在此列，保持原样返回）。
+		if !strings.Contains(script, `if ($found -eq '' -or $found -eq 'Off') {`) ||
+			!strings.Contains(script, "if (Test-HeatGateway) { return 'On' }") {
+			t.Errorf("%s: live gateway evidence must override cached Off/unknown states", name)
+		}
 	}
 
 	// 目标 manager：switch 缓存原上游与 TUN；restore/recover 缓存 TUN 与目标上游。
