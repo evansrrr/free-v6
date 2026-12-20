@@ -205,16 +205,20 @@ function connectionRefused() {
 }
 
 test('an AbortError on the refreshed-port retry is a timeout, not a connection error', async () => {
+  const seen = [];
+  let portQueries = 0;
   globalThis.FreeV6Host = {
     isAvailable: () => true,
     invoke: async (cmd) => {
       if (cmd === 'get_api_token') return 'tok';
-      return 38911; // the port did not change: the refreshed retry uses the same base
+      portQueries++;
+      return portQueries === 1 ? 38911 : 38912;
     },
   };
   globalThis.FreeV6ApiTimeouts = { timeoutFor: () => 30 };
   let calls = 0;
   globalThis.fetch = async (url, options) => {
+    seen.push(String(url));
     calls++;
     if (calls === 1) throw connectionRefused();
     return new Promise((resolve, reject) => {
@@ -237,6 +241,11 @@ test('an AbortError on the refreshed-port retry is a timeout, not a connection e
     },
   );
   assert.equal(calls, 2, 'initial attempt + one refreshed retry, never the legacy fallback');
+  assert.deepEqual(seen, [
+    'http://127.0.0.1:38911/api/v1/status',
+    'http://127.0.0.1:38912/api/v1/status',
+  ]);
+  assert.ok(!seen.some((u) => u.includes(':13335/')), 'legacy fallback must not be tried');
   delete globalThis.FreeV6ApiTimeouts;
 });
 
@@ -375,4 +384,3 @@ test('a slow legacy success does not overwrite a base another request already pu
   assert.equal(legacyCalls.length, 1, 'later requests must not go to the legacy port');
   assert.ok(seen.includes('http://127.0.0.1:38912/api/v1/status'));
 });
-
