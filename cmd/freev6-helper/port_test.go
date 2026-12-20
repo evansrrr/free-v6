@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -25,6 +27,15 @@ func TestListeningPIDPicksOnlyTheListener(t *testing.T) {
 	}
 	if pid := listeningPID("", "127.0.0.1:13335"); pid != 0 {
 		t.Fatalf("empty netstat output must yield 0, got %d", pid)
+	}
+	if pid, found := listeningOwnerPID("  TCP    127.0.0.1:13335    0.0.0.0:0    LISTENING    0\n", "127.0.0.1:13335"); pid != 0 || !found {
+		t.Fatalf("unreadable listener pid: got (%d, %v), want (0, true)", pid, found)
+	}
+	if pid, found := listeningOwnerPID("  TCP    127.0.0.1:13335    0.0.0.0:0    LISTENING    notapid\n", "127.0.0.1:13335"); pid != 0 || !found {
+		t.Fatalf("non-numeric listener pid: got (%d, %v), want (0, true)", pid, found)
+	}
+	if _, found := listeningOwnerPID("  TCP    127.0.0.1:13335    0.0.0.0:0    ESTABLISHED    7777\n", "127.0.0.1:13335"); found {
+		t.Fatal("non-listening row must not count as an owner row")
 	}
 }
 
@@ -99,5 +110,241 @@ func TestListenWithFallbackKeepsFreeReservedPort(t *testing.T) {
 	}
 	if listener.Addr().String() != reserved {
 		t.Fatalf("bound %q, want reserved %q", listener.Addr(), reserved)
+	}
+}
+
+// Only local conflicts may fall back to a fresh port. A live helper (another
+// running instance / unreadable parent) legitimately owns the reserved port:
+// falling back would start a second helper and defeat single-instance
+// protection, so that bind error must surface unchanged.
+func TestRecoverableBindConflict(t *testing.T) {
+	owner := 4242
+	self := os.Getpid()
+	cases := []struct {
+		name     string
+		owner    int
+		isHelper bool
+		orphaned bool
+		want     bool
+	}{
+		{"no owner in netstat", 0, false, false, false},
+		{"negative owner", -1, false, false, false},
+		{"owner is this process", self, true, false, true},
+		{"foreign squatter", owner, false, false, true},
+		{"proven orphaned helper", owner, true, true, true},
+		{"live helper from another instance", owner, true, false, false},
+	}
+	for _, tc := range cases {
+		if got := recoverableBindConflict(tc.owner, self, tc.isHelper, tc.orphaned); got != tc.want {
+			t.Errorf("%s: recoverable=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A hard conflict from bindAPIListener must surface as-is: no fallback bind,
+// no listener, fallback=false.
+func TestListenWithFallbackNeverShadowsALiveHelper(t *testing.T) {
+	original := bindAPIListener
+	t.Cleanup(func() { bindAPIListener = original })
+	hard := errors.New("bind: Only one usage of each socket address is normally permitted")
+	calls := 0
+	bindAPIListener = func(string) (net.Listener, bool, error) {
+		calls++
+		return nil, false, hard
+	}
+	listener, fallback, err := listenWithFallback("127.0.0.1:13335")
+	if !errors.Is(err, hard) {
+		t.Fatalf("err = %v, want original hard error", err)
+	}
+	if listener != nil || fallback {
+		t.Fatalf("hard conflict must not yield a fallback listener (fallback=%v)", fallback)
+	}
+	if calls != 1 {
+		t.Fatalf("bindAPIListener called %d times", calls)
+	}
+}
+
+// A recoverable conflict (e.g. port reserved in an excluded range, owner gone)
+// is the only case that binds a fresh loopback port.
+func TestListenWithFallbackRecoversFromRecoverableConflict(t *testing.T) {
+	original := bindAPIListener
+	t.Cleanup(func() { bindAPIListener = original })
+	bindAPIListener = func(string) (net.Listener, bool, error) {
+		return nil, true, errors.New("bind: An attempt was made to access a socket in a way forbidden by its access permissions")
+	}
+	listener, fallback, err := listenWithFallback("127.0.0.1:13335")
+	if err != nil {
+		t.Fatalf("recoverable conflict should fall back: %v", err)
+	}
+	defer listener.Close()
+	if !fallback {
+		t.Fatal("fallback=true expected")
+	}
+	if listener.Addr().String() == "127.0.0.1:13335" {
+		t.Fatal("fallback must bind a different port")
+	}
+}
+
+// atomic publish: the target is replaced with the complete new port, the
+// content is exactly "<port>\n", and no temp file is left behind.
+func TestWriteHelperPortReplacesAtomicallyWithoutTempLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	first, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if err := writeHelperPort(dir, first); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	second, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := writeHelperPort(dir, second); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, helperPortFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strconv.Itoa(second.Addr().(*net.TCPAddr).Port) + "\n"
+	if string(raw) != want {
+		t.Fatalf("helper.port = %q, want %q", raw, want)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != helperPortFileName {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("state dir contains leftovers: %v", names)
+	}
+}
+
+// A failed owner probe (netstat unavailable or an unreadable PID column) must
+// fail closed: no fallback allowed, original bind error preserved. Otherwise a
+// transient netstat failure while a live helper holds the port would start a
+// second helper behind its back. A probe that ran successfully and found no
+// LISTENING row is different: that is the excluded-port-range/race case and
+// must still be allowed to fall back.
+func TestBindProbeFailsClosedWhenOwnerIsUnreadable(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("owner probing is Windows-only")
+	}
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	reserved := blocker.Addr().String()
+
+	originalNetstat, originalBind := netstatText, bindAPIListener
+	t.Cleanup(func() {
+		netstatText = originalNetstat
+		bindAPIListener = originalBind
+	})
+	// Re-run the production probe body (captured before swapping) with a stub.
+	probe := originalBind
+
+	cases := []struct {
+		name   string
+		probe  func() (string, error)
+		reason string
+	}{
+		{"netstat unavailable", func() (string, error) { return "", errors.New("netstat not found") }, "probe command failure"},
+		{"unreadable pid", func() (string, error) {
+			return "  TCP    " + reserved + "    0.0.0.0:0    LISTENING    0\n", nil
+		}, "unreadable pid"},
+		{"non-numeric pid", func() (string, error) {
+			return "  TCP    " + reserved + "    0.0.0.0:0    LISTENING    ?????\n", nil
+		}, "non-numeric pid"},
+	}
+	for _, tc := range cases {
+		netstatText = tc.probe
+		listener, fallbackAllowed, bindErr := probe(reserved)
+		if bindErr == nil {
+			t.Fatalf("%s: bind unexpectedly succeeded", tc.name)
+		}
+		if fallbackAllowed {
+			t.Errorf("%s (%s): fallback allowed; must fail closed rather than shadow a possible live helper", tc.name, tc.reason)
+		}
+		if listener != nil {
+			listener.Close()
+			t.Errorf("%s: got a listener on an unknown-owner conflict", tc.name)
+		}
+		// listenWithFallback must surface that original error, no fresh listener.
+		fallbackListener, fallback, fallbackErr := listenWithFallback(reserved)
+		if fallbackErr == nil || fallback || fallbackListener != nil {
+			if fallbackListener != nil {
+				fallbackListener.Close()
+			}
+			t.Errorf("%s: listenWithFallback must surface the original error, got fallback=%v err=%v", tc.name, fallback, fallbackErr)
+		}
+		if fallbackErr.Error() != bindErr.Error() {
+			t.Errorf("%s: surfaced error %q, want original %q", tc.name, fallbackErr, bindErr)
+		}
+	}
+}
+
+// A successful netstat probe with no LISTENING row for the address is the
+// excluded-range / race case: no helper owns it, so fallback stays available.
+func TestBindProbeAllowsFallbackWhenNoListenerRowExists(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("owner probing is Windows-only")
+	}
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	reserved := blocker.Addr().String()
+
+	originalNetstat, originalBind := netstatText, bindAPIListener
+	t.Cleanup(func() {
+		netstatText = originalNetstat
+		bindAPIListener = originalBind
+	})
+	probe := originalBind
+	netstatText = func() (string, error) {
+		// A real netstat run succeeding with only an unrelated listening row.
+		return "  TCP    127.0.0.2:1    0.0.0.0:0    LISTENING    4\n", nil
+	}
+	listener, fallbackAllowed, bindErr := probe(reserved)
+	if bindErr == nil || listener != nil {
+		t.Fatalf("occupied reserved address must still fail bind: listener=%v err=%v", listener, bindErr)
+	}
+	if !fallbackAllowed {
+		t.Fatal("excluded-range/race fallback (probe ran, no listener row) must remain allowed")
+	}
+	fallbackListener, fallback, fallbackErr := listenWithFallback(reserved)
+	if fallbackErr != nil || !fallback || fallbackListener == nil {
+		t.Fatalf("listenWithFallback: listener=%v fallback=%v err=%v", fallbackListener, fallback, fallbackErr)
+	}
+	fallbackListener.Close()
+}
+
+// A failed handshake after fallback must abort startup (error), while the same
+// failure on the reserved port is only logged and stays non-fatal.
+func TestPublishHelperPortIsFatalOnlyAfterFallback(t *testing.T) {
+	dir := t.TempDir()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	// Occupy the target with a directory so rename cannot replace it.
+	if err := os.Mkdir(filepath.Join(dir, helperPortFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishHelperPort(dir, listener, false); err != nil {
+		t.Fatalf("reserved-port publish failure must stay non-fatal: %v", err)
+	}
+	if err := publishHelperPort(dir, listener, true); err == nil {
+		t.Fatal("fallback publish failure must be returned so startup aborts")
 	}
 }

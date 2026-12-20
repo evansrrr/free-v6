@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -148,9 +150,12 @@ func TestStartupReplayRechecksAutoStartUnderLock(t *testing.T) {
 	}
 }
 
-// PUT /settings writes autostart under settingsPutMu; the startup replay must
-// hold the same lock so the two cannot interleave their schtasks/reg calls.
-func TestStartupReplaySerializedWithSettingsPut(t *testing.T) {
+// PUT /settings writes autostart under settingsPutMu; the startup replay holds
+// the same lock while running schtasks/reg, whose budget exceeds the frontend's
+// 10s /settings deadline. Interactive saves must answer an explicit busy result
+// promptly instead of queueing behind the replay and possibly committing after
+// the client has already timed out; a retry after the replay finishes succeeds.
+func TestSettingsPutReturnsBusyWhileStartupReplayHoldsLock(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var applyCalls atomic.Int32
@@ -174,50 +179,68 @@ func TestStartupReplaySerializedWithSettingsPut(t *testing.T) {
 		t.Fatal("replay never entered applyAutoStart")
 	}
 
-	putDone := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPut, "/api/v1/settings",
-			strings.NewReader(`{"mode":"global","campusCidrs":["edu.cn"],"autoStart":true}`))
-		h.settings(rec, req)
-		putDone <- rec
-	}()
-	select {
-	case rec := <-putDone:
-		t.Fatalf("settings PUT returned (status %d) while the startup replay still held settingsPutMu", rec.Code)
-	case <-time.After(120 * time.Millisecond):
+	body := `{"mode":"global","campusCidrs":["edu.cn"],"autoStart":true}`
+	started := time.Now()
+	rec := httptest.NewRecorder()
+	h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body)))
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("settings PUT took %v behind the replay; it must answer busy before the client deadline", elapsed)
 	}
-	close(release)
-	<-replayDone
-	rec := <-putDone
-	if rec.Code != http.StatusOK {
-		t.Fatalf("settings PUT status = %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("settings PUT status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+	var busy map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &busy); err != nil {
+		t.Fatal(err)
+	}
+	if busy["code"] != "autostart-busy" || busy["error"] != "正在应用开机自启设置，请稍后重试" {
+		t.Fatalf("busy payload = %v", busy)
 	}
 	if got := applyCalls.Load(); got != 1 {
-		t.Fatalf("applyAutoStart called %d times, want exactly the replay call", got)
+		t.Fatalf("applyAutoStart called %d times while busy, want exactly the replay call", got)
+	}
+	if stored, err := h.loadSettings(); err != nil || stored.Mode != "rule" {
+		t.Fatalf("busy PUT must not change settings: stored=%+v err=%v", stored, err)
+	}
+
+	close(release)
+	<-replayDone
+	// The replay is finished and settingsPutMu is released: the retry must
+	// acquire the lock normally and persist the requested changes.
+	rec = httptest.NewRecorder()
+	h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("retry status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := applyCalls.Load(); got != 1 {
+		t.Fatalf("applyAutoStart called %d times in total, want only the replay call", got)
 	}
 	loaded, err := h.loadSettings()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if loaded.Mode != "global" || !loaded.AutoStart {
-		t.Fatalf("PUT was lost: %+v", loaded)
+		t.Fatalf("retry was lost: %+v", loaded)
 	}
 }
 
-// resetSettings must take settingsPutMu before touching the autostart state:
-// otherwise a reset could delete the task while a startup replay is still
-// creating it (or remove it before the replay re-creates it with stale data).
-func TestResetWaitsForStartupReplayBeforeRemovingAutoStart(t *testing.T) {
+// resetSettings shares settingsPutMu with the startup replay so a reset cannot
+// delete the task while the replay is still creating it. While the replay holds
+// the lock (or is queued for it) reset must answer 503 autostart-busy promptly
+// without removing autostart, and a later retry must perform the reset.
+func TestResetReturnsBusyWhileStartupReplayHoldsLock(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	removeCalled := make(chan struct{}, 1)
+	var removeCalls atomic.Int32
 	stubAutoStart(t, func(string) error {
 		entered <- struct{}{}
 		<-release
 		return nil
 	}, func() error {
-		removeCalled <- struct{}{}
+		removeCalls.Add(1)
 		return nil
 	})
 	h := &helper{root: t.TempDir()}
@@ -234,27 +257,39 @@ func TestResetWaitsForStartupReplayBeforeRemovingAutoStart(t *testing.T) {
 		t.Fatal("replay never entered applyAutoStart")
 	}
 
-	resetDone := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		rec := httptest.NewRecorder()
-		h.resetSettings(rec, httptest.NewRequest(http.MethodPost, "/api/v1/settings/reset", nil))
-		resetDone <- rec
-	}()
-	select {
-	case <-removeCalled:
-		t.Fatal("reset removed autostart while the startup replay still held settingsPutMu")
-	case <-time.After(120 * time.Millisecond):
+	started := time.Now()
+	rec := httptest.NewRecorder()
+	h.resetSettings(rec, httptest.NewRequest(http.MethodPost, "/api/v1/settings/reset", nil))
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("reset took %v behind the replay; it must answer busy before the client deadline", elapsed)
 	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("reset status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	var busy map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &busy); err != nil {
+		t.Fatal(err)
+	}
+	if busy["code"] != "autostart-busy" {
+		t.Fatalf("busy payload = %v", busy)
+	}
+	if got := removeCalls.Load(); got != 0 {
+		t.Fatalf("busy reset called removeAutoStart %d times, want 0", got)
+	}
+	if stored, err := h.loadSettings(); err != nil || !stored.AutoStart {
+		t.Fatalf("busy reset must not change settings: stored=%+v err=%v", stored, err)
+	}
+
 	close(release)
 	<-replayDone
-	rec := <-resetDone
+	// Retry after the replay finishes must reset for real.
+	rec = httptest.NewRecorder()
+	h.resetSettings(rec, httptest.NewRequest(http.MethodPost, "/api/v1/settings/reset", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("reset status = %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("reset retry status = %d: %s", rec.Code, rec.Body.String())
 	}
-	select {
-	case <-removeCalled:
-	default:
-		t.Fatal("reset never removed autostart after the replay finished")
+	if got := removeCalls.Load(); got != 1 {
+		t.Fatalf("removeAutoStart called %d times, want exactly 1 after the replay", got)
 	}
 	loaded, err := h.loadSettings()
 	if err != nil {
@@ -262,5 +297,197 @@ func TestResetWaitsForStartupReplayBeforeRemovingAutoStart(t *testing.T) {
 	}
 	if loaded.AutoStart {
 		t.Fatal("reset must persist autoStart=false")
+	}
+}
+
+// A request whose context is already canceled must not write settings or touch
+// autostart even if settingsPutMu happens to be free; the lock is released.
+func TestCanceledSettingsRequestsDoNoSideEffects(t *testing.T) {
+	var applyCalls, removeCalls atomic.Int32
+	stubAutoStart(t, func(string) error {
+		applyCalls.Add(1)
+		return nil
+	}, func() error {
+		removeCalls.Add(1)
+		return nil
+	})
+	h := &helper{root: t.TempDir()}
+	writeAutoStartSettings(t, h, false)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"mode":"global","autoStart":true}`)).WithContext(ctx)
+	h.settings(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"request-canceled"`) {
+		t.Fatalf("canceled PUT = %d %s, want 503 request-canceled", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/settings/reset", nil).WithContext(ctx)
+	h.resetSettings(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"request-canceled"`) {
+		t.Fatalf("canceled reset = %d %s, want 503 request-canceled", rec.Code, rec.Body.String())
+	}
+	if applyCalls.Load() != 0 || removeCalls.Load() != 0 {
+		t.Fatalf("canceled requests touched autostart: apply=%d remove=%d", applyCalls.Load(), removeCalls.Load())
+	}
+	loaded, err := h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Mode != "rule" || loaded.AutoStart {
+		t.Fatalf("canceled requests changed settings: %+v", loaded)
+	}
+	if !h.settingsPutMu.TryLock() {
+		t.Fatal("settingsPutMu was not released after canceled requests")
+	}
+	h.settingsPutMu.Unlock()
+}
+
+// A request waiting behind another ordinary save that gets canceled mid-wait
+// must return promptly with request-canceled and never apply its own changes.
+func TestSettingsPutCanceledWhileWaitingDoesNotSave(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var applyCalls, removeCalls atomic.Int32
+	stubAutoStart(t, func(string) error {
+		applyCalls.Add(1)
+		entered <- struct{}{}
+		<-release
+		return nil
+	}, func() error {
+		removeCalls.Add(1)
+		return nil
+	})
+	h := &helper{root: t.TempDir()}
+	writeAutoStartSettings(t, h, false)
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"autoStart":true}`)))
+		firstDone <- rec
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first PUT never reached applyAutoStart")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	secondDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"mode":"global","autoStart":false}`)).WithContext(ctx)
+		h.settings(rec, req)
+		secondDone <- rec
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case rec := <-secondDone:
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"request-canceled"`) {
+			t.Fatalf("canceled waiting PUT = %d %s, want 503 request-canceled", rec.Code, rec.Body.String())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled waiting PUT did not return promptly")
+	}
+	if removeCalls.Load() != 0 {
+		t.Fatal("a canceled PUT must not run its autostart side effect")
+	}
+	close(release)
+	rec := <-firstDone
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first PUT status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if applyCalls.Load() != 1 {
+		t.Fatalf("applyAutoStart called %d times, want 1", applyCalls.Load())
+	}
+	loaded, err := h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Mode != "rule" || !loaded.AutoStart {
+		t.Fatalf("canceled second PUT was applied: %+v", loaded)
+	}
+}
+
+// Waiting behind an ordinary save beyond settingsPutWaitBudget yields an
+// explicit settings-busy error; the waiter must not run its own side effects or
+// commit later when the lock is released.
+func TestSettingsPutWaitBudgetReturnsExplicitBusy(t *testing.T) {
+	originalBudget, originalPoll := settingsPutWaitBudget, settingsPutPollInterval
+	settingsPutWaitBudget = 40 * time.Millisecond
+	settingsPutPollInterval = 2 * time.Millisecond
+	t.Cleanup(func() {
+		settingsPutWaitBudget = originalBudget
+		settingsPutPollInterval = originalPoll
+	})
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var applyCalls, removeCalls atomic.Int32
+	stubAutoStart(t, func(string) error {
+		applyCalls.Add(1)
+		entered <- struct{}{}
+		<-release
+		return nil
+	}, func() error {
+		removeCalls.Add(1)
+		return nil
+	})
+	h := &helper{root: t.TempDir()}
+	writeAutoStartSettings(t, h, false)
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"autoStart":true}`)))
+		firstDone <- rec
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first PUT never reached applyAutoStart")
+	}
+
+	started := time.Now()
+	rec := httptest.NewRecorder()
+	h.settings(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"mode":"global","autoStart":false}`)))
+	elapsed := time.Since(started)
+	if elapsed < 40*time.Millisecond || elapsed > 500*time.Millisecond {
+		t.Fatalf("waiting PUT returned after %v, want about the 40ms budget", elapsed)
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("busy PUT status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	var busy map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &busy); err != nil {
+		t.Fatal(err)
+	}
+	if busy["code"] != "settings-busy" || !strings.Contains(busy["error"], "其他设置正在保存") {
+		t.Fatalf("busy payload = %v", busy)
+	}
+	if rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q", rec.Header().Get("Retry-After"))
+	}
+	if removeCalls.Load() != 0 {
+		t.Fatal("busy PUT must not run its autostart side effect")
+	}
+	close(release)
+	if first := <-firstDone; first.Code != http.StatusOK {
+		t.Fatalf("first PUT status = %d: %s", first.Code, first.Body.String())
+	}
+	if applyCalls.Load() != 1 {
+		t.Fatalf("applyAutoStart called %d times, want 1", applyCalls.Load())
+	}
+	// Give any (incorrect) late continuation a chance to run before checking
+	// that the timed-out waiter never committed its global mode.
+	time.Sleep(30 * time.Millisecond)
+	loaded, err := h.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Mode != "rule" || !loaded.AutoStart {
+		t.Fatalf("busy PUT committed late: %+v", loaded)
 	}
 }

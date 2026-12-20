@@ -60,9 +60,101 @@ const (
 	tunCleanupTimeout = 3 * time.Second
 )
 
+var (
+	// settingsPutWaitBudget 是交互式设置保存排在另一笔非重放事务后面时
+	// 最多等待的时间，必须明显小于前端 /settings 的 10s 默认截止
+	// （web/lib/api-timeouts.js DEFAULT_TIMEOUT_MS），让 busy 响应先于客户端
+	// 超时到达；超时后请求不会再在后台继续落盘或动任务计划。
+	settingsPutWaitBudget = 8 * time.Second
+	// settingsPutPollInterval 是等待 settingsPutMu 时的重试间隔。设置保存
+	// 是低频操作，毫秒级轮询换来请求取消/重放状态的及时响应。
+	settingsPutPollInterval = 5 * time.Millisecond
+
+	errSettingsReplayBusy    = errors.New("正在应用开机自启设置，请稍后重试")
+	errSettingsSaveBusy      = errors.New("其他设置正在保存，请稍后重试")
+	errSettingsRequestCancel = errors.New("请求已取消，设置未保存")
+)
+
+// acquireSettingsPutLock 为一次交互式设置写入（PUT /settings、reset）取得
+// settingsPutMu，返回释放函数。三种失败都不产生任何副作用：
+//   - 请求在拿到锁时或等待期间已取消（客户端断开/超时）→ 请求取消错误；
+//   - 启动自启重放正在排队或持锁 → 立即返回重放 busy，不让 schtasks/reg
+//     的预算把保存拖过前端截止时间；
+//   - 排在另一笔普通保存后超过 settingsPutWaitBudget → 返回保存 busy。
+//
+// 取得锁之后、返回之前再查一次 ctx：即使取消恰好与 TryLock 成功同时发生，
+// 也不会开始自启副作用或写入设置。
+func (h *helper) acquireSettingsPutLock(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if h.settingsPutMu.TryLock() {
+		if ctx.Err() != nil {
+			h.settingsPutMu.Unlock()
+			return nil, errSettingsRequestCancel
+		}
+		return h.settingsPutMu.Unlock, nil
+	}
+	if ctx.Err() != nil {
+		return nil, errSettingsRequestCancel
+	}
+	if h.settingsReplayActive.Load() {
+		return nil, errSettingsReplayBusy
+	}
+	deadline := time.NewTimer(settingsPutWaitBudget)
+	defer deadline.Stop()
+	ticker := time.NewTicker(settingsPutPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, errSettingsRequestCancel
+		case <-deadline.C:
+			return nil, errSettingsSaveBusy
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return nil, errSettingsRequestCancel
+			}
+			if h.settingsReplayActive.Load() {
+				return nil, errSettingsReplayBusy
+			}
+			if h.settingsPutMu.TryLock() {
+				if ctx.Err() != nil {
+					h.settingsPutMu.Unlock()
+					return nil, errSettingsRequestCancel
+				}
+				return h.settingsPutMu.Unlock, nil
+			}
+		}
+	}
+}
+
+// writeSettingsPutLockError 把加锁失败转成明确的中文错误响应：busy 用 503
+// 加机器可读 code，前端据此提示稍后重试；取消的请求同样不继续执行。
+func writeSettingsPutLockError(writer http.ResponseWriter, err error) {
+	code := "settings-lock-failed"
+	switch {
+	case errors.Is(err, errSettingsReplayBusy):
+		code = "autostart-busy"
+	case errors.Is(err, errSettingsSaveBusy):
+		code = "settings-busy"
+	case errors.Is(err, errSettingsRequestCancel):
+		code = "request-canceled"
+	}
+	if code == "autostart-busy" || code == "settings-busy" {
+		writer.Header().Set("Retry-After", "1")
+	}
+	writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": err.Error(), "code": code})
+}
+
 type helper struct {
 	root string
 	mu   sync.Mutex
+	// apiPort 是本次进程真正绑定成功的 API 端口（由 Serve 前的监听器写入）。
+	// 预留端口绑定失败回退到系统分配端口后，它与 FREEV6_API_PORT 不同；USB
+	// 共享的 adb reverse 目标必须用它，否则手机连的是没人在听的预留端口。
+	// 只在启动时、开始服务前写一次，之后只读，无需加锁。
+	apiPort int
 	// server 是本地 API 服务器，shutdown 端点用它做有界 Shutdown（不能从
 	// handler 里同步调用，所以 handler 只负责调度，见 exitAfterShutdown）。
 	server *http.Server
@@ -86,7 +178,17 @@ type helper struct {
 	// 两个 PUT /settings（或一个 reset）会在中间插进来：阶段 1 的判断会对
 	// 不上文件，阶段 3 也会覆盖对方的写入。reset 的整段（含撤销自启）与
 	// 启动时的后台自启重放也持这把锁，所有任务计划写入互斥。
+	//
+	// 交互式写入（PUT /settings、reset）不直接用 Lock 无限等：统一走
+	// acquireSettingsPutLock，有界等待并响应请求取消；自启重放占锁期间
+	// 立即返回明确的 busy（见 settingsReplayActive），避免前端 10s 截止后
+	// 报超时、后端却仍在之后动任务计划并落盘。
 	settingsPutMu sync.Mutex
+	// settingsReplayActive 标记启动自启重放正在排队/持有 settingsPutMu。
+	// 重放在锁内读设置、跑 schtasks/reg，耗时上限高于前端 /settings 的
+	// 10s 截止；交互式保存看到它就直接回 503 autostart-busy，不排在后面
+	// 等到超时。只在重放持有锁前后置位/清除（清除发生在 Unlock 之前）。
+	settingsReplayActive atomic.Bool
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
@@ -296,11 +398,20 @@ func main() {
 	}
 	addr = listener.Addr().String()
 	server.Addr = addr
+	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
+		h.apiPort = tcpAddr.Port
+	}
 	if fallbackUsed {
 		fmt.Fprintf(os.Stderr, "helper: listen fallback to %s (requested %s unavailable)\n", addr, requestedAddr)
 	}
-	if err := writeHelperPort(filepath.Join(root, "state"), listener); err != nil {
+	// 端口握手写失败时不能再假装没发生：壳会先删旧文件、再等 helper 发布
+	// 实际端口。回退到系统随机端口后预留端口真的没人听，发布失败仍继续
+	// 只会得到一个壳连不上、UI 显示"组件异常"的僵死进程，不如立刻退出让壳
+	// 按启动失败路径提示。只有保留端口可用（未回退）时写失败才无害：壳自己
+	// 就会退回预留端口。
+	if err := publishHelperPort(filepath.Join(root, "state"), listener, fallbackUsed); err != nil {
 		fmt.Fprintf(os.Stderr, "helper: publish helper.port: %v\n", err)
+		os.Exit(1)
 	}
 	// 会话起点：shell 会把这行带上时间戳写进 helper.log，排障时每个会话有
 	// 可辨认的起点（root/端口/与 shell 的对应关系都在这一行里）。
@@ -588,8 +699,14 @@ func (h *helper) resetSettings(writer http.ResponseWriter, request *http.Request
 	// /settings、启动后台自启重放串行，否则重放与 reset 会同时改任务计划，
 	// 或 reset 删完任务后又被一次并发保存把开关写回 true。
 	// 锁序 settingsPutMu → configMu → settingsMu。
-	h.settingsPutMu.Lock()
-	defer h.settingsPutMu.Unlock()
+	// 不自启重放占锁时立即回 503 autostart-busy；排在普通保存后最多等
+	// settingsPutWaitBudget，取消或超时都不撤销任务计划、不写设置。
+	release, lockErr := h.acquireSettingsPutLock(request.Context())
+	if lockErr != nil {
+		writeSettingsPutLockError(writer, lockErr)
+		return
+	}
+	defer release()
 	// 开机自启开着时撤销任务调度：先做有副作用的操作，失败则 500，
 	// 否则文件写了但自启任务还挂着。
 	if current, err := h.loadSettings(); err == nil && current.AutoStart {
@@ -693,8 +810,14 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		// 整个请求串行化：阶段 1 的判断、阶段 2 的副作用、阶段 3 的写入必须
 		// 属于同一个事务。只把副作用移出 settingsMu 是不够的——两个 PUT
 		// （或一个 reset）会在中间插进来，阶段 3 就把对方的写入覆盖掉了。
-		h.settingsPutMu.Lock()
-		defer h.settingsPutMu.Unlock()
+		// 取得锁即确认请求仍有效；等待重放/别的保存超时或取消时在这里
+		// 直接返回，阶段 1–3 都不执行。
+		release, lockErr := h.acquireSettingsPutLock(request.Context())
+		if lockErr != nil {
+			writeSettingsPutLockError(writer, lockErr)
+			return
+		}
+		defer release()
 
 		// 阶段 1（只判断，不落盘）：拿存储里的 autoStart 与本次请求比，决定
 		// 要不要动计划任务。probe 是副本，真正的合并留到阶段 3 按当时最新

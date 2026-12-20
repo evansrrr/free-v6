@@ -460,8 +460,15 @@ func (h *helper) ensureUSBShareUUID(existing string) (string, error) {
 }
 
 // helperAPIPort returns the helper's own API port (the adb reverse target for
-// the Clash profile URL the phone fetches).
-func helperAPIPort() int {
+// the Clash profile URL the phone fetches). The actual bound port comes from
+// the listener chosen at startup — after a bind fallback it differs from
+// FREEV6_API_PORT, and mapping the phone to the unavailable reserved port would
+// make FlClash fetch a dead endpoint. Only when no listener was recorded
+// (tests calling handlers directly) does it fall back to the configured env.
+func (h *helper) helperAPIPort() int {
+	if h != nil && h.apiPort > 0 {
+		return h.apiPort
+	}
 	_, port, err := net.SplitHostPort(listenAddress())
 	if err == nil {
 		if value, convErr := strconv.Atoi(port); convErr == nil && value > 0 {
@@ -571,7 +578,7 @@ func (h *helper) sendUSBShare(writer http.ResponseWriter, request *http.Request)
 		writeJSON(writer, http.StatusOK, map[string]any{"sent": true, "client": client})
 	case "flclash":
 		h.releaseUsbClaim(ctx, adb, serial, usbshare.ProfilePort)
-		profileDest := helperAPIPort()
+		profileDest := h.helperAPIPort()
 		// Pending claim first: see applyUSBShare for the crash-window reason.
 		if claimErr := h.addUSBClaim(serial, usbshare.ProfilePort, profileDest); claimErr != nil {
 			writeJSON(writer, http.StatusBadGateway, map[string]string{"error": "保存 USB 共享映射记录失败，配置端口未创建: " + claimErr.Error()})

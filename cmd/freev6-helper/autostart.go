@@ -289,9 +289,17 @@ func (h *helper) startAutoStartReapply() {
 // 后的任务路径保持最新。它与 PUT /settings、resetSettings 的自启副作用共用
 // settingsPutMu，避免并发写任务计划；拿到锁后重新读取 AutoStart，保证"启动
 // 时读到 true，用户随即关掉开关"时不会被这次延迟重放重新打开。
+//
+// 重放可能在锁内跑 schtasks/reg 数秒（最坏高于前端 /settings 的 10s 截止）。
+// settingsReplayActive 在任何等待/持锁期间为 true：交互式保存据此直接返回
+// 503 autostart-busy，而不是排到前端超时后仍在后台完成副作用和落盘。
 func (h *helper) reapplyAutoStartOnStartup() {
+	h.settingsReplayActive.Store(true)
 	h.settingsPutMu.Lock()
 	defer h.settingsPutMu.Unlock()
+	// 先清标记再解锁（defer LIFO）：锁一释放，交互式保存就不会再看到过期的
+	// busy；期间它们要么已经拿到 busy，要么会在获得锁后执行。
+	defer h.settingsReplayActive.Store(false)
 	current, err := h.loadSettings()
 	if err != nil || !current.AutoStart {
 		return

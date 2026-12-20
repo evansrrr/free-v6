@@ -446,3 +446,71 @@ func TestSendUSBShareFlClashRollsBackWhenClaimCannotBePersisted(t *testing.T) {
 		}
 	}
 }
+
+// After the reserved API port could not be bound and the helper fell back to
+// an OS-assigned port, FlClash's adb reverse must target that actual port, not
+// the unavailable reserved port parsed from FREEV6_API_PORT.
+func TestHelperAPIPortPrefersTheActualBoundPort(t *testing.T) {
+	t.Setenv("FREEV6_API_PORT", "19999")
+	h := &helper{}
+	if got := h.helperAPIPort(); got != 19999 {
+		t.Fatalf("without a bound listener, configured port expected: got %d", got)
+	}
+	h.apiPort = 54321
+	if got := h.helperAPIPort(); got != 54321 {
+		t.Fatalf("actual bound port must win over FREEV6_API_PORT: got %d", got)
+	}
+	t.Setenv("FREEV6_API_PORT", "not-a-port")
+	unbound := &helper{}
+	if got := unbound.helperAPIPort(); got != 13335 {
+		t.Fatalf("invalid configured port must default to 13335: got %d", got)
+	}
+}
+
+func TestSendUSBShareFlClashUsesActualFallbackPort(t *testing.T) {
+	t.Setenv("FREEV6_API_PORT", "19999")
+	var calls [][]string
+	live := ""
+	stubUSB(t, nil, func(_ context.Context, name string, args ...string) (string, error) {
+		calls = append(calls, append([]string{name}, args...))
+		switch {
+		case len(args) > 0 && args[0] == "devices":
+			return "List of devices attached\n3e6c7564\tdevice\n", nil
+		case len(args) > 3 && args[3] == "--list":
+			return live, nil
+		case len(args) > 3 && args[3] == "--no-rebind":
+			live = "tcp:17892 tcp:54321\n"
+			return "", nil
+		case len(args) > 3 && args[3] == "--remove":
+			live = ""
+			return "", nil
+		default:
+			return "Starting: Intent { act=android.intent.action.VIEW }\n", nil
+		}
+	})
+	h := usbClashHelper(t, true)
+	h.apiPort = 54321 // what main sets from listener.Addr() after bind fallback
+	rec := httptest.NewRecorder()
+	h.sendUSBShare(rec, httptest.NewRequest(http.MethodPost, "/api/v1/usb-share/send", bytes.NewReader([]byte(`{"client":"flclash"}`))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(calls) < 3 {
+		t.Fatalf("expected devices + reverse list + reverse, got %v", calls)
+	}
+	if got := strings.Join(calls[2], " "); got != "adb.exe -s 3e6c7564 reverse --no-rebind tcp:17892 tcp:54321" {
+		t.Fatalf("reverse must target the actual bound port, got %q", got)
+	}
+	for _, call := range calls {
+		if strings.Contains(strings.Join(call, " "), "19999") {
+			t.Fatalf("reserved unavailable port leaked into adb call: %v", call)
+		}
+	}
+	result := map[string]any{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result["sent"] != true {
+		t.Fatalf("response = %v", result)
+	}
+}
