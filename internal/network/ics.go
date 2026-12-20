@@ -330,9 +330,18 @@ ConvertTo-Json -InputObject ([pscustomobject]@{originalProfile=$orig}) -Compress
 // 不得压过它。Get-HeatState 因此统一返回"有效状态"：任一缓存 manager 为 On
 // 照旧直接返回（正常路径不查网卡）；缓存都不为 On 时，只有首读到的非空状态
 // 是 Off 或全部读空，才用在线网关把它覆盖为 On。其它过渡态（InTransition）
-// 与 Unknown 保持原逻辑原样返回，不查网关、不被改写。tick 仍为 200ms，
-// 各 Wait-Heat 的 ticks 按原总预算等比放大（8s Down / 20s Up / 10s rollback /
-// 15s restore）。
+// 与 Unknown 保持原逻辑原样返回，不查网关、不被改写。
+//
+// 过渡态/未知只说明 tethering 还没落定，并不代表热点关着。旧还原脚本把
+// Test-HeatUp 的 false 一律当成「本就关闭」（not-running），于是还原调用方
+// 把一次成功返回当成无须恢复，清理随即删掉自愈快照 —— 热点实际还开着或
+// 刚被唤醒。Test-HeatSettled / Wait-HeatSettled 专门等到可判定的状态（On、
+// Off，或缓存读空且网关也离线时的空串，与 Test-HeatDown 口径一致）；超时
+// 仍未落定时调用方必须报错并保留快照，不能当 not-running。
+//
+// tick 仍为 200ms，各 Wait-Heat 的 ticks 按原总预算等比放大（8s Down /
+// 20s Up / 10s rollback / 15s restore）；还原/恢复脚本开头等待落定另有 15s
+// 预算（75 ticks），正常已落定时首读即返回、不增加任何延迟。
 const winRTHeatHelpers = `function Test-HeatGateway {
   $a = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $gateway } | Select-Object -First 1
   return ($null -ne $a)
@@ -369,6 +378,18 @@ function Wait-Heat([string]$want, [int]$ticks) {
     $ok = $false
     if ($want -eq 'Up') { $ok = Test-HeatUp } else { $ok = Test-HeatDown }
     if ($ok) { return $true }
+    Start-Sleep -Milliseconds 200
+  }
+  return $false
+}
+function Test-HeatSettled {
+  $st = Get-HeatState
+  if ($st -eq '' -or $st -eq 'On' -or $st -eq 'Off') { return $true }
+  return $false
+}
+function Wait-HeatSettled([int]$ticks) {
+  for ($i = 0; $i -lt $ticks; $i++) {
+    if (Test-HeatSettled) { return $true }
     Start-Sleep -Milliseconds 200
   }
   return $false
@@ -461,12 +482,14 @@ ConvertTo-Json -InputObject ([pscustomobject]@{ok=$done; stage=$stage; originalP
 
 // BuildWinRTRestoreScript 构造 winrt 路径的还原：停掉绑在 TUN 上的
 // tethering，再用切换前记录的上游连接配置重新拉起热点。
-// 输出 {restarted, reason}；reason 为 not-running 表示热点本就关闭（不算警告）。
-// 与切换脚本同理：双层判定（TetheringOperationalState 优先，读空退回网关 IP 探测），
-// 不读异步 op 的 .Status/GetResults。
+// 输出 {restarted, reason}；reason 为 not-running 表示热点确已落定在关闭
+// 状态（不算警告）。reason 为 indeterminate 表示等待后仍是过渡态/未知，
+// 不是成功：调用方必须按失败处理并保留恢复快照。与切换脚本同理：双层判定
+// （TetheringOperationalState 优先，读空退回网关 IP 探测），不读异步 op 的
+// .Status/GetResults。
 //
 // 热点本来就关着时不做任何事：会话期间用户可能自己把它关了，停止免流不该
-// 替用户打开。
+// 替用户打开。热点在过渡态时先等状态落定（最多 15s），再决定做不做。
 func BuildWinRTRestoreScript(originalProfile string) string {
 	return buildWinRTTetherScript(originalProfile, false)
 }
@@ -482,8 +505,10 @@ func BuildWinRTRecoverScript(originalProfile string) string {
 }
 
 // buildWinRTTetherScript 是还原/失败恢复共用的脚本骨架。startWhenOff 决定
-// 热点关着时是「什么都不做（reason=not-running）」还是「按原上游拉起」：
-// 两者共用同一套双层状态判定，避免「还原成功」与「恢复成功」的口径漂移。
+// 等待状态落定后热点确实关着时是「什么都不做（reason=not-running）」还是
+// 「按原上游拉起」：两者共用同一套双层状态判定，避免「还原成功」与「恢复
+// 成功」的口径漂移。两条路径都要先等状态落定；超时仍为过渡态/未知时输出
+// reason=indeterminate，二者都不把它当成功。
 func buildWinRTTetherScript(originalProfile string, startWhenOff bool) string {
 	var b strings.Builder
 	b.WriteString(psHeader)
@@ -510,11 +535,22 @@ if ($null -ne $tunP) { try { $tunMgr = $tm::CreateFromConnectionProfile($tunP) }
 $targetMgr = $null
 if ($null -ne $target) { try { $targetMgr = $tm::CreateFromConnectionProfile($target) } catch {} }
 $heatMgrs = @($tunMgr, $targetMgr)
-$up = Test-HeatUp
+# 先等热点状态落定再决定还原动作：过渡态/未知不是「已关闭」。Test-HeatUp
+# 对它们返回 false，旧逻辑据此报 not-running，调用方当成无须恢复并删掉
+# 自愈快照。这里超时仍未落定就报 indeterminate，让 RestoreWinRT/RecoverWinRT
+# 失败、保留快照；等待期间不查网关，也不改写状态。
+$up = $false
+if (-not (Wait-HeatSettled 75)) {
+  $reason = 'indeterminate (final: ' + (Get-HeatState) + ')'
+} else {
+  $up = Test-HeatUp
+}
 `)
 	if !startWhenOff {
-		// 还原路径：热点本就关着就什么都不做（用户可能自己关的）。
-		b.WriteString("if (-not $up) { $reason = 'not-running' }\n")
+		// 还原路径：落定后确认热点本就关着才什么都不做（用户可能自己关的）。
+		// 只有 Wait-HeatSettled 成功且 Test-HeatUp 为假才会走到这里赋值；
+		// indeterminate 时 $reason 已非空，块内不会覆盖它。
+		b.WriteString("if ($reason -eq '' -and -not $up) { $reason = 'not-running' }\n")
 	}
 	b.WriteString(`if ($reason -eq '') {
   if ($orig -eq '') { $reason = 'no-original-profile' } else {
@@ -563,6 +599,9 @@ func (result WinRTSwitchResult) NeedsHotspotRecovery() bool {
 }
 
 // WinRTRestoreResult 是 BuildWinRTRestoreScript 输出的解析结果。
+// Reason 的取值：restarted 成功时为空；not-running 仅表示已确认落定在关闭
+// 状态；indeterminate (...) 表示等待后仍是过渡态/未知，RestoreWinRT 与
+// RecoverWinRT 都必须按失败处理（保留快照）。
 type WinRTRestoreResult struct {
 	Restarted bool   `json:"restarted"`
 	Reason    string `json:"reason"`

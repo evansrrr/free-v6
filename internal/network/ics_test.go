@@ -270,13 +270,32 @@ func TestBuildWinRTRestoreScript(t *testing.T) {
 	if !strings.Contains(script, "'WLAN'") {
 		t.Fatalf("restore must embed original profile:\n%s", script)
 	}
-	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress"} {
+	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress", "Test-HeatSettled", "Wait-HeatSettled 75", "indeterminate"} {
 		if !strings.Contains(script, expected) {
 			t.Errorf("winrt restore missing %q", expected)
 		}
 	}
 	if strings.Contains(script, "Wait-Op") || strings.Contains(script, "op2.Status") || strings.Contains(script, ".GetResults") {
 		t.Fatal("restore script must judge by TetheringOperationalState polling, never by async op .Status/GetResults")
+	}
+	// not-running 只能在状态落定后写入：等待超时的 indeterminate 不能被
+	// 随后的 if (-not $up) 覆盖，否则过渡态又会被当成「本就关闭」。
+	if !strings.Contains(script, "if ($reason -eq '' -and -not $up) { $reason = 'not-running' }") {
+		t.Fatal("restore must only report not-running once the state has settled")
+	}
+	if strings.Contains(script, "if (-not $up) { $reason = 'not-running' }") {
+		t.Fatal("restore must not treat an unsettled/indeterminate state as not-running")
+	}
+	// 等待落定必须发生在任何停止/启动动作之前，且超时分支先于读取 $up。
+	settleWait := strings.Index(script, "if (-not (Wait-HeatSettled 75)) {")
+	settleReason := strings.Index(script, "$reason = 'indeterminate (final: ' + (Get-HeatState) + ')'")
+	readUp := strings.Index(script, "  $up = Test-HeatUp")
+	firstAction := strings.Index(script, "StopTetheringAsync")
+	if settleWait < 0 || settleReason < 0 || readUp < 0 || firstAction < 0 {
+		t.Fatalf("restore settle decision missing (settleWait=%d settleReason=%d readUp=%d firstAction=%d)", settleWait, settleReason, readUp, firstAction)
+	}
+	if !(settleWait < settleReason && settleReason < readUp && readUp < firstAction) {
+		t.Fatalf("restore must wait for a settled state and decide before touching tethering (settleWait=%d settleReason=%d readUp=%d firstAction=%d)", settleWait, settleReason, readUp, firstAction)
 	}
 	// 单引号注入防护
 	script = BuildWinRTRestoreScript("it's wlan")
@@ -388,6 +407,21 @@ func TestBuildWinRTRecoverScript(t *testing.T) {
 		if !strings.Contains(recoverScript, shared) || !strings.Contains(restoreScript, shared) {
 			t.Fatalf("recover and restore must share %q", shared)
 		}
+	}
+	// 恢复路径同样先等状态落定：过渡态/未知超时后报 indeterminate（而非
+	// 当成关闭就直接拉起），RecoverWinRT 据此返回错误、快照保留到下次自愈。
+	for _, expected := range []string{"Test-HeatSettled", "Wait-HeatSettled 75", "$reason = 'indeterminate (final: ' + (Get-HeatState) + ')'", "$up = Test-HeatUp"} {
+		if !strings.Contains(recoverScript, expected) {
+			t.Errorf("recover script missing settled-state wait %q", expected)
+		}
+	}
+	if strings.Contains(recoverScript, "if ($reason -eq '' -and -not $up)") {
+		t.Fatal("recover script must not adopt the restore-only not-running skip")
+	}
+	settleWait := strings.Index(recoverScript, "if (-not (Wait-HeatSettled 75)) {")
+	firstAction := strings.Index(recoverScript, "StopTetheringAsync")
+	if settleWait < 0 || firstAction < 0 || settleWait > firstAction {
+		t.Fatalf("recover must wait for a settled state before stopping/starting tethering (settleWait=%d firstAction=%d)", settleWait, firstAction)
 	}
 }
 
