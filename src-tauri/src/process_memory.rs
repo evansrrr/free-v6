@@ -118,10 +118,13 @@ pub fn helper_pids() -> Vec<u32> {
 }
 
 /// EnumProcesses 的缓冲可能比进程数小（进程表在两次调用之间变大），
-/// 装不下时按返回的所需大小扩容重试。
+/// 装不下时按返回的所需大小扩容重试，直到一趟枚举完整返回为止。
+/// 不能把调用次数封顶后悄悄返回空表：空表会让内存采样报 0，更糟的是
+/// `helper_pids()` 变空，`reap_stray_helpers` 与更新前检查都会误判
+/// "没有 helper 在跑"。
 fn enum_processes() -> Vec<u32> {
     let mut capacity = 1024usize;
-    for _ in 0..4 {
+    loop {
         let mut pids = vec![0u32; capacity];
         let mut needed: u32 = 0;
         let ok = unsafe {
@@ -131,14 +134,25 @@ fn enum_processes() -> Vec<u32> {
                 &mut needed,
             )
         };
+        if ok == 0 || needed == 0 {
+            // 枚举本身失败（或返回 0 字节）：没有可信的 PID 集合。
+            return Vec::new();
+        }
         let count = needed as usize / size_of::<u32>();
-        if ok != 0 && count < capacity {
+        if count < capacity {
             pids.truncate(count);
             return pids;
         }
+        // A full (or overflowing) buffer means the table grew past the buffer;
+        // double it. `count <= capacity` (count == capacity is the common full
+        // case), so `capacity << 1` strictly grows; saturate at usize::MAX to
+        // never wrap.
         capacity = capacity.max(count).saturating_mul(2);
+        if capacity <= count || capacity > (u32::MAX as usize) / size_of::<u32>() {
+            // 32 位接口无法表达比这更大的缓冲（实际不可能有 10 亿个进程）。
+            return Vec::new();
+        }
     }
-    Vec::new()
 }
 
 fn image_kind(pid: u32, name_buf: &mut [u16]) -> Option<ProcessKind> {
@@ -170,10 +184,10 @@ fn open_process(pid: u32) -> HANDLE {
     unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) }
 }
 
-/// 进程的专用工作集。优先 EX2 的 `PrivateWorkingSetSize`（单次调用、与
-/// 「Working Set - Private」perf counter 同口径）；老系统上该调用失败或
-/// 未填写字段时退回逐页统计，保证仍能给出正确数值。
-unsafe fn private_working_set(handle: HANDLE) -> u64 {
+/// EX2 的 `PrivateWorkingSetSize`，仅当调用成功且字段 > 0 时返回 Some。
+/// 与回退包装分开，测试才能确认 EX2 路径本身真的被系统支持，而不是拿
+/// 逐页扫描的结果和它自己比。
+unsafe fn private_working_set_ex2(handle: HANDLE) -> Option<u64> {
     let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = zeroed();
     counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
     let ok = K32GetProcessMemoryInfo(
@@ -182,9 +196,20 @@ unsafe fn private_working_set(handle: HANDLE) -> u64 {
         counters.cb,
     );
     if ok != 0 && counters.PrivateWorkingSetSize > 0 {
-        return counters.PrivateWorkingSetSize as u64;
+        Some(counters.PrivateWorkingSetSize as u64)
+    } else {
+        None
     }
-    private_working_set_by_pages(handle)
+}
+
+/// 进程的专用工作集。优先 EX2 的 `PrivateWorkingSetSize`（单次调用、与
+/// 「Working Set - Private」perf counter 同口径）；老系统上该调用失败或
+/// 未填写字段时退回逐页统计，保证仍能给出正确数值。
+unsafe fn private_working_set(handle: HANDLE) -> u64 {
+    match private_working_set_ex2(handle) {
+        Some(bytes) => bytes,
+        None => private_working_set_by_pages(handle),
+    }
 }
 
 /// 旧口径的回退路径：QueryWorkingSet 枚举驻留页并按 Shared 位统计专用页。
@@ -256,7 +281,8 @@ mod tests {
     }
 
     // EX2 的 PrivateWorkingSetSize 必须与旧的逐页 Shared 位统计同口径，
-    // 否则换 API 会悄悄改变仪表盘显示的数值。
+    // 否则换 API 会悄悄改变仪表盘显示的数值。直接调 EX2：不能经过带回退的
+    // private_working_set，否则在 EX2 不可用的系统上会把逐页扫描和自己比。
     #[test]
     fn ex2_and_page_scan_agree_for_self() {
         let handle = open_process(std::process::id());
@@ -264,11 +290,19 @@ mod tests {
             !handle.is_null(),
             "opening the current process must succeed"
         );
-        let ex2 = unsafe { private_working_set(handle) };
+        let ex2 = unsafe { private_working_set_ex2(handle) };
         let pages = unsafe { private_working_set_by_pages(handle) };
         unsafe { CloseHandle(handle) };
 
-        assert!(ex2 > 0 && pages > 0, "ex2={ex2} pages={pages}");
+        let Some(ex2) = ex2 else {
+            // 老系统（Win10 22H2 未装 2023-09 更新及更早）不支持 EX2 字段：
+            // 生产路径会退回逐页统计。这里只确认回退本身有值，EX2 路径由
+            // sample_reports_current_process 间接覆盖。
+            eprintln!("EX2 PrivateWorkingSetSize unsupported here; skipping agreement check");
+            assert!(pages > 0, "page-scan fallback must still report bytes");
+            return;
+        };
+        assert!(pages > 0, "page scan must report bytes");
         let diff = ex2.abs_diff(pages);
         let limit = (pages / 5).max(2 * 1024 * 1024);
         assert!(

@@ -814,6 +814,23 @@ fn warn_helper_blocked(detail: &str, log_path: Option<&std::path::Path>) {
     }
 }
 
+/// 启动侧删除上一轮 helper 留下的端口握手文件。文件不存在是正常情况；
+/// 其它删除错误原样上抛，让 start_helper 失败并走既有的弹窗 + 退出路径，
+/// 绝不在读取方还能看到旧端口的情况下继续拉起新 helper。
+fn remove_stale_helper_port(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "无法清除上一轮的端口握手文件 {}: {err}",
+                path.display()
+            ),
+        )),
+    }
+}
+
 fn start_helper(
     app: &mut tauri::App,
     api_token: &str,
@@ -827,7 +844,10 @@ fn start_helper(
     let log_path = root.join("state").join("helper.log");
     // 上一次启动留下的端口握手文件不属于本次 spawn：先删掉，等 helper 绑定
     // 成功后再写回真实端口（回退时它会与 FREEV6_API_PORT 不同）。
-    let _ = std::fs::remove_file(root.join("state").join("helper.port"));
+    // 删不掉（被其它进程占着/只读/权限）就必须中止启动：残留文件仍可读，
+    // effective_helper_port_from 会把上一轮的端口当成本轮的，前端与更新关闭
+    // 都会打到错误的端口。只有"本来就不存在"可以继续。
+    remove_stale_helper_port(&root.join("state").join("helper.port"))?;
     let mut command = app
         .shell()
         .sidecar("freev6-helper")?
@@ -1165,5 +1185,38 @@ mod tests {
         assert_eq!(effective_helper_port_from(39187, None), 39187);
         assert_eq!(effective_helper_port_from(0, None), 0);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    // 启动前必须清掉上一轮的 helper.port：不存在是正常的；存在时删掉；删除
+    // 真的失败（这里用目录占住该路径：RemoveFile 对目录必失败）必须上抛，
+    // 不能让本次启动接受一个自己无法作废的旧端口。
+    #[test]
+    fn stale_helper_port_removal_propagates_only_real_failures() {
+        let dir = std::env::temp_dir().join(format!(
+            "freev6-stale-port-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("helper.port");
+
+        // Missing → ok (normal first launch / already cleaned).
+        remove_stale_helper_port(&path).expect("missing handshake is not an error");
+
+        // Stale regular file → removed so this launch cannot read it.
+        std::fs::write(&path, "51234\n").expect("write stale handshake");
+        remove_stale_helper_port(&path).expect("stale file should be removed");
+        assert!(!path.exists(), "stale helper.port must be gone before spawn");
+
+        // Unremovable path (a directory here) → error, never silently ignored.
+        std::fs::create_dir_all(&path).expect("occupy helper.port with a directory");
+        let err = remove_stale_helper_port(&path).expect_err("unremovable stale port must fail");
+        assert!(
+            err.to_string().contains("helper.port"),
+            "error should name the path: {err}"
+        );
+        assert!(path.is_dir(), "failed removal must leave the path untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
