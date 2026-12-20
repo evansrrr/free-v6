@@ -335,9 +335,12 @@ ConvertTo-Json -InputObject ([pscustomobject]@{originalProfile=$orig}) -Compress
 // 过渡态/未知只说明 tethering 还没落定，并不代表热点关着。旧还原脚本把
 // Test-HeatUp 的 false 一律当成「本就关闭」（not-running），于是还原调用方
 // 把一次成功返回当成无须恢复，清理随即删掉自愈快照 —— 热点实际还开着或
-// 刚被唤醒。Test-HeatSettled / Wait-HeatSettled 专门等到可判定的状态（On、
-// Off，或缓存读空且网关也离线时的空串，与 Test-HeatDown 口径一致）；超时
-// 仍未落定时调用方必须报错并保留快照，不能当 not-running。
+// 刚被唤醒。Wait-HeatSettled 等到可判定的状态（On、Off，或缓存读空且网关
+// 也离线时的空串，与 Test-HeatDown 口径一致）并返回它亲自读到的那次观测；
+// 超时仍未落定返回 $null。调用方必须按这个返回值分类「是否在跑」：落定后
+// 不能再独立重读一次（两次读取之间可能从 On 变成 InTransition/Unknown，
+// 把未落定误报成 not-running 并让还原假成功）。超时返回 $null 时调用方必须
+// 报错并保留快照，不能当 not-running。
 //
 // tick 仍为 200ms，各 Wait-Heat 的 ticks 按原总预算等比放大（8s Down /
 // 20s Up / 10s rollback / 15s restore）；还原/恢复脚本开头等待落定另有 15s
@@ -382,17 +385,21 @@ function Wait-Heat([string]$want, [int]$ticks) {
   }
   return $false
 }
-function Test-HeatSettled {
+function Get-SettledHeatState {
+  # 返回这一次已经确认落定的状态（On、Off，或确认关闭的空串）；未落定返回
+  # $null。已落定的空串不是 $null：调用方用 $null 判断是否超时，用是否等于
+  # 'On' 判断热点是否在跑，两者不能混用 PowerShell 的真假值。
   $st = Get-HeatState
-  if ($st -eq '' -or $st -eq 'On' -or $st -eq 'Off') { return $true }
-  return $false
+  if ($st -eq '' -or $st -eq 'On' -or $st -eq 'Off') { return $st }
+  return $null
 }
 function Wait-HeatSettled([int]$ticks) {
   for ($i = 0; $i -lt $ticks; $i++) {
-    if (Test-HeatSettled) { return $true }
+    $st = Get-SettledHeatState
+    if ($null -ne $st) { return $st }
     Start-Sleep -Milliseconds 200
   }
-  return $false
+  return $null
 }
 `
 
@@ -507,8 +514,9 @@ func BuildWinRTRecoverScript(originalProfile string) string {
 // buildWinRTTetherScript 是还原/失败恢复共用的脚本骨架。startWhenOff 决定
 // 等待状态落定后热点确实关着时是「什么都不做（reason=not-running）」还是
 // 「按原上游拉起」：两者共用同一套双层状态判定，避免「还原成功」与「恢复
-// 成功」的口径漂移。两条路径都要先等状态落定；超时仍为过渡态/未知时输出
-// reason=indeterminate，二者都不把它当成功。
+// 成功」的口径漂移。两条路径都要先等状态落定；落定后的分类只用
+// Wait-HeatSettled 返回的那次观测，不在成功分支重读。超时仍为过渡态/未知时
+// 输出 reason=indeterminate，二者都不把它当成功。
 func buildWinRTTetherScript(originalProfile string, startWhenOff bool) string {
 	var b strings.Builder
 	b.WriteString(psHeader)
@@ -537,19 +545,23 @@ if ($null -ne $target) { try { $targetMgr = $tm::CreateFromConnectionProfile($ta
 $heatMgrs = @($tunMgr, $targetMgr)
 # 先等热点状态落定再决定还原动作：过渡态/未知不是「已关闭」。Test-HeatUp
 # 对它们返回 false，旧逻辑据此报 not-running，调用方当成无须恢复并删掉
-# 自愈快照。这里超时仍未落定就报 indeterminate，让 RestoreWinRT/RecoverWinRT
-# 失败、保留快照；等待期间不查网关，也不改写状态。
+# 自愈快照。这里直接分类 Wait-HeatSettled 返回的那次已落定观测（$null 表示
+# 超时仍未落定）：成功分支不再重读 Test-HeatUp，避免两次读取之间滑入
+# InTransition/Unknown 被误判成「没在跑」。超时只把重新读到的状态写进诊断
+# reason，让 RestoreWinRT/RecoverWinRT 失败、保留快照；等待期间不查网关，
+# 也不改写状态。
 $up = $false
-if (-not (Wait-HeatSettled 75)) {
+$settled = Wait-HeatSettled 75
+if ($null -eq $settled) {
   $reason = 'indeterminate (final: ' + (Get-HeatState) + ')'
 } else {
-  $up = Test-HeatUp
+  $up = ($settled -eq 'On')
 }
 `)
 	if !startWhenOff {
 		// 还原路径：落定后确认热点本就关着才什么都不做（用户可能自己关的）。
-		// 只有 Wait-HeatSettled 成功且 Test-HeatUp 为假才会走到这里赋值；
-		// indeterminate 时 $reason 已非空，块内不会覆盖它。
+		// 只有 Wait-HeatSettled 返回已落定的非 On 状态（Off，或确认关闭的
+		// 空串）才会走到这里赋值；indeterminate 时 $reason 已非空，不会覆盖。
 		b.WriteString("if ($reason -eq '' -and -not $up) { $reason = 'not-running' }\n")
 	}
 	b.WriteString(`if ($reason -eq '') {
@@ -600,8 +612,9 @@ func (result WinRTSwitchResult) NeedsHotspotRecovery() bool {
 
 // WinRTRestoreResult 是 BuildWinRTRestoreScript 输出的解析结果。
 // Reason 的取值：restarted 成功时为空；not-running 仅表示已确认落定在关闭
-// 状态；indeterminate (...) 表示等待后仍是过渡态/未知，RestoreWinRT 与
-// RecoverWinRT 都必须按失败处理（保留快照）。
+// 状态（仅当 Wait-HeatSettled 返回它亲自读到的那次落定观测，不再重读）；
+// indeterminate (...) 表示等待超时仍未落定，RestoreWinRT 与 RecoverWinRT
+// 都必须按失败处理（保留快照）。
 type WinRTRestoreResult struct {
 	Restarted bool   `json:"restarted"`
 	Reason    string `json:"reason"`

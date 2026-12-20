@@ -270,7 +270,7 @@ func TestBuildWinRTRestoreScript(t *testing.T) {
 	if !strings.Contains(script, "'WLAN'") {
 		t.Fatalf("restore must embed original profile:\n%s", script)
 	}
-	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress", "Test-HeatSettled", "Wait-HeatSettled 75", "indeterminate"} {
+	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress", "Get-SettledHeatState", "Wait-HeatSettled 75", "indeterminate"} {
 		if !strings.Contains(script, expected) {
 			t.Errorf("winrt restore missing %q", expected)
 		}
@@ -286,16 +286,36 @@ func TestBuildWinRTRestoreScript(t *testing.T) {
 	if strings.Contains(script, "if (-not $up) { $reason = 'not-running' }") {
 		t.Fatal("restore must not treat an unsettled/indeterminate state as not-running")
 	}
-	// 等待落定必须发生在任何停止/启动动作之前，且超时分支先于读取 $up。
-	settleWait := strings.Index(script, "if (-not (Wait-HeatSettled 75)) {")
+	// 等待落定必须发生在任何停止/启动动作之前；成功分支只分类等待返回的
+	// 那次落定观测（$settled），绝不再调 Test-HeatUp / Get-HeatState 重读
+	// —— 两次读取之间从 On 滑到 InTransition/Unknown 会被误报 not-running。
+	waitCall := strings.Index(script, "$settled = Wait-HeatSettled 75")
+	settleNull := strings.Index(script, "if ($null -eq $settled) {")
 	settleReason := strings.Index(script, "$reason = 'indeterminate (final: ' + (Get-HeatState) + ')'")
-	readUp := strings.Index(script, "  $up = Test-HeatUp")
+	classifyUp := strings.Index(script, "  $up = ($settled -eq 'On')")
+	notRunning := strings.Index(script, "if ($reason -eq '' -and -not $up) { $reason = 'not-running' }")
 	firstAction := strings.Index(script, "StopTetheringAsync")
-	if settleWait < 0 || settleReason < 0 || readUp < 0 || firstAction < 0 {
-		t.Fatalf("restore settle decision missing (settleWait=%d settleReason=%d readUp=%d firstAction=%d)", settleWait, settleReason, readUp, firstAction)
+	if waitCall < 0 || settleNull < 0 || settleReason < 0 || classifyUp < 0 || notRunning < 0 || firstAction < 0 {
+		t.Fatalf("restore settle decision missing (wait=%d null=%d reason=%d classify=%d notRunning=%d firstAction=%d)", waitCall, settleNull, settleReason, classifyUp, notRunning, firstAction)
 	}
-	if !(settleWait < settleReason && settleReason < readUp && readUp < firstAction) {
-		t.Fatalf("restore must wait for a settled state and decide before touching tethering (settleWait=%d settleReason=%d readUp=%d firstAction=%d)", settleWait, settleReason, readUp, firstAction)
+	if !(waitCall < settleNull && settleNull < settleReason && settleReason < classifyUp && classifyUp < notRunning && notRunning < firstAction) {
+		t.Fatalf("restore must classify the settled observation before touching tethering (wait=%d null=%d reason=%d classify=%d notRunning=%d firstAction=%d)", waitCall, settleNull, settleReason, classifyUp, notRunning, firstAction)
+	}
+	// 落定等待之后到第一个停止/启动动作之间不得再重读状态做判定。
+	// （indeterminate 诊断里的 Get-HeatState 只拼进错误原因，不参与分类。）
+	decision := script[classifyUp:firstAction]
+	for _, reRead := range []string{"Test-HeatUp", "Get-HeatState", "Get-SettledHeatState", "Wait-HeatSettled", "Test-HeatDown"} {
+		if strings.Contains(decision, reRead) {
+			t.Errorf("restore decision after the settled wait must not re-read via %s:\n%s", reRead, decision)
+		}
+	}
+	// 等待返回值本身就是分类依据：落定后的非 On（Off 或确认关闭空串）才
+	// not-running；$null（超时）只写 indeterminate，绝不能落到 not-running。
+	if strings.Contains(script, "$settled -eq $false") || strings.Contains(script, "if ($settled)") {
+		t.Error("restore must not coerce the settled observation to bool (an empty string is a confirmed Off, not a timeout)")
+	}
+	if got := strings.Count(script[waitCall:firstAction], "Wait-HeatSettled"); got != 1 {
+		t.Errorf("restore must call Wait-HeatSettled exactly once between the wait and the first action, got %d occurrences", got)
 	}
 	// 单引号注入防护
 	script = BuildWinRTRestoreScript("it's wlan")
@@ -410,7 +430,7 @@ func TestBuildWinRTRecoverScript(t *testing.T) {
 	}
 	// 恢复路径同样先等状态落定：过渡态/未知超时后报 indeterminate（而非
 	// 当成关闭就直接拉起），RecoverWinRT 据此返回错误、快照保留到下次自愈。
-	for _, expected := range []string{"Test-HeatSettled", "Wait-HeatSettled 75", "$reason = 'indeterminate (final: ' + (Get-HeatState) + ')'", "$up = Test-HeatUp"} {
+	for _, expected := range []string{"Get-SettledHeatState", "$settled = Wait-HeatSettled 75", "if ($null -eq $settled) {", "$reason = 'indeterminate (final: ' + (Get-HeatState) + ')'", "$up = ($settled -eq 'On')"} {
 		if !strings.Contains(recoverScript, expected) {
 			t.Errorf("recover script missing settled-state wait %q", expected)
 		}
@@ -418,10 +438,20 @@ func TestBuildWinRTRecoverScript(t *testing.T) {
 	if strings.Contains(recoverScript, "if ($reason -eq '' -and -not $up)") {
 		t.Fatal("recover script must not adopt the restore-only not-running skip")
 	}
-	settleWait := strings.Index(recoverScript, "if (-not (Wait-HeatSettled 75)) {")
+	settleWait := strings.Index(recoverScript, "$settled = Wait-HeatSettled 75")
+	classifyUp := strings.Index(recoverScript, "$up = ($settled -eq 'On')")
 	firstAction := strings.Index(recoverScript, "StopTetheringAsync")
-	if settleWait < 0 || firstAction < 0 || settleWait > firstAction {
-		t.Fatalf("recover must wait for a settled state before stopping/starting tethering (settleWait=%d firstAction=%d)", settleWait, firstAction)
+	if settleWait < 0 || classifyUp < 0 || firstAction < 0 || !(settleWait < classifyUp && classifyUp < firstAction) {
+		t.Fatalf("recover must wait for a settled state and classify it before stopping/starting tethering (settleWait=%d classifyUp=%d firstAction=%d)", settleWait, classifyUp, firstAction)
+	}
+	decision := recoverScript[classifyUp:firstAction]
+	for _, reRead := range []string{"Test-HeatUp", "Get-HeatState", "Get-SettledHeatState", "Wait-HeatSettled", "Test-HeatDown"} {
+		if strings.Contains(decision, reRead) {
+			t.Errorf("recover decision after the settled wait must not re-read via %s:\n%s", reRead, decision)
+		}
+	}
+	if got := strings.Count(recoverScript[settleWait:firstAction], "Wait-HeatSettled"); got != 1 {
+		t.Errorf("recover must call Wait-HeatSettled exactly once between the wait and the first action, got %d occurrences", got)
 	}
 }
 
