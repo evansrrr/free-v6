@@ -24,6 +24,15 @@ func stubAutoStart(t *testing.T, apply func(string) error, remove func() error) 
 	})
 }
 
+// stubSettingsPutWaitHook replaces the wait-boundary hook for one test and
+// restores it after the test's goroutines have been joined.
+func stubSettingsPutWaitHook(t *testing.T, hook func()) {
+	t.Helper()
+	original := settingsPutWaitHook
+	settingsPutWaitHook = hook
+	t.Cleanup(func() { settingsPutWaitHook = original })
+}
+
 func writeAutoStartSettings(t *testing.T, h *helper, autoStart bool) {
 	t.Helper()
 	s := defaultSettings()
@@ -124,6 +133,8 @@ func TestStartupReplayRechecksAutoStartUnderLock(t *testing.T) {
 		called <- struct{}{}
 		return nil
 	}, func() error { return nil })
+	waiting := make(chan struct{}, 1)
+	stubSettingsPutWaitHook(t, func() { waiting <- struct{}{} })
 	h := &helper{root: t.TempDir()}
 	writeAutoStartSettings(t, h, true)
 
@@ -133,9 +144,14 @@ func TestStartupReplayRechecksAutoStartUnderLock(t *testing.T) {
 		h.reapplyAutoStartOnStartup()
 		close(done)
 	}()
-	// Let the goroutine reach the lock (if it is slower, it will simply read
-	// the new value after we unlock — either way the switch must win).
-	time.Sleep(30 * time.Millisecond)
+	// Wait until the replay has reached the settingsPutMu boundary; this test
+	// still holds the lock, so it can only read settings after the switch below
+	// is persisted and the lock is released.
+	select {
+	case <-waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replay did not reach the settingsPutMu wait boundary")
+	}
 	writeAutoStartSettings(t, h, false)
 	h.settingsPutMu.Unlock()
 	select {
@@ -349,6 +365,8 @@ func TestCanceledSettingsRequestsDoNoSideEffects(t *testing.T) {
 func TestSettingsPutCanceledWhileWaitingDoesNotSave(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
+	waiting := make(chan struct{}, 1)
+	stubSettingsPutWaitHook(t, func() { waiting <- struct{}{} })
 	var applyCalls, removeCalls atomic.Int32
 	stubAutoStart(t, func(string) error {
 		applyCalls.Add(1)
@@ -382,7 +400,14 @@ func TestSettingsPutCanceledWhileWaitingDoesNotSave(t *testing.T) {
 		h.settings(rec, req)
 		secondDone <- rec
 	}()
-	time.Sleep(30 * time.Millisecond)
+	// Only cancel once the second request is positively inside the wait path:
+	// canceling earlier would let the immediate ctx.Err() check return without
+	// exercising cancellation while parked behind the first save.
+	select {
+	case <-waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second PUT did not enter the settingsPutMu wait loop")
+	}
 	cancel()
 	select {
 	case rec := <-secondDone:

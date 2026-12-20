@@ -295,6 +295,9 @@ func (h *helper) startAutoStartReapply() {
 // 503 autostart-busy，而不是排到前端超时后仍在后台完成副作用和落盘。
 func (h *helper) reapplyAutoStartOnStartup() {
 	h.settingsReplayActive.Store(true)
+	if settingsPutWaitHook != nil {
+		settingsPutWaitHook()
+	}
 	h.settingsPutMu.Lock()
 	defer h.settingsPutMu.Unlock()
 	// 先清标记再解锁（defer LIFO）：锁一释放，交互式保存就不会再看到过期的

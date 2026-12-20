@@ -69,6 +69,12 @@ var (
 	// settingsPutPollInterval 是等待 settingsPutMu 时的重试间隔。设置保存
 	// 是低频操作，毫秒级轮询换来请求取消/重放状态的及时响应。
 	settingsPutPollInterval = 5 * time.Millisecond
+	// settingsPutWaitHook, when non-nil, runs once when a settings transaction
+	// reaches the settingsPutMu wait boundary: the startup replay just before
+	// Lock, and an interactive save after its immediate checks have passed and
+	// it is about to enter the bounded poll loop. Tests use it to synchronize
+	// with that boundary deterministically; production leaves it nil.
+	settingsPutWaitHook func()
 
 	errSettingsReplayBusy    = errors.New("正在应用开机自启设置，请稍后重试")
 	errSettingsSaveBusy      = errors.New("其他设置正在保存，请稍后重试")
@@ -105,6 +111,9 @@ func (h *helper) acquireSettingsPutLock(ctx context.Context) (func(), error) {
 	defer deadline.Stop()
 	ticker := time.NewTicker(settingsPutPollInterval)
 	defer ticker.Stop()
+	if settingsPutWaitHook != nil {
+		settingsPutWaitHook()
+	}
 	for {
 		select {
 		case <-ctx.Done():
