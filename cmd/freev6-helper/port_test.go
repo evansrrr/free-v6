@@ -58,6 +58,13 @@ func TestListenAddressHonoursEnvPort(t *testing.T) {
 // os.Exit(1)：退回系统新分配的另一个回环端口，并把真实端口写进
 // state/helper.port，让壳与前端能重连。
 func TestListenWithFallbackEscapesAnUnavailableReservedPort(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		// bindAPIListener only probes the port owner on Windows; elsewhere an
+		// unexplained bind failure fails closed instead of falling back. The
+		// recoverable-conflict fallback itself is covered on every platform by
+		// TestListenWithFallbackRecoversFromRecoverableConflict (stubbed probe).
+		t.Skip("real occupied-address fallback is Windows-only")
+	}
 	blocker, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("occupy port: %v", err)
