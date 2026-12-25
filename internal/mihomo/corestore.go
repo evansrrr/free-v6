@@ -21,6 +21,10 @@ const (
 	coreIndexName = "core.json"
 	// coreExecTimeout 是 `-v` 自检的超时：正常 50ms 内返回，5s 兜住卡死的文件。
 	coreExecTimeout = 5 * time.Second
+	// stagedCoreGrace 是 cores/ 里 .incoming-* 暂存件的保留窗口，与 helper
+	// 启动清理的 startupArtifactAge 保持一致：活跃更新的暂存/自检只有秒级，
+	// 超过 1 小时的只可能是进程被杀后的残骸，允许 sweep 回收。
+	stagedCoreGrace = time.Hour
 )
 
 // ErrNoRollback 表示没有可回滚的上一版内核。
@@ -513,11 +517,14 @@ func (s *CoreStore) sweep(keep map[string]bool) []string {
 			continue
 		}
 		lower := strings.ToLower(name)
-		// 正在进行的运行时内核更新会把解压/自检产物暂存在这里（.incoming-*.exe），
-		// Prune/GC 不能把它当成残留删掉；真正遗弃的由启动时按 mtime>1h 的
-		// cleanupStartupArtifacts 回收。
+		// 正在进行的运行时内核更新会把解压/自检产物暂存在这里（.incoming-*.exe）。
+		// 保留窗口内的暂存件不能碰（活跃更新的下载+自检远短于 1 小时）；
+		// 超过窗口的视为更新中断留下的残骸，照常由 Prune/GC 回收，不必等到
+		// 下次 helper 重启才被 startup cleanup 清掉。
 		if strings.HasPrefix(lower, ".incoming-") {
-			continue
+			if info, err := entry.Info(); err != nil || time.Since(info.ModTime()) < stagedCoreGrace {
+				continue
+			}
 		}
 		if !strings.HasSuffix(lower, ".exe") && !strings.HasSuffix(lower, ".tmp") {
 			continue

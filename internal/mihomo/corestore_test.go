@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -298,6 +299,39 @@ func TestPruneKeepsStagedIncomingUpdate(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s should still be pruned", filepath.Base(path))
 		}
+	}
+}
+
+// 超过保留窗口的 .incoming-* 是更新中途被杀留下的残骸：Prune/GC 必须能回收，
+// 而不是要等到「下次 helper 重启再等满 1 小时」才有机会清掉；窗口内的暂存件
+// （包括原子拷贝的 .incoming-copy-*.tmp）仍必须保留。
+func TestPruneReclaimsAbandonedIncomingStage(t *testing.T) {
+	root := t.TempDir()
+	store := NewCoreStore(root)
+	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	coresDir := store.CoresDir()
+	abandoned := filepath.Join(coresDir, ".incoming-abandoned.exe")
+	abandonedTmp := filepath.Join(coresDir, ".incoming-copy-abandoned.tmp")
+	freshCopy := filepath.Join(coresDir, ".incoming-copy-fresh.tmp")
+	for _, path := range []string{abandoned, abandonedTmp, freshCopy} {
+		writeFile(t, path, "x")
+	}
+	old := time.Now().Add(-stagedCoreGrace - time.Minute)
+	for _, path := range []string{abandoned, abandonedTmp} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Prune()
+	for _, path := range []string{abandoned, abandonedTmp} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("abandoned stage %s must be reclaimed by Prune", filepath.Base(path))
+		}
+	}
+	if _, err := os.Stat(freshCopy); err != nil {
+		t.Fatalf("fresh staged copy must survive Prune: %v", err)
 	}
 }
 
