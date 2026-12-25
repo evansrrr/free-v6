@@ -225,7 +225,10 @@ fn reserve_helper_port() -> u16 {
 // Restarting can't fix that — only a clean reinstall could — which matches the
 // field report. Waiting for the Exit event guarantees the file is unlocked
 // before NSIS copies, so every component is replaced in the same run.
-#[tauri::command]
+// `(async)` keeps the multi-second helper-stop/NSIS waits off the Tauri main
+// thread (UI stays responsive while the update dialog is shown); same pattern
+// as get_memory_usage.
+#[tauri::command(async)]
 fn update_apply(app: tauri::AppHandle) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
 

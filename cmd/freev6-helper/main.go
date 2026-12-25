@@ -1399,11 +1399,24 @@ func (h *helper) startTunnel(request *http.Request, rendered *renderedStart) (mi
 			_ = mihomo.Stop(rendered.pidPath)
 			return http.StatusBadGateway, errors.New("core exited before becoming ready")
 		}
+		// 就绪判定不能只看控制器：2026-12-21 真机出现过控制器/进程都在、但
+		// Wintun bind 被系统拒绝（WSAEACCES）导致 FreeV6TUN 根本没建，
+		// /proxy/start 却回 running=true 的静默无隧道故障。有界确认适配器
+		// 存在；缺失即停核报错（自动运行会按 api 瞬态重试），绝不对外宣称已运行。
+		if !waitForTunAdapter(ctx, network.TunDeviceName, tunReadyBudget, tunReadyPoll) {
+			_ = mihomo.Stop(rendered.pidPath)
+			return http.StatusBadGateway, errTunNotReady
+		}
 		return http.StatusOK, nil
 	}
 
 	statusCode, startErr := startCore(core.Path)
 	if startErr != nil {
+		// TUN 未就绪是主机侧端口/驱动瞬态，不是内核版本问题：不标坏、不回滚，
+		// 直接返回错误让用户/自动运行稍后重试。
+		if errors.Is(startErr, errTunNotReady) {
+			return core, &startStageError{status: statusCode, message: startErr.Error()}
+		}
 		// 自动回滚：新内核起不来时退回上一版再试一次，并把它记进 bad 列表，
 		// 后续自动更新不再推这个版本，UI 也能解释"被抑制的更新"。
 		if rolled, rollErr := store.Rollback(); rollErr == nil && rolled.Path != core.Path {
