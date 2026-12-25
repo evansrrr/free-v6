@@ -452,15 +452,26 @@ try {
   try { $tunMgr = $tm::CreateFromConnectionProfile($tunP) } catch {}
   $heatMgrs = @($origMgr, $tunMgr)
   if (-not (Test-HeatUp)) { throw '移动热点未处于运行状态（tethering 未启动）' }
-  # 2) 重启热点：先停（双层判定确认；超时确认不了也继续，绝不因此中止 ——
-  #    半途而废会把热点丢在关闭状态）。
+  # 2) 重启热点：先停；必须确认热点真落到关闭（或网关消失）后才启动 TUN。
+  #    缓存 manager 可能没承载热点（网关探测判活说明热点挂在另一条配置上），
+  #    它的 Stop 未必停得掉真正的承载者；未确认关闭就去 Start TUN 时，旧网关
+  #    仍在会让后面的 Wait-Heat 'Up' 把「旧热点没动」误判成切换成功。
   $stage = 'stopping'
   $stopIssued = $false
   if ($null -ne $origMgr) { try { $null = $origMgr.StopTetheringAsync(); $stopIssued = $true } catch {} }
   if (-not $stopIssued) {
     foreach ($p in $profiles) { try { $null = $tm::CreateFromConnectionProfile($p).StopTetheringAsync(); break } catch {} }
   }
-  $null = Wait-Heat 'Down' 40
+  $stopConfirmed = Wait-Heat 'Down' 40
+  if (-not $stopConfirmed) {
+    # 逐个配置再停一遍（尽力而为），再等一次落定；仍确认不了就按失败处理
+    # （调用方见 stage=stopping 会恢复原上游），绝不带着可能仍开着的热点启动 TUN。
+    foreach ($p in $profiles) { try { $null = $tm::CreateFromConnectionProfile($p).StopTetheringAsync() } catch {} }
+    $stopConfirmed = Wait-Heat 'Down' 25
+  }
+  if (-not $stopConfirmed) {
+    throw ('热点未确认停止（最终状态: ' + (Get-HeatLabel) + '），未切换到 TUN')
+  }
   # 3) 绑定 TUN 重新启动：双层判定（最多 20s）。
   $stage = 'starting'
   try { $null = $tm::CreateFromConnectionProfile($tunP).StartTetheringAsync() } catch {}
@@ -569,16 +580,29 @@ if ($null -eq $settled) {
     if ($null -eq $target) { $reason = 'original-profile-missing' } else {
       # 确认目标可用之后才动热点：找不到原上游时先把热点停掉，就再也拉不
       # 起来了。$up 为真时（绑在 TUN 上）必须先解开，否则 start 会沿用旧绑定。
+      $downConfirmed = $true
       if ($up) {
         $stopIssued = $false
         if ($null -ne $tunMgr) { try { $null = $tunMgr.StopTetheringAsync(); $stopIssued = $true } catch {} }
         if (-not $stopIssued) {
           foreach ($p in $profiles) { try { $null = $tm::CreateFromConnectionProfile($p).StopTetheringAsync(); break } catch {} }
         }
-        $null = Wait-Heat 'Down' 40
+        $downConfirmed = Wait-Heat 'Down' 40
+        if (-not $downConfirmed) {
+          # 热点可能实际挂在未缓存的配置上（tunMgr 不是承载者）：逐个配置再停
+          # 一遍并重新确认；确认不了关闭就绝不 Start 目标上游，否则旧热点仍
+          # 在原处、Wait-Heat 'Up' 会借旧网关报出假成功。
+          foreach ($p in $profiles) { try { $null = $tm::CreateFromConnectionProfile($p).StopTetheringAsync() } catch {} }
+          $downConfirmed = Wait-Heat 'Down' 25
+        }
+        if (-not $downConfirmed) {
+          $reason = 'stop-not-confirmed (final: ' + (Get-HeatState) + ')'
+        }
       }
-      try { $null = $tm::CreateFromConnectionProfile($target).StartTetheringAsync() } catch {}
-      if (Wait-Heat 'Up' 75) { $restarted = $true } else { $reason = 'start-failed (final: ' + (Get-HeatState) + '/' + (Test-HeatUp) + ')' }
+      if ($reason -eq '') {
+        try { $null = $tm::CreateFromConnectionProfile($target).StartTetheringAsync() } catch {}
+        if (Wait-Heat 'Up' 75) { $restarted = $true } else { $reason = 'start-failed (final: ' + (Get-HeatState) + '/' + (Test-HeatUp) + ')' }
+      }
     }
   }
 }

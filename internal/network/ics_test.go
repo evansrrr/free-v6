@@ -236,6 +236,23 @@ func TestBuildWinRTSwitchScript(t *testing.T) {
 	if !strings.Contains(script, "CreateFromConnectionProfile($origP).StartTetheringAsync()") {
 		t.Fatal("switch rollback must reuse the resolved upstream profile object")
 	}
+	// P1：缓存 manager 可能不承载热点（网关探测判活来自别的配置）。停止后必须
+	// 等确认关闭；未确认时逐个配置补停再等，仍确认不了必须在 Start TUN 前
+	// 按失败退出，不能带着仍开着的旧热点去启动 TUN（网关会让 Wait-Up 假成功）。
+	stopOk := strings.Index(script, "$stopConfirmed = Wait-Heat 'Down' 40")
+	retryStop := strings.Index(script, "$stopConfirmed = Wait-Heat 'Down' 25")
+	stopFail := strings.Index(script, "热点未确认停止")
+	startStage := strings.Index(script, "$stage = 'starting'")
+	startTun := strings.Index(script, "CreateFromConnectionProfile($tunP).StartTetheringAsync()")
+	if stopOk < 0 || retryStop < 0 || stopFail < 0 || startStage < 0 || startTun < 0 {
+		t.Fatalf("switch stop confirmation missing (ok=%d retry=%d fail=%d stage=%d start=%d)", stopOk, retryStop, stopFail, startStage, startTun)
+	}
+	if !(stopOk < retryStop && retryStop < stopFail && stopFail < startStage && startStage < startTun) {
+		t.Fatalf("switch must confirm stop (with per-profile fallback) before starting TUN (ok=%d retry=%d fail=%d stage=%d start=%d)", stopOk, retryStop, stopFail, startStage, startTun)
+	}
+	if strings.Count(script, "foreach ($p in $profiles)") < 3 {
+		t.Error("switch needs both the initial per-profile fallback and the unconfirmed-stop retry over all profiles")
+	}
 }
 
 // 切换失败后要不要「把热点拉回来」，取决于脚本走到了哪一步：preflight
@@ -270,10 +287,20 @@ func TestBuildWinRTRestoreScript(t *testing.T) {
 	if !strings.Contains(script, "'WLAN'") {
 		t.Fatalf("restore must embed original profile:\n%s", script)
 	}
-	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress", "Get-SettledHeatState", "Wait-HeatSettled 75", "indeterminate"} {
+	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress", "Get-SettledHeatState", "Wait-HeatSettled 75", "indeterminate", "stop-not-confirmed", "$downConfirmed = Wait-Heat 'Down' 40", "$downConfirmed = Wait-Heat 'Down' 25"} {
 		if !strings.Contains(script, expected) {
 			t.Errorf("winrt restore missing %q", expected)
 		}
+	}
+	// P1：停下绑在 TUN 上的热点后必须确认关闭；未确认时逐个配置补停再等，
+	// 仍确认不了就 stop-not-confirmed，不再 Start 目标上游（旧热点若仍在原处，
+	// 网关会让 Wait-Up 假成功，留下死热点）。
+	stopCheck := strings.Index(script, "$downConfirmed = Wait-Heat 'Down' 40")
+	stopNotConfirmed := strings.Index(script, "$reason = 'stop-not-confirmed")
+	startTarget := strings.Index(script, "CreateFromConnectionProfile($target).StartTetheringAsync()")
+	guardStart := strings.Index(script, "if ($reason -eq '') {\n        try { $null = $tm::CreateFromConnectionProfile($target).StartTetheringAsync() }")
+	if stopCheck < 0 || stopNotConfirmed < 0 || startTarget < 0 || guardStart < 0 || !(stopCheck < stopNotConfirmed && stopNotConfirmed < startTarget) {
+		t.Fatalf("restore must confirm stop before starting the target profile (check=%d notConfirmed=%d guard=%d start=%d)", stopCheck, stopNotConfirmed, guardStart, startTarget)
 	}
 	if strings.Contains(script, "Wait-Op") || strings.Contains(script, "op2.Status") || strings.Contains(script, ".GetResults") {
 		t.Fatal("restore script must judge by TetheringOperationalState polling, never by async op .Status/GetResults")
