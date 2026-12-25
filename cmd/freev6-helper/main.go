@@ -437,21 +437,30 @@ func main() {
 // for them.
 func (h *helper) runStartupMaintenance() {
 	started := time.Now()
-	pruneStart := time.Now()
-	// 上一轮已经实测跑通过的内核不需要再留回滚位：磁盘收敛到一份 38MB。
-	// 这里只是提前回收——即使不做，下一次启动免流成功时也会收敛。
-	if store := mihomo.NewCoreStore(h.root); store.Verified() {
-		if removed := store.Prune(); len(removed) > 0 {
-			fmt.Fprintf(os.Stderr, "helper: pruned stale cores: %v\n", removed)
-		}
-	}
-	pruneDur := time.Since(pruneStart)
 	cleanupStart := time.Now()
 	cleanupStartupArtifacts(h.root)
 	cleanupDur := time.Since(cleanupStart)
-	fmt.Fprintf(os.Stderr, "helper: startup background prune=%v cleanup=%v total=%v\n",
-		pruneDur.Round(time.Millisecond), cleanupDur.Round(time.Millisecond),
-		time.Since(started).Round(time.Millisecond))
+	// Prune only when no start/stop is in flight: the previous-core rollback
+	// slot must not disappear under a start that is about to retry it. A busy
+	// moment simply skips this round (idempotent; next start/startup retries).
+	pruneLabel := "skipped"
+	func() {
+		if !h.mu.TryLock() {
+			return
+		}
+		defer h.mu.Unlock()
+		pruneStart := time.Now()
+		defer func() { pruneLabel = time.Since(pruneStart).Round(time.Millisecond).String() }()
+		// 上一轮已经实测跑通过的内核不需要再留回滚位：磁盘收敛到一份 38MB。
+		// 这里只是提前回收——即使不做，下一次启动免流成功时也会收敛。
+		if store := mihomo.NewCoreStore(h.root); store.Verified() {
+			if removed := store.Prune(); len(removed) > 0 {
+				fmt.Fprintf(os.Stderr, "helper: pruned stale cores: %v\n", removed)
+			}
+		}
+	}()
+	fmt.Fprintf(os.Stderr, "helper: startup background cleanup=%v prune=%v total=%v\n",
+		cleanupDur.Round(time.Millisecond), pruneLabel, time.Since(started).Round(time.Millisecond))
 }
 
 func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
