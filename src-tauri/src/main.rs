@@ -3,7 +3,7 @@
 mod helper_client;
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -46,10 +46,69 @@ static HELPER_TERMINATED: AtomicBool = AtomicBool::new(false);
 // Custom window controls for the frameless (decorations: false) window.
 // Invoked from the web UI through __TAURI_INTERNALS__.invoke.
 
+// B1: last applied WebView2 IsVisible state (see transition_active_state in
+// lib.rs). All window paths converge on apply_webview_active; a Mutex keeps the
+// state compare-and-store and the queued controller call in the same order.
+static WEBVIEW_ACTIVE: AtomicU8 = AtomicU8::new(freev6_desktop::ACTIVE_STATE_UNSET);
+static WEBVIEW_ACTIVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn current_webview_active(app: &tauri::AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|window| {
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+fn apply_webview_active(app: &tauri::AppHandle, active: bool) {
+    let _guard = WEBVIEW_ACTIVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = WEBVIEW_ACTIVE.load(Ordering::Acquire);
+    let (next, changed) = freev6_desktop::transition_active_state(current, active);
+    if !changed {
+        return;
+    }
+    WEBVIEW_ACTIVE.store(next, Ordering::Release);
+    if let Some(window) = app.get_webview_window("main") {
+        // WebView2 only renders when IsVisible=true; its controller defaults to
+        // true regardless of the Tauri window's hidden/minimized state.
+        #[cfg(target_os = "windows")]
+        {
+            let _ = window.with_webview(move |platform| {
+                // SAFETY: COM call on the live controller; with_webview runs the
+                // closure on the UI thread (inline for sync commands).
+                unsafe {
+                    let _ = platform.controller().SetIsVisible(active);
+                }
+            });
+        }
+        // IsVisible(false) is not guaranteed to fire visibilitychange, and a
+        // hidden launch already loaded the page while the host was inactive.
+        let _ = window.eval(&format!(
+            "window.__freev6SetActive && window.__freev6SetActive({})",
+            if active { "true" } else { "false" }
+        ));
+    }
+}
+
+fn refresh_webview_active(app: &tauri::AppHandle) {
+    if app.get_webview_window("main").is_some() {
+        apply_webview_active(app, current_webview_active(app));
+    }
+}
+
+#[tauri::command]
+fn window_is_active(app: tauri::AppHandle) -> bool {
+    current_webview_active(&app)
+}
+
 #[tauri::command]
 fn window_minimize(app: tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.minimize();
+        if window.minimize().is_ok() {
+            apply_webview_active(&app, false);
+        }
     }
 }
 
@@ -259,6 +318,8 @@ fn wait_helper_terminated(timeout: Duration) -> bool {
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
+        // 先切回活跃再显示，恢复首帧不需要等 Resized 回调；OS 还原走 Resized 兜底。
+        apply_webview_active(app, true);
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -719,15 +780,17 @@ fn main() {
             // icon; otherwise the window starts hidden (tauri.conf
             // visible:false) and appears here — including boot autostart.
             if should_show_window() {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                show_main_window(app.handle());
+            } else if app.get_webview_window("main").is_some() {
+                // 静默启动/初始隐藏（tauri.conf visible:false）：WebView2 控制器
+                // 默认仍是可见，不主动关掉会一直渲染/合成。
+                apply_webview_active(app.handle(), false);
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             window_minimize,
+            window_is_active,
             window_toggle_maximize,
             window_maximized,
             window_close,
@@ -755,8 +818,20 @@ fn main() {
                     api.prevent_close();
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.hide();
+                        apply_webview_active(app, false);
                     }
                 }
+            }
+            // OS-driven minimize/restore (taskbar button, Win+Down, Win+M,
+            // taskbar preview close, Alt+Tab) never goes through our commands;
+            // both transitions emit Resized. Explicit hide/show paths call
+            // apply_webview_active directly because they do not.
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Resized(_),
+                ..
+            } if label == "main" => {
+                refresh_webview_active(app);
             }
             // Programmatic exit (tray 退出) — let any late close through.
             tauri::RunEvent::ExitRequested { code: Some(_), .. } => {

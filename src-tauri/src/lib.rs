@@ -16,6 +16,41 @@ extern "system" {
     fn SystemFunction036(buffer: *mut u8, length: u32) -> u8;
 }
 
+/// B1 (WebView active lifecycle): the WebView2 controller starts IsVisible=true
+/// even when its Tauri window is created hidden (`visible:false` / 静默启动), and
+/// wry never mirrors hide/minimize onto it. Track what was last applied so every
+/// window path can call one idempotent setter without redundant COM calls or
+/// duplicate JS eval. 0 = never applied yet (first call must always apply).
+pub const ACTIVE_STATE_UNSET: u8 = 0;
+pub const ACTIVE_STATE_OFF: u8 = 1;
+pub const ACTIVE_STATE_ON: u8 = 2;
+
+/// Returns `(next_encoded_state, changed)` for an active-state transition.
+/// Kept framework-free so `cargo test` covers the dedupe without a window.
+pub fn transition_active_state(current: u8, active: bool) -> (u8, bool) {
+    let next = if active { ACTIVE_STATE_ON } else { ACTIVE_STATE_OFF };
+    (next, current != next)
+}
+
+#[cfg(test)]
+mod active_state_tests {
+    use super::*;
+
+    #[test]
+    fn first_apply_always_dispatches() {
+        assert_eq!(transition_active_state(ACTIVE_STATE_UNSET, false), (ACTIVE_STATE_OFF, true));
+        assert_eq!(transition_active_state(ACTIVE_STATE_UNSET, true), (ACTIVE_STATE_ON, true));
+    }
+
+    #[test]
+    fn repeated_state_is_deduped_and_flips_apply_once() {
+        assert_eq!(transition_active_state(ACTIVE_STATE_ON, true), (ACTIVE_STATE_ON, false));
+        assert_eq!(transition_active_state(ACTIVE_STATE_OFF, false), (ACTIVE_STATE_OFF, false));
+        assert_eq!(transition_active_state(ACTIVE_STATE_ON, false), (ACTIVE_STATE_OFF, true));
+        assert_eq!(transition_active_state(ACTIVE_STATE_OFF, true), (ACTIVE_STATE_ON, true));
+    }
+}
+
 /// 32 random bytes as a 64-char hex string; the value the helper checks on
 /// every /api/v1 request. Panics only if the OS RNG itself fails.
 pub fn generate_api_token() -> String {
