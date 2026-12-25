@@ -167,6 +167,39 @@ test('an AbortError inside the budget becomes a timeout error', async () => {
   delete globalThis.FreeV6ApiTimeouts;
 });
 
+test('a stalled host port refresh cannot outlive the request deadline', async () => {
+  let portQueries = 0;
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: (cmd) => {
+      if (cmd === 'get_api_token') return Promise.resolve('tok');
+      portQueries += 1;
+      if (portQueries === 1) return Promise.resolve(38911);
+      return new Promise(() => {}); // stalled Host bridge: never settles
+    },
+  };
+  globalThis.FreeV6ApiTimeouts = { timeoutFor: () => 40 };
+  const seen = [];
+  globalThis.fetch = async (url) => {
+    seen.push(String(url));
+    throw connectionRefused();
+  };
+  const client = loadClient();
+  const started = Date.now();
+  await assert.rejects(
+    client.api('/status'),
+    (err) => {
+      assert.equal(err.code, 'timeout', `got ${err.code}/${err.message}`);
+      assert.match(err.message, /请求超时/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started < 1000, 'must settle at the request deadline');
+  assert.equal(portQueries, 2, 'initial port + one refresh lookup');
+  assert.deepEqual(seen, ['http://127.0.0.1:38911/api/v1/status'], 'no legacy retry after a refresh timeout');
+  delete globalThis.FreeV6ApiTimeouts;
+});
+
 test('resetSession drops the session token/base so the next call re-resolves', async () => {
   const seen = [];
   let round = 0;

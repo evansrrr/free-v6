@@ -80,6 +80,7 @@
     // 一直排队，节点列表会停在旧数据上）。fetch 与其后的 body 读取共用这个
     // signal，所以超时不会只截断连接、留下一个永远读不完的响应。
     const timeoutMs = apiTimeoutMs(path);
+    const deadline = Date.now() + timeoutMs;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const doFetch = (base, token) =>
@@ -104,11 +105,30 @@
         // helper 绑定预留端口失败时会回退到系统新分配的端口，并把真实端口写进
         // state/helper.port（壳的 get_helper_port 读的就是它）。连接失败时重取
         // 一次 base：端口变了就换到新端口再试；没变才走原来的 13335 回落。
+        //
+        // The timer above only aborts fetch; a stalled Host bridge would
+        // otherwise leave this lookup pending forever past the request
+        // deadline. Race it against the remaining budget and surface the
+        // timeout instead of falling through to the legacy retry.
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw apiTimeoutError(path, timeoutMs);
         let refreshed = null;
+        let refreshTimer = null;
         try {
-          refreshed = await loadApiBase();
-        } catch (_) {
+          refreshed = await Promise.race([
+            loadApiBase(),
+            new Promise((_, reject) => {
+              refreshTimer = setTimeout(
+                () => reject(apiTimeoutError(path, timeoutMs)),
+                remainingMs,
+              );
+            }),
+          ]);
+        } catch (refreshErr) {
+          if (refreshErr && refreshErr.code === 'timeout') throw refreshErr;
           refreshed = null;
+        } finally {
+          clearTimeout(refreshTimer);
         }
         if (refreshed && refreshed !== sentBase) {
           if (apiBase === sentBase) apiBase = refreshed;
