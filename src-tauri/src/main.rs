@@ -85,7 +85,7 @@ fn apply_webview_active(app: &tauri::AppHandle, active: bool) {
         }
         // IsVisible(false) is not guaranteed to fire visibilitychange, and a
         // hidden launch already loaded the page while the host was inactive.
-        let _ = window.eval(&format!(
+        let _ = window.eval(format!(
             "window.__freev6SetActive && window.__freev6SetActive({})",
             if active { "true" } else { "false" }
         ));
