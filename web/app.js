@@ -2797,6 +2797,8 @@ async function fetchProxies() {
       ? data
       : data?.proxies?.[groupKey];
     if (!info) return;
+    // 页签在请求在途时切过：这份响应属于旧分组，不能写进新页签的状态
+    if (groupKey !== activeProxyGroupKey()) return;
     state.proxyGroup = {
       now: info.now || '',
       all: info.all || [],
@@ -2806,6 +2808,11 @@ async function fetchProxies() {
   finally {
     clearTimeout(timer);
     state.proxiesPolling = false;
+    // 在途期间切了分组且当前可见/可拉：立即补拉当前分组（不缓到下一个 5 s）
+    if (groupKey !== activeProxyGroupKey() && state.helperOnline && state.proxyRunning
+        && state.pageActive !== false && !document.hidden) {
+      fetchProxies();
+    }
   }
 }
 
