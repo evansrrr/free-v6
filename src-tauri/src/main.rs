@@ -324,6 +324,9 @@ fn show_main_window(app: &tauri::AppHandle) {
         // 先切回活跃再显示，恢复首帧不需要等 Resized 回调；OS 还原走 Resized 兜底。
         apply_webview_active(app, true);
         let _ = window.show();
+        // 热键线程与主线程 close handler 可能交错（close 的 OFF 落在两次调用
+        // 之间）；show 之后再补一次，已为 ON 时是 no-op，被关掉则修回 ON。
+        apply_webview_active(app, true);
         let _ = window.set_focus();
     }
 }
