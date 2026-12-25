@@ -278,6 +278,44 @@ var removeAutoStart = func() error {
 	return nil
 }
 
+// autoStartUpToDate reports whether the registered logon task and the HKCU Run
+// marker already point at this install, so the startup replay can skip both
+// schtasks and reg. Platform-specific (registry/task file); any uncertainty
+// must return false so applyAutoStart runs (it is idempotent).
+//
+// Variable so tests can pin the answer without touching the real registry.
+var autoStartUpToDate = autoStartConfigured
+
+// taskDefinitionMatches checks the Task Scheduler definition (XML, any
+// encoding already decoded) for our executable and hardened ONLOGON shape.
+// Task Scheduler may reformat the stored XML, so compare the command element
+// content plus the arguments and logon trigger rather than the whole document.
+func taskDefinitionMatches(definition, exe string) bool {
+	lower := strings.ToLower(definition)
+	escaped := strings.ToLower(strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(exe))
+	if !strings.Contains(lower, "<command>"+escaped+"</command>") {
+		return false
+	}
+	if !strings.Contains(lower, "--minimized --autostart") {
+		return false
+	}
+	return strings.Contains(lower, "<logontrigger")
+}
+
+// decodeTaskFile decodes the Task Scheduler task file. It is UTF-16LE with a
+// BOM on Windows; plain UTF-8 is returned as-is so a hand-written/legacy file
+// still fails closed via taskDefinitionMatches instead of panicking.
+func decodeTaskFile(data []byte) string {
+	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
+		units := make([]uint16, (len(data)-2)/2)
+		for i := range units {
+			units[i] = binary.LittleEndian.Uint16(data[2+i*2:])
+		}
+		return string(utf16.Decode(units))
+	}
+	return string(data)
+}
+
 // startAutoStartReapply 在 API 监听建立之后调度启动自启重放，并立即返回：
 // schtasks/reg 在域控机或被安全软件拦截的机器上可以等数秒，这段等待以前
 // 挡在 listen 前面，就是启动 lag 的长尾（实测 p90 3 s、max 6 s）。
@@ -305,6 +343,12 @@ func (h *helper) reapplyAutoStartOnStartup() {
 	defer h.settingsReplayActive.Store(false)
 	current, err := h.loadSettings()
 	if err != nil || !current.AutoStart {
+		return
+	}
+	// 升级搬目录/首次开启后这里必须重写；但只要任务+Run 标记已指向当前
+	// 安装，就跳过两个子进程（也避免 settingsPutMu 上出现无谓的 busy 窗口）。
+	if autoStartUpToDate(h.root) {
+		fmt.Fprintf(os.Stderr, "helper: autostart re-apply skipped (already current)\n")
 		return
 	}
 	started := time.Now()

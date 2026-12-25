@@ -281,11 +281,13 @@ func main() {
 	}
 	root := executableRoot()
 	// Pre-listen stages are timed individually so helper.log answers "why did
-	// the API take long to come up": job/geodata/rulesets/prune/autostart/
-	// cleanup. Wall-clock only; no behaviour changes here.
+	// the API take long to come up": job/geodata/rulesets/autostart. Prune and
+	// cleanup are optional disk hygiene and run after the listener is bound
+	// (see runStartupMaintenance) so a slow first touch (Defender/cold disk)
+	// cannot delay /status readiness any more.
 	startupStarted := time.Now()
 	stageMark := startupStarted
-	var startupStages [6]time.Duration
+	var startupStages [5]time.Duration
 	lap := func(slot int) {
 		now := time.Now()
 		startupStages[slot] = now.Sub(stageMark)
@@ -312,14 +314,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "helper: removed stale rule sets: %v\n", removed)
 	}
 	lap(2) // rulesets
-	// 上一轮已经实测跑通过的内核不需要再留回滚位：磁盘收敛到一份 38MB。
-	// 这里只是提前回收——即使不做，下一次启动免流成功时也会收敛。
-	if store := mihomo.NewCoreStore(root); store.Verified() {
-		if removed := store.Prune(); len(removed) > 0 {
-			fmt.Fprintf(os.Stderr, "helper: pruned stale cores: %v\n", removed)
-		}
-	}
-	lap(3) // prune
 	// Re-apply the autostart pieces while the switch is on: refresh the task's
 	// exe path after updates move the install directory and rewrite the Task
 	// Manager marker entry (migrating old builds' direct-exe form). Task
@@ -333,17 +327,13 @@ func main() {
 	if current, err := h.loadSettings(); err == nil && current.AutoStart {
 		autoStartPending = true
 	}
-	lap(4) // autostart（仅设置检查；重放已后台化）
-	// R3-8：清掉上次中断的内核更新残骸（.incoming-*、*.tmp、%TEMP% 包），
-	// 每次 38MB 的残骸不该等到下次成功更新才被动回收。
-	cleanupStartupArtifacts(root)
-	lap(5) // cleanup
+	lap(3) // autostart（仅设置检查；重放已后台化）
 	// One line with the pre-listen stage breakdown; the shell timestamps it in
-	// helper.log like every other helper stderr line.
-	fmt.Fprintf(os.Stderr, "helper: startup stages job=%v geodata=%v rulesets=%v prune=%v autostart=%v cleanup=%v total=%v\n",
+	// helper.log like every other helper stderr line. prune+cleanup run after
+	// listen and are reported separately (startup background ...).
+	fmt.Fprintf(os.Stderr, "helper: startup stages job=%v geodata=%v rulesets=%v autostart=%v total=%v (prune+cleanup deferred)\n",
 		startupStages[0].Round(time.Millisecond), startupStages[1].Round(time.Millisecond),
 		startupStages[2].Round(time.Millisecond), startupStages[3].Round(time.Millisecond),
-		startupStages[4].Round(time.Millisecond), startupStages[5].Round(time.Millisecond),
 		time.Since(startupStarted).Round(time.Millisecond))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/status", h.status)
@@ -425,12 +415,43 @@ func main() {
 	// 会话起点：shell 会把这行带上时间戳写进 helper.log，排障时每个会话有
 	// 可辨认的起点（root/端口/与 shell 的对应关系都在这一行里）。
 	fmt.Fprintf(os.Stderr, "helper: starting root=%s api=%s pid=%d\n", root, addr, os.Getpid())
+	// Optional disk hygiene after the API is reachable: stale core rollback
+	// copies (38MB each) and interrupted download leftovers. Runs in its own
+	// goroutine so the listener is not delayed by a slow filesystem/AV scan.
+	go h.runStartupMaintenance()
 	if autoStartPending {
 		h.startAutoStartReapply()
 	}
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		panic(err)
 	}
+}
+
+// runStartupMaintenance performs the optional post-listen cleanup:
+//   - prune stale core rollback copies once the active core has been verified
+//     (the R3-8 cleanup for interrupted update leftovers runs alongside);
+//   - [R3-8] remove stale .incoming-*/tmp geodata/core download artifacts.
+//
+// Both are idempotent and best-effort: failures only cost disk space. Timing is
+// logged separately so helper.log can prove startup readiness no longer waits
+// for them.
+func (h *helper) runStartupMaintenance() {
+	started := time.Now()
+	pruneStart := time.Now()
+	// 上一轮已经实测跑通过的内核不需要再留回滚位：磁盘收敛到一份 38MB。
+	// 这里只是提前回收——即使不做，下一次启动免流成功时也会收敛。
+	if store := mihomo.NewCoreStore(h.root); store.Verified() {
+		if removed := store.Prune(); len(removed) > 0 {
+			fmt.Fprintf(os.Stderr, "helper: pruned stale cores: %v\n", removed)
+		}
+	}
+	pruneDur := time.Since(pruneStart)
+	cleanupStart := time.Now()
+	cleanupStartupArtifacts(h.root)
+	cleanupDur := time.Since(cleanupStart)
+	fmt.Fprintf(os.Stderr, "helper: startup background prune=%v cleanup=%v total=%v\n",
+		pruneDur.Round(time.Millisecond), cleanupDur.Round(time.Millisecond),
+		time.Since(started).Round(time.Millisecond))
 }
 
 func (h *helper) status(writer http.ResponseWriter, request *http.Request) {

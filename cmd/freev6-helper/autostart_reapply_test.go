@@ -16,11 +16,16 @@ import (
 func stubAutoStart(t *testing.T, apply func(string) error, remove func() error) {
 	t.Helper()
 	originalApply, originalRemove := applyAutoStart, removeAutoStart
+	originalUpToDate := autoStartUpToDate
 	applyAutoStart = apply
 	removeAutoStart = remove
+	// Deterministic: real autostart state on a developer machine must not make
+	// the startup replay skip apply in unrelated tests.
+	autoStartUpToDate = func(string) bool { return false }
 	t.Cleanup(func() {
 		applyAutoStart = originalApply
 		removeAutoStart = originalRemove
+		autoStartUpToDate = originalUpToDate
 	})
 }
 
@@ -91,6 +96,25 @@ func TestStartAutoStartReapplyReturnsImmediately(t *testing.T) {
 	waitReplayReleased(t, h)
 	if got := removeCalls.Load(); got != 0 {
 		t.Fatalf("replay called removeAutoStart %d times, want 0", got)
+	}
+}
+
+// 任务与 Run 标记已经指向当前安装时，启动重放不应再拉起 schtasks/reg 子进程。
+func TestStartupReplaySkipsWhenAutostartAlreadyCurrent(t *testing.T) {
+	called := make(chan struct{}, 1)
+	stubAutoStart(t, func(string) error {
+		called <- struct{}{}
+		return nil
+	}, func() error { return nil })
+	autoStartUpToDate = func(string) bool { return true }
+
+	h := &helper{root: t.TempDir()}
+	writeAutoStartSettings(t, h, true)
+	h.reapplyAutoStartOnStartup()
+	select {
+	case <-called:
+		t.Fatal("replay must not call applyAutoStart when autostart is already current")
+	default:
 	}
 }
 
