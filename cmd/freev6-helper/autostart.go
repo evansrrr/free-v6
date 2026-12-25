@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -286,20 +287,92 @@ var removeAutoStart = func() error {
 // Variable so tests can pin the answer without touching the real registry.
 var autoStartUpToDate = autoStartConfigured
 
+// taskDefinitionDocument is the subset of the Task Scheduler XML needed to
+// decide whether a stored task still matches this install and can run. Element
+// names are local (the default namespace is ignored by encoding/xml).
+type taskDefinitionDocument struct {
+	Triggers struct {
+		LogonTriggers []struct {
+			Enabled *string `xml:"Enabled"`
+		} `xml:"LogonTrigger"`
+	} `xml:"Triggers"`
+	Settings struct {
+		Enabled *string `xml:"Enabled"`
+	} `xml:"Settings"`
+	Actions struct {
+		Execs []struct {
+			Command   string `xml:"Command"`
+			Arguments string `xml:"Arguments"`
+		} `xml:"Exec"`
+	} `xml:"Actions"`
+}
+
+// taskBoolDefaultTrue applies the Task Scheduler schema default (true) when an
+// Enabled element is absent. An explicit false/0 disables the task/trigger; an
+// unexpected value fails closed so the caller rewrites the task.
+func taskBoolDefaultTrue(value *string) bool {
+	if value == nil {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(*value)) {
+	case "", "true", "1":
+		return true
+	default:
+		return false
+	}
+}
+
 // taskDefinitionMatches checks the Task Scheduler definition (XML, any
-// encoding already decoded) for our executable and hardened ONLOGON shape.
-// Task Scheduler may reformat the stored XML, so compare the command element
-// content plus the arguments and logon trigger rather than the whole document.
+// encoding already decoded) for an enabled task with an enabled logon trigger
+// that launches this exact desktop exe with --minimized --autostart. Any doubt
+// or parse failure returns false so the caller rewrites through applyAutoStart.
 func taskDefinitionMatches(definition, exe string) bool {
-	lower := strings.ToLower(definition)
-	escaped := strings.ToLower(strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(exe))
-	if !strings.Contains(lower, "<command>"+escaped+"</command>") {
+	trimmed := strings.TrimSpace(definition)
+	if strings.HasPrefix(trimmed, "<?xml") {
+		if end := strings.Index(trimmed, "?>"); end >= 0 {
+			trimmed = trimmed[end+2:]
+		}
+	}
+	var doc taskDefinitionDocument
+	if err := xml.Unmarshal([]byte(trimmed), &doc); err != nil {
 		return false
 	}
-	if !strings.Contains(lower, "--minimized --autostart") {
+	// Task-level Settings/Enabled defaults to true when absent. A disabled
+	// task (Task Manager toggle / schtasks /Change /DISABLE) must not take the
+	// startup fast path even when the command and Run marker still match.
+	if !taskBoolDefaultTrue(doc.Settings.Enabled) {
 		return false
 	}
-	return strings.Contains(lower, "<logontrigger")
+	hasEnabledLogon := false
+	for _, trigger := range doc.Triggers.LogonTriggers {
+		if taskBoolDefaultTrue(trigger.Enabled) {
+			hasEnabledLogon = true
+			break
+		}
+	}
+	if !hasEnabledLogon {
+		return false
+	}
+	wantExe := strings.Trim(strings.TrimSpace(exe), `"`)
+	for _, exec := range doc.Actions.Execs {
+		command := strings.Trim(strings.TrimSpace(exec.Command), `"`)
+		if !strings.EqualFold(command, wantExe) {
+			continue
+		}
+		hasMinimized, hasAutostart := false, false
+		for _, arg := range strings.Fields(exec.Arguments) {
+			switch arg {
+			case "--minimized":
+				hasMinimized = true
+			case "--autostart":
+				hasAutostart = true
+			}
+		}
+		if hasMinimized && hasAutostart {
+			return true
+		}
+	}
+	return false
 }
 
 // decodeTaskFile decodes the Task Scheduler task file. It is UTF-16LE with a

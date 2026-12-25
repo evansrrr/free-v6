@@ -513,6 +513,12 @@ func (s *CoreStore) sweep(keep map[string]bool) []string {
 			continue
 		}
 		lower := strings.ToLower(name)
+		// 正在进行的运行时内核更新会把解压/自检产物暂存在这里（.incoming-*.exe），
+		// Prune/GC 不能把它当成残留删掉；真正遗弃的由启动时按 mtime>1h 的
+		// cleanupStartupArtifacts 回收。
+		if strings.HasPrefix(lower, ".incoming-") {
+			continue
+		}
 		if !strings.HasSuffix(lower, ".exe") && !strings.HasSuffix(lower, ".tmp") {
 			continue
 		}

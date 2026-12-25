@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 	"unicode/utf16"
 )
@@ -31,6 +32,29 @@ func TestTaskDefinitionMatchesCurrentInstall(t *testing.T) {
 	}
 	if taskDefinitionMatches(`<Task><Actions><Exec><Command>D:\app\FreeV6\freev6-desktop.exe</Command></Exec></Actions></Task>`, exe) {
 		t.Fatal("missing logon trigger/arguments must fall back to a rewrite")
+	}
+}
+
+// 存在但被禁用的任务/登录触发器不能再走「已是最新」快路径；缺省 Enabled
+// （schema 默认 true）仍应命中。
+func TestTaskDefinitionMatchesRespectsEnabledStates(t *testing.T) {
+	exe := `D:\app\FreeV6\freev6-desktop.exe`
+	base := autostartTaskXML(exe, `PC\user`)
+	if !taskDefinitionMatches(base, exe) {
+		t.Fatal("default task with absent Enabled fields must match")
+	}
+
+	disabledTask := strings.Replace(base, "<Settings>", "<Settings>\n    <Enabled>false</Enabled>", 1)
+	if disabledTask == base || taskDefinitionMatches(disabledTask, exe) {
+		t.Fatal("disabled task (Settings/Enabled=false) must not take the fast path")
+	}
+	disabledTrigger := strings.Replace(base, "<LogonTrigger>\n      <Enabled>true</Enabled>", "<LogonTrigger>\n      <Enabled>false</Enabled>", 1)
+	if disabledTrigger == base || taskDefinitionMatches(disabledTrigger, exe) {
+		t.Fatal("disabled logon trigger must not take the fast path")
+	}
+	explicitTrue := strings.Replace(base, "<Settings>", "<Settings>\n    <Enabled>true</Enabled>", 1)
+	if explicitTrue == base || !taskDefinitionMatches(explicitTrue, exe) {
+		t.Fatal("explicit Enabled=true task should still match")
 	}
 }
 

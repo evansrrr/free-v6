@@ -272,6 +272,35 @@ func TestPruneKeepsOnlyActiveCore(t *testing.T) {
 	}
 }
 
+// 正在进行的运行时更新把自检产物暂存为 .incoming-*.exe；Prune/GC 不能把它
+// 当残留删掉（否则后台启动维护/启动成功后的回收会让更新 Commit 找不到文件）。
+func TestPruneKeepsStagedIncomingUpdate(t *testing.T) {
+	root := t.TempDir()
+	store := NewCoreStore(root)
+	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	if !store.MarkVerified("core-v0.1.0") {
+		t.Fatal("the active version must be markable")
+	}
+	coresDir := store.CoresDir()
+	staged := filepath.Join(coresDir, ".incoming-staged.exe")
+	staleOther := filepath.Join(coresDir, "core-v0.0.9.exe")
+	staleTmp := filepath.Join(coresDir, "half-download.tmp")
+	for _, path := range []string{staged, staleOther, staleTmp} {
+		writeFile(t, path, "x")
+	}
+	store.Prune()
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("staged .incoming update must survive Prune: %v", err)
+	}
+	for _, path := range []string{staleOther, staleTmp} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s should still be pruned", filepath.Base(path))
+		}
+	}
+}
+
 func TestVerifiedResetsOnEveryInstallAndRollback(t *testing.T) {
 	store := NewCoreStore(t.TempDir())
 	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
