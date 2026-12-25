@@ -15,3 +15,6 @@ func WaitAdapterGone(context.Context, string, time.Duration) bool { return true 
 
 // ClearTunRoutes：非 Windows 没有 wintun 适配器与半段默认路由，无事可做。
 func ClearTunRoutes(context.Context, string) int { return 0 }
+
+// TunActive：非 Windows 没有 TUN 适配器/路由这一层，恒为未就绪。
+func TunActive(string) bool { return false }

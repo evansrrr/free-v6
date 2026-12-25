@@ -1408,11 +1408,13 @@ func (h *helper) startTunnel(request *http.Request, rendered *renderedStart) (mi
 			_ = mihomo.Stop(rendered.pidPath)
 			return http.StatusBadGateway, errors.New("core exited before becoming ready")
 		}
-		// 就绪判定不能只看控制器：2026-12-21 真机出现过控制器/进程都在、但
-		// Wintun bind 被系统拒绝（WSAEACCES）导致 FreeV6TUN 根本没建，
-		// /proxy/start 却回 running=true 的静默无隧道故障。有界确认适配器
-		// 存在；缺失即停核报错（自动运行会按 api 瞬态重试），绝不对外宣称已运行。
-		if !waitForTunAdapter(ctx, network.TunDeviceName, tunReadyBudget, tunReadyPoll) {
+		// 就绪判定不能只看控制器、也不能只看适配器存在：2026-12-21 真机出现过
+		// 控制器/进程都在、但 Wintun bind 被系统拒绝（WSAEACCES）导致
+		// FreeV6TUN 根本没建，/proxy/start 却回 running=true 的静默无隧道故障。
+		// 启动网卡残留也可能让"适配器存在"误报；这里确认的是 TUN 适配器 +
+		// auto-route 半段默认路由真正生效。缺失即停核报错（自动运行会按 api
+		// 瞬态重试），绝不对外宣称已运行。
+		if !waitForTunReady(ctx, network.TunDeviceName, tunReadyBudget, tunReadyPoll) {
 			_ = mihomo.Stop(rendered.pidPath)
 			return http.StatusBadGateway, errTunNotReady
 		}

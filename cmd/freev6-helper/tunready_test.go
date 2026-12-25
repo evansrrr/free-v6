@@ -6,55 +6,55 @@ import (
 	"time"
 )
 
-func TestWaitForTunAdapter(t *testing.T) {
-	original := tunAdapterPresent
-	t.Cleanup(func() { tunAdapterPresent = original })
+func TestWaitForTunReady(t *testing.T) {
+	original := tunActiveProbe
+	t.Cleanup(func() { tunActiveProbe = original })
 
-	// Appears on the third probe: must succeed within the budget.
+	// Becomes active on the third probe: must succeed within the budget.
 	calls := 0
-	tunAdapterPresent = func(string) bool {
+	tunActiveProbe = func(string) bool {
 		calls++
 		return calls >= 3
 	}
-	if !waitForTunAdapter(context.Background(), "FreeV6TUN", 500*time.Millisecond, 5*time.Millisecond) {
-		t.Fatal("waitForTunAdapter must succeed once the adapter appears")
+	if !waitForTunReady(context.Background(), "FreeV6TUN", 500*time.Millisecond, 5*time.Millisecond) {
+		t.Fatal("waitForTunReady must succeed once the TUN is active")
 	}
 	if calls < 3 {
 		t.Fatalf("expected at least 3 probes, got %d", calls)
 	}
 
-	// Never appears: bounded failure, not an infinite loop.
-	tunAdapterPresent = func(string) bool { return false }
+	// Never ready: bounded failure, not an infinite loop.
+	tunActiveProbe = func(string) bool { return false }
 	started := time.Now()
-	if waitForTunAdapter(context.Background(), "FreeV6TUN", 40*time.Millisecond, 5*time.Millisecond) {
-		t.Fatal("waitForTunAdapter must fail when the adapter never appears")
+	if waitForTunReady(context.Background(), "FreeV6TUN", 40*time.Millisecond, 5*time.Millisecond) {
+		t.Fatal("waitForTunReady must fail when the TUN never becomes active")
 	}
 	if elapsed := time.Since(started); elapsed < 30*time.Millisecond {
-		t.Fatalf("waitForTunAdapter returned too early: %v", elapsed)
+		t.Fatalf("waitForTunReady returned too early: %v", elapsed)
 	}
 
 	// Canceled context returns promptly instead of waiting out the budget.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	started = time.Now()
-	if waitForTunAdapter(ctx, "FreeV6TUN", 5*time.Second, 100*time.Millisecond) {
-		t.Fatal("waitForTunAdapter must not succeed after cancellation")
+	if waitForTunReady(ctx, "FreeV6TUN", 5*time.Second, 100*time.Millisecond) {
+		t.Fatal("waitForTunReady must not succeed after cancellation")
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("canceled waitForTunAdapter took %v", elapsed)
+		t.Fatalf("canceled waitForTunReady took %v", elapsed)
 	}
 }
 
-func TestWaitForTunAdapterImmediateAndZeroBudget(t *testing.T) {
-	original := tunAdapterPresent
-	t.Cleanup(func() { tunAdapterPresent = original })
+func TestWaitForTunReadyImmediateAndZeroBudget(t *testing.T) {
+	original := tunActiveProbe
+	t.Cleanup(func() { tunActiveProbe = original })
 
-	tunAdapterPresent = func(string) bool { return true }
-	if !waitForTunAdapter(context.Background(), "FreeV6TUN", 0, 0) {
-		t.Fatal("present adapter must succeed with zero budget")
+	tunActiveProbe = func(string) bool { return true }
+	if !waitForTunReady(context.Background(), "FreeV6TUN", 0, 0) {
+		t.Fatal("ready TUN must succeed with zero budget")
 	}
-	tunAdapterPresent = func(string) bool { return false }
-	if waitForTunAdapter(context.Background(), "FreeV6TUN", 0, 10*time.Millisecond) {
-		t.Fatal("absent adapter with zero budget must fail")
+	tunActiveProbe = func(string) bool { return false }
+	if waitForTunReady(context.Background(), "FreeV6TUN", 0, 10*time.Millisecond) {
+		t.Fatal("inactive TUN with zero budget must fail")
 	}
 }
