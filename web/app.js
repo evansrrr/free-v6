@@ -125,13 +125,15 @@ const {
 // 不主动门控（仍受 running/helperOnline 门控）。
 const PollGate = globalThis.FreeV6PollGate || {
   OFF_VIEW_TRAFFIC_MS: 5000,
-  shouldPollStatus: () => true,
-  shouldPollTraffic: () => true,
-  shouldPollProxies: ({ helperOnline, running, activeView }) =>
-    Boolean(helperOnline) && Boolean(running) && activeView === 'proxies',
+  shouldPollStatus: ({ hidden }) => !hidden,
+  shouldPollTraffic: ({ hidden, running }) => !hidden && Boolean(running),
+  shouldPollProxies: ({ hidden, pageActive, helperOnline, running, activeView }) =>
+    !hidden && pageActive !== false && Boolean(helperOnline) && Boolean(running)
+      && activeView === 'proxies',
   trafficHistoryGap: () => false,
 };
 let pollStatusSingle = null;
+let activeStateGen = 0;
 let lastTrafficPollAt = 0;
 const MAX_LOG = 100;
 const TRAFFIC_POINTS = 60;
@@ -987,6 +989,7 @@ window.handleTrayQuit = handleTrayQuit;
 // 连接器/启动决策未落定时由 PollGate.shouldPollStatus 保持状态轮询，防止
 // 静默启动 + 自动运行永远等不到首次 /status 成功。
 window.__freev6SetActive = function (active) {
+  activeStateGen += 1;
   const next = active !== false;
   if (state.pageActive === next) return;
   state.pageActive = next;
@@ -2953,8 +2956,9 @@ async function switchProxy(name) {
   }
 }
 
-async function runDelayTest() {
+async function runDelayTest(options = {}) {
   if (state.testingDelay) return;
+  const auto = Boolean(options && options.auto);
   state.testingDelay = true;
   state.proxyDelays = {};
   state.delaysReady = false;
@@ -2981,11 +2985,18 @@ async function runDelayTest() {
   let completed = 0;
   const CONCURRENCY = 6;
   const queue = [...nodes];
+  let pausedForVisibility = false;
 
   async function testNext() {
     // 停止免流会置 testingDelay=false 清空列表：在飞测试立即退出，
-    // 不再往已清空的状态里写过期延迟值、也不再改 FAB 文案
+    // 不再往已清空的状态里写过期延迟值、也不再改 FAB 文案。
+    // 自动测试只在接入点页可见时继续发探测：中途离开/窗口失活就停，
+    // 剩余队列记为 autoDelayPending，切回后补跑（手动测试不受此限）。
     while (queue.length && state.testingDelay) {
+      if (auto && !autoDelayAllowed()) {
+        pausedForVisibility = true;
+        return;
+      }
       const name = queue.shift();
       let delay = 5000;
       const controller = new AbortController();
@@ -3006,6 +3017,11 @@ async function runDelayTest() {
       }
       // await 期间免流可能已停止 → 迟到结果整条丢弃，不写已清空的状态
       if (!state.testingDelay) return;
+      // 还有队列且已离开可见场景：这条结果也丢弃，暂停等待切回重跑。
+      if (auto && queue.length && !autoDelayAllowed()) {
+        pausedForVisibility = true;
+        return;
+      }
       state.proxyDelays[name] = delay;
       completed++;
       fabLabel(fab, `测试中 ${completed}/${nodes.length}`);
@@ -3020,6 +3036,15 @@ async function runDelayTest() {
   await Promise.all(workers);
   // 免流已停止（clearProxyList 把 testingDelay 置 false）→ 收尾不再写入
   if (!state.testingDelay) return;
+  if (auto && pausedForVisibility && queue.length > 0) {
+    state.testingDelay = false;
+    state.autoDelayPending = true;
+    resetFab();
+    renderNodeGrid();
+    if (autoDelayAllowed()) maybeRunPendingAutoDelay();
+    else addLog('自动延迟测试已暂停（离开接入点页或窗口失活），切回后继续');
+    return;
+  }
 
   state.testingDelay = false;
   state.delaysReady = true;
@@ -3041,7 +3066,7 @@ function resetFab() {
 }
 
 function wireProxyEvents() {
-  $('#delayTestFab')?.addEventListener('click', runDelayTest);
+  $('#delayTestFab')?.addEventListener('click', () => runDelayTest());
   // 接入点/链式代理分组页签（md-filter-chip 自身切换 selected，这里只换数据）
   $$('#proxiesTabs .setting-seg').forEach(chip => {
     chip.addEventListener('click', () => {
@@ -3053,8 +3078,12 @@ function wireProxyEvents() {
 /* Auto-run one delay test after 免流模式 starts */
 // 启动后自动测试只在接入点页可见时跑（原来停在仪表盘/设置页或静默启动隐藏时
 // 也会打 28 个 /delay 探测）。其它情况只记待办，进入接入点页补跑一次。
+function autoDelayAllowed() {
+  return state.activeView === 'proxies' && state.pageActive !== false && !document.hidden;
+}
+
 function scheduleAutoDelayAfterStart() {
-  if (state.activeView === 'proxies' && state.pageActive !== false && !document.hidden) {
+  if (autoDelayAllowed()) {
     autoDelayTestAfterStart();
     return;
   }
@@ -3063,7 +3092,7 @@ function scheduleAutoDelayAfterStart() {
 
 function maybeRunPendingAutoDelay() {
   if (!state.autoDelayPending) return;
-  if (state.activeView !== 'proxies' || state.pageActive === false || document.hidden) return;
+  if (!autoDelayAllowed()) return;
   autoDelayTestAfterStart();
 }
 
@@ -3083,7 +3112,7 @@ async function autoDelayTestAfterStart() {
   }
   if (state.testingDelay) return;
   if (state.proxyGroup && state.proxyGroup.all.length) {
-    runDelayTest();
+    runDelayTest({ auto: true });
   } else {
     addLog('跳过自动延迟测试: 接入点列表未就绪', true);
   }
@@ -4283,9 +4312,12 @@ function preloadSettingsComponents() {
 
 function init() {
   // B1：宿主窗口真实活跃态（静默启动/初始隐藏时 WebView2 仍按可见渲染）。
-  // 浏览器预览/无宿主时命令不可用，保持默认 true。
+  // 浏览器预览/无宿主时命令不可用，保持默认 true。invoke 返回前若已有更新的
+  // __freev6SetActive 回调（窗口刚恢复/隐藏），旧快照必须丢弃，不能覆盖它。
+  const activeGenAtInit = activeStateGen;
   tauriInvoke('window_is_active')
     .then((active) => {
+      if (activeStateGen !== activeGenAtInit) return;
       if (typeof active === 'boolean') state.pageActive = active;
     })
     .catch(() => { /* 宿主未就绪：保持默认 true */ });
@@ -4359,7 +4391,10 @@ function init() {
     pollStatusSingle();
     pollTraffic(true);
     refreshMemorySingle();
-    if (state.activeView === 'proxies') fetchProxies();
+    if (state.activeView === 'proxies') {
+      fetchProxies();
+      maybeRunPendingAutoDelay();
+    }
   });
 
   if ('requestIdleCallback' in window) {
