@@ -21,6 +21,7 @@
   const DEFAULT_API_TIMEOUT_MS = 15000;
 
   let apiBase = null;
+  let apiBaseTrusted = false;
   let apiToken = null;
 
   function hostBridge() {
@@ -28,15 +29,57 @@
     return host && typeof host.isAvailable === 'function' ? host : null;
   }
 
-  async function loadApiBase() {
-    const host = hostBridge();
-    if (!host || !host.isAvailable()) return null;
-    try {
-      const port = await host.invoke('get_helper_port');
-      return typeof port === 'number' && port > 0 ? `http://127.0.0.1:${port}/api/v1` : null;
-    } catch (_) {
-      return null;
+  function baseForPort(port) {
+    return `http://127.0.0.1:${port}/api/v1`;
+  }
+
+  function helperNotReadyError() {
+    const error = new Error('helper 尚未就绪，请稍候');
+    error.code = 'helper-not-ready';
+    return error;
+  }
+
+  // Parse get_helper_port's reply:
+  //   number > 0        old shell: reserved port (handshake not observable)
+  //   number 0          old shell: reservation failed -> historical 13335 default
+  //   {state:"ready",port}   new shell: port reported by the spawned helper on
+  //                          its stderr event stream (trusted; never fall back
+  //                          to the legacy 13335 listener)
+  //   {state:"pending"} / {state:"failed"}  new shell: handshake not ready
+  function parseHelperPortReply(raw) {
+    if (typeof raw === 'number') {
+      if (raw > 0 && raw <= 65535) {
+        return { kind: 'ready', base: baseForPort(raw), trusted: false };
+      }
+      return { kind: 'legacy-default' };
     }
+    if (raw && typeof raw === 'object') {
+      if (raw.state === 'ready' && typeof raw.port === 'number' && raw.port > 0 && raw.port <= 65535) {
+        return { kind: 'ready', base: baseForPort(raw.port), trusted: true };
+      }
+      if (raw.state === 'pending') return { kind: 'pending' };
+      return { kind: 'failed' };
+    }
+    return { kind: 'failed' };
+  }
+
+  async function resolveHostPort() {
+    const host = hostBridge();
+    if (!host || !host.isAvailable()) return { kind: 'no-host' };
+    let raw;
+    try {
+      raw = await host.invoke('get_helper_port');
+    } catch (_) {
+      return { kind: 'failed' };
+    }
+    return parseHelperPortReply(raw);
+  }
+
+  // Exported for callers that only need a base string; null means "no ready
+  // base" (browser preview, old-shell default fallback, or handshake pending).
+  async function loadApiBase() {
+    const resolved = await resolveHostPort();
+    return resolved.kind === 'ready' ? resolved.base : null;
   }
 
   async function loadApiToken() {
@@ -69,12 +112,27 @@
 
   async function api(path, options = {}) {
     if (apiToken === null) apiToken = await loadApiToken();
-    if (apiBase === null) apiBase = (await loadApiBase()) || DEFAULT_API_BASE;
+    if (apiBase === null) {
+      const resolved = await resolveHostPort();
+      if (resolved.kind === 'pending' || resolved.kind === 'failed') {
+        // New shell: the helper has not published its bound port yet (or
+        // failed). Never guess the reserved port or fall back to 13335 here.
+        throw helperNotReadyError();
+      }
+      if (resolved.kind === 'ready') {
+        apiBase = resolved.base;
+        apiBaseTrusted = resolved.trusted;
+      } else {
+        apiBase = DEFAULT_API_BASE;
+        apiBaseTrusted = false;
+      }
+    }
     // The base this request actually sends to. Concurrent requests share the
     // module-level apiBase, so a retry must compare any refreshed port against
     // this request's own base — not against a value another request just
     // published — and must only publish when it still owns the shared slot.
     const sentBase = apiBase;
+    const sentTrusted = apiBaseTrusted;
 
     // 每个请求自带截止时间：helper 挂死时调用方不能永远等下去（/status 轮询会
     // 一直排队，节点列表会停在旧数据上）。fetch 与其后的 body 读取共用这个
@@ -102,9 +160,10 @@
         // 超时不是"端口不对"。回落 13335 会让等待翻倍，而且 13335 上的旧 helper
         // 也不会更快——只对连接失败回落。
         if (err && err.name === 'AbortError') throw apiTimeoutError(path, timeoutMs);
-        // helper 绑定预留端口失败时会回退到系统新分配的端口，并把真实端口写进
-        // state/helper.port（壳的 get_helper_port 读的就是它）。连接失败时重取
-        // 一次 base：端口变了就换到新端口再试；没变才走原来的 13335 回落。
+        // helper 绑定预留端口失败时会回退到系统新分配的端口，并在自己的
+        // stderr 事件流里自报实际监听端口（壳 get_helper_port 返回结构化握手
+        // 结果；state/helper.port 只是诊断提示，不参与鉴权路由）。连接失败时
+        // 重新读取一次：端口变了就换到新端口再试；没变才按旧壳逻辑回落 13335。
         //
         // The timer above only aborts fetch; a stalled Host bridge would
         // otherwise leave this lookup pending forever past the request
@@ -112,11 +171,11 @@
         // timeout instead of falling through to the legacy retry.
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 0) throw apiTimeoutError(path, timeoutMs);
-        let refreshed = null;
+        let refreshResult = null;
         let refreshTimer = null;
         try {
-          refreshed = await Promise.race([
-            loadApiBase(),
+          refreshResult = await Promise.race([
+            resolveHostPort(),
             new Promise((_, reject) => {
               refreshTimer = setTimeout(
                 () => reject(apiTimeoutError(path, timeoutMs)),
@@ -126,12 +185,18 @@
           ]);
         } catch (refreshErr) {
           if (refreshErr && refreshErr.code === 'timeout') throw refreshErr;
-          refreshed = null;
+          refreshResult = { kind: 'failed' };
         } finally {
           clearTimeout(refreshTimer);
         }
+        const refreshed = refreshResult && refreshResult.kind === 'ready'
+          ? refreshResult.base
+          : null;
         if (refreshed && refreshed !== sentBase) {
-          if (apiBase === sentBase) apiBase = refreshed;
+          if (apiBase === sentBase) {
+            apiBase = refreshed;
+            apiBaseTrusted = Boolean(refreshResult.trusted);
+          }
           responseBase = refreshed;
           try {
             response = await doFetch(refreshed, apiToken);
@@ -145,6 +210,15 @@
             throw retryErr;
           }
         } else {
+          // Never send the bearer token to the legacy 13335 listener when this
+          // launch's base came from the shell handshake (or when the handshake
+          // is now pending/failed): only the spawned helper's reported port may
+          // receive it. Old shells (numeric port reply) keep the historical
+          // mixed-build fallback below.
+          if (sentTrusted) throw err;
+          if (refreshResult && (refreshResult.kind === 'pending' || refreshResult.kind === 'failed')) {
+            throw err;
+          }
           // A dead reserved port means either a not-yet-up helper or a mixed build:
           // the shell dials a random port but the un-replaced old helper still sits
           // on 13335. Retry once on the legacy port and remember it for this session
@@ -159,7 +233,10 @@
             responseBase = legacy;
             // A slow legacy success must not overwrite a newer base another
             // request published meanwhile (nor pin legacy over it).
-            if (apiBase === sentBase) apiBase = legacy;
+            if (apiBase === sentBase) {
+              apiBase = legacy;
+              apiBaseTrusted = false;
+            }
           } catch (legacyErr) {
             if (legacyErr && legacyErr.name === 'AbortError') {
               throw apiTimeoutError(path, timeoutMs);
@@ -215,6 +292,7 @@
   // token/base。
   function resetSession() {
     apiBase = null;
+    apiBaseTrusted = false;
     apiToken = null;
   }
 

@@ -88,8 +88,8 @@ test('a dead reserved port falls back to the legacy 13335 base for the session',
   ]);
 });
 
-// helper 预留端口不可用时会回退到系统新端口并写 state/helper.port；壳的
-// get_helper_port 随之返回新端口。前端在连接失败后要重新取一次端口并切过去，
+// helper 预留端口不可用时会回退到系统新端口，并通过壳的 get_helper_port 握手
+// 结果上报（新壳返回结构化 ready）；前端在连接失败后要重新取一次端口并切过去，
 // 不能一直死磕已经没人监听的旧端口。
 test('a bind-fallback port is picked up after the reserved port dies', async () => {
   const seen = [];
@@ -198,6 +198,105 @@ test('a stalled host port refresh cannot outlive the request deadline', async ()
   assert.equal(portQueries, 2, 'initial port + one refresh lookup');
   assert.deepEqual(seen, ['http://127.0.0.1:38911/api/v1/status'], 'no legacy retry after a refresh timeout');
   delete globalThis.FreeV6ApiTimeouts;
+});
+
+test('a pending helper handshake is not-ready and never dials 13335', async () => {
+  let fetches = 0;
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => {
+      if (cmd === 'get_api_token') return 'tok';
+      return { state: 'pending' };
+    },
+  };
+  globalThis.fetch = async () => {
+    fetches += 1;
+    throw new Error('fetch must not be called while the handshake is pending');
+  };
+  const client = loadClient();
+  await assert.rejects(
+    client.api('/status'),
+    (err) => {
+      assert.equal(err.code, 'helper-not-ready');
+      assert.match(err.message, /尚未就绪/);
+      return true;
+    },
+  );
+  assert.equal(fetches, 0, 'no request may be sent to any guessed port');
+});
+
+test('a trusted handshake base never falls back to legacy 13335', async () => {
+  const seen = [];
+  let portCalls = 0;
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => {
+      if (cmd === 'get_api_token') return 'tok';
+      portCalls += 1;
+      return { state: 'ready', port: 38911 };
+    },
+  };
+  globalThis.fetch = async (url) => {
+    seen.push(String(url));
+    throw connectionRefused();
+  };
+  const client = loadClient();
+  await assert.rejects(
+    client.api('/status'),
+    (err) => err.name === 'TypeError' && /connection refused/.test(err.message),
+  );
+  assert.equal(portCalls, 2, 'initial lookup + one refresh lookup');
+  assert.deepEqual(seen, ['http://127.0.0.1:38911/api/v1/status']);
+  assert.ok(!seen.some((u) => u.includes(':13335/')), 'the token must not reach legacy 13335');
+});
+
+test('a trusted handshake port change is retried and sticks for the session', async () => {
+  const seen = [];
+  let portCalls = 0;
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => {
+      if (cmd === 'get_api_token') return 'tok';
+      portCalls += 1;
+      return { state: 'ready', port: portCalls === 1 ? 38911 : 38912 };
+    },
+  };
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    seen.push(target);
+    if (target.startsWith('http://127.0.0.1:38911/')) throw connectionRefused();
+    return respond(200, { ok: true });
+  };
+  const client = loadClient();
+  assert.deepEqual(await client.api('/status'), { ok: true });
+  assert.deepEqual(await client.api('/status'), { ok: true });
+  assert.equal(portCalls, 2, 'refresh happens only after the connection failure');
+  assert.deepEqual(seen, [
+    'http://127.0.0.1:38911/api/v1/status',
+    'http://127.0.0.1:38912/api/v1/status',
+    'http://127.0.0.1:38912/api/v1/status',
+  ]);
+});
+
+test('a trusted handshake that turns pending on refresh never falls back to 13335', async () => {
+  const seen = [];
+  let portCalls = 0;
+  globalThis.FreeV6Host = {
+    isAvailable: () => true,
+    invoke: async (cmd) => {
+      if (cmd === 'get_api_token') return 'tok';
+      portCalls += 1;
+      return portCalls === 1 ? { state: 'ready', port: 38911 } : { state: 'failed' };
+    },
+  };
+  globalThis.fetch = async (url) => {
+    seen.push(String(url));
+    throw connectionRefused();
+  };
+  const client = loadClient();
+  await assert.rejects(client.api('/status'), /connection refused/);
+  assert.equal(portCalls, 2);
+  assert.deepEqual(seen, ['http://127.0.0.1:38911/api/v1/status']);
 });
 
 test('resetSession drops the session token/base so the next call re-resolves', async () => {

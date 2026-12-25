@@ -384,7 +384,8 @@ func main() {
 	//
 	// 预留端口在「shell 选中 → helper 绑定」之间仍可能被系统排除段/其它进程
 	// 抢走（现场 1/41 次 WSAEACCES）。此时不再退出整个 App：退回系统新分配的
-	// 回环端口，并把实际端口写进 state/helper.port，壳与前端据此重连。
+	// 回环端口；实际端口由随后的 stderr `starting ... api=` 行自报给壳（可信
+	// 握手），state/helper.port 只作诊断提示。
 	h.server = server
 	// 桌面壳被强杀/崩溃时，helper 自己把会话停干净再退出（旧壳不传这个 env，
 	// 监视不启用，行为与之前一致）。

@@ -128,11 +128,22 @@ pub fn log_tail(body: &[u8], keep: usize) -> &[u8] {
     }
 }
 
-/// 解析 helper 写回 state/helper.port 的握手内容：一行十进制端口（允许首尾
-/// 空白）。0、非数字、越界或多行夹带一律视为无握手信息，由调用方退回启动时
-/// 预留的端口。
-pub fn parse_helper_port(text: &str) -> Option<u16> {
-    text.trim().parse::<u16>().ok().filter(|port| *port > 0)
+/// Parse the helper's own stderr handshake line
+/// (`helper: starting root=... api=127.0.0.1:<port> pid=...`) emitted by the
+/// sidecar this shell spawned. The shell treats this event-stream report as
+/// the only authoritative source for the helper's bound port (the writable
+/// state/helper.port file is a human diagnostic hint only): a same-user
+/// process can rename a file, but it cannot inject a line into the child's
+/// stderr pipe. Only loopback addresses and ports 1..=65535 are accepted.
+pub fn parse_helper_start_port(line: &str) -> Option<u16> {
+    let rest = line.trim().strip_prefix("helper: starting ")?;
+    let (_, after_api) = rest.rsplit_once(" api=")?;
+    let addr = after_api.split_whitespace().next()?;
+    let (host, port) = addr.rsplit_once(':')?;
+    if host != "127.0.0.1" && host != "[::1]" {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|port| *port > 0)
 }
 
 /// Image names the desktop shell recognizes in the process table.
@@ -318,17 +329,43 @@ mod tests {
         assert_eq!(log_tail(body, 4096), body);
     }
 
-    // 端口握手文件只接受单个十进制端口；坏内容必须让它退回预留端口，而不是
-    // 解析出 0/截断值后连到错误地址。
+    // 只信任子进程 stderr 的 starting 握手行：端口必须是回环 host + 1..=65535。
+    // 其它行、坏端口、非回环地址一律忽略。
     #[test]
-    fn parses_helper_port_handshake() {
-        assert_eq!(parse_helper_port("51234\n"), Some(51234));
-        assert_eq!(parse_helper_port("  13335 "), Some(13335));
-        assert_eq!(parse_helper_port("0\n"), None);
-        assert_eq!(parse_helper_port(""), None);
-        assert_eq!(parse_helper_port("abc"), None);
-        assert_eq!(parse_helper_port("70000"), None);
-        assert_eq!(parse_helper_port("51234\njunk"), None);
+    fn parses_helper_start_handshake_line() {
+        assert_eq!(
+            parse_helper_start_port(
+                "helper: starting root=D:\\app\\FreeV6 api=127.0.0.1:51234 pid=4242"
+            ),
+            Some(51234)
+        );
+        assert_eq!(
+            parse_helper_start_port("helper: starting root=/tmp/a api=127.0.0.1:13335 pid=1"),
+            Some(13335)
+        );
+        assert_eq!(
+            parse_helper_start_port("helper: starting root=C:\\a b api=[::1]:51234 pid=7"),
+            Some(51234)
+        );
+        assert_eq!(
+            parse_helper_start_port("helper: starting root=/tmp api=127.0.0.1:0 pid=1"),
+            None
+        );
+        assert_eq!(
+            parse_helper_start_port("helper: starting root=/tmp api=127.0.0.1:70000 pid=1"),
+            None
+        );
+        assert_eq!(
+            parse_helper_start_port("helper: starting root=/tmp api=10.0.0.1:51234 pid=1"),
+            None
+        );
+        assert_eq!(
+            parse_helper_start_port("helper: starting root=/tmp api=127.0.0.1:abc pid=1"),
+            None
+        );
+        assert_eq!(parse_helper_start_port("helper: startup stages total=1ms"), None);
+        assert_eq!(parse_helper_start_port("api=127.0.0.1:51234"), None);
+        assert_eq!(parse_helper_start_port(""), None);
     }
 
     fn wide(text: &str) -> Vec<u16> {

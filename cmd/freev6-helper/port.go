@@ -120,21 +120,20 @@ func recoverableBindConflict(owner, self int, isHelper, orphaned bool) bool {
 	return orphaned
 }
 
-// helperPortFileName is the per-launch port handshake between helper and shell:
-// the shell removes any stale file before spawning, the helper writes the port
-// it actually bound (which differs from the reserved one after a fallback), and
-// get_helper_port / shutdown read it.
+// helperPortFileName 是 helper 写出的可选诊断提示（实际绑定端口）。壳的
+// 端口发现/鉴权只信任本次 spawn 的子进程在 stderr 事件流里自报的 starting
+// 行（parse_helper_start_port），不再读写这个用户可写文件来路由 token。
 const helperPortFileName = "helper.port"
 
 // listenWithFallback binds the reserved API address. When that fails for a
 // recoverable reason (see bindAPIListener) — e.g. the OS added the reserved
 // port to an excluded range after the shell picked it, or another process
 // grabbed it in the TOCTOU window — ask the OS for a fresh loopback port
-// instead of exiting the whole app. The caller publishes the chosen port to
-// state/helper.port so the shell and web UI can reconnect. fallback is true
-// only when the requested address could not be bound and the listener came
-// from port 0. A live-helper conflict is returned unchanged and never falls
-// back.
+// instead of exiting the whole app. The helper reports the chosen port on its
+// stderr starting line (the shell's trusted handshake) and also writes the
+// optional state/helper.port diagnostic hint. fallback is true only when the
+// requested address could not be bound and the listener came from port 0. A
+// live-helper conflict is returned unchanged and never falls back.
 func listenWithFallback(addr string) (listener net.Listener, fallback bool, err error) {
 	listener, fallbackAllowed, err := bindAPIListener(addr)
 	if err == nil {
@@ -154,16 +153,17 @@ func listenWithFallback(addr string) (listener net.Listener, fallback bool, err 
 // state/helper.port atomically (same directory, renamed over the target).
 const helperPortTempPattern = helperPortFileName + ".tmp-*"
 
-// writeHelperPort publishes the actual listener port under state/helper.port.
-// The file is written to a sibling temp file and renamed into place: rename
-// is atomic on NTFS, so a shell reading state/helper.port concurrently sees
-// either the previous complete port or the new complete port — never a torn
-// prefix like "5" from a plain os.WriteFile (which would route the UI to a
-// real but wrong loopback port). Deliberately no fsync of file or directory:
-// the fsync in fsutil.WriteFileAtomic cost several ms on Windows in front of
-// Serve (boot-measure p50) and is not needed for visibility ordering in the
-// same OS instance — only process-crash durability would want it, and a lost
-// handshake after a crash just means the shell falls back to the reserved port.
+// writeHelperPort writes the actual listener port to the optional diagnostic
+// file state/helper.port (the shell's auth/port routing uses the stderr
+// starting line instead). The file is written to a sibling temp file and
+// renamed into place: rename is atomic on NTFS, so a human or older shell
+// reading state/helper.port concurrently sees either the previous complete
+// port or the new complete port — never a torn prefix like "5" from a plain
+// os.WriteFile. Deliberately no fsync of file or directory: the fsync in
+// fsutil.WriteFileAtomic cost several ms on Windows in front of Serve
+// (boot-measure p50) and is not needed for visibility ordering in the same OS
+// instance — only process-crash durability would want it, and a lost hint just
+// means logs show no port file.
 func writeHelperPort(stateDir string, listener net.Listener) (err error) {
 	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
 	if !ok || tcpAddr.Port <= 0 || tcpAddr.Port > 65535 {
@@ -199,12 +199,11 @@ func writeHelperPort(stateDir string, listener net.Listener) (err error) {
 	return nil
 }
 
-// publishHelperPort writes state/helper.port for the listener Serve is about
-// to use. When the reserved port was bound the handshake is only an
-// optimization: a write failure is logged and the shell still knows the
-// reserved port it assigned. After a fallback the handshake is the only way
-// the shell can learn the OS-assigned port, so a failure is returned to the
-// caller and must abort startup instead of leaving a helper nobody can reach.
+// publishHelperPort writes the optional state/helper.port diagnostic hint for
+// the listener about to Serve. Auth/port routing uses the stderr starting line
+// printed right after this, so a failed write never hides the real port from
+// the shell; after a fallback it is still treated as fatal to keep the old
+// "failed to publish" startup-abort behavior and tests stable.
 func publishHelperPort(stateDir string, listener net.Listener, fallbackUsed bool) error {
 	err := writeHelperPort(stateDir, listener)
 	if err == nil {

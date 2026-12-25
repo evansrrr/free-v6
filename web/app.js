@@ -2164,6 +2164,12 @@ async function refreshBackendState() {
     state.runtimePresent = false;
     state.runtimeChecked = false;
     updateSettingsUI();
+    if (error && error.code === 'helper-not-ready') {
+      // 新壳：helper 尚未在 stderr 自报绑定端口（冷启动 0.3–2.9s）。不是故障，
+      // 3s 状态轮询会继续重试；不记红字，也不猜端口。
+      addLog('helper 正在启动，等待就绪…');
+      return;
+    }
     // 401 不是"helper 没起来"，而是端口上活着另一个 token 不同的 helper
     // （重复启动/上次遗留的进程，多见于固定端口的老版本壳）。
     if (error.code === 'unauthorized' || error.message === 'unauthorized') {

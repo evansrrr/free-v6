@@ -27,9 +27,81 @@ struct HelperState {
 // to the web UI through the get_api_token command; never persisted to disk.
 struct ApiToken(String);
 
-// Loopback port the helper was told to bind this launch. 0 means "the shell
-// couldn't reserve one" and the helper fell back to its default port.
-struct HelperPort(u16);
+// Per-launch helper API port handshake. The helper reports the loopback port it
+// actually bound on its stderr event stream (read only by this shell's spawned
+// child command); state/helper.port is a human diagnostic hint and is never
+// trusted for token-bearing requests. Pending until the helper publishes,
+// Failed once it exits without publishing (or exits at all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperPortState {
+    Pending,
+    Ready(u16),
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+enum HelperPortReply {
+    Pending,
+    Failed,
+    Ready { port: u16 },
+}
+
+struct HelperPort {
+    state: Mutex<HelperPortState>,
+}
+
+impl HelperPort {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HelperPortState::Pending),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, HelperPortState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn reply(&self) -> HelperPortReply {
+        match *self.lock_state() {
+            HelperPortState::Pending => HelperPortReply::Pending,
+            HelperPortState::Failed => HelperPortReply::Failed,
+            HelperPortState::Ready(port) => HelperPortReply::Ready { port },
+        }
+    }
+
+    /// First report wins; later lines cannot retarget an already-ready launch.
+    fn report(&self, port: u16) {
+        if port == 0 {
+            return;
+        }
+        let mut state = self.lock_state();
+        if matches!(*state, HelperPortState::Pending) {
+            *state = HelperPortState::Ready(port);
+        }
+    }
+
+    fn mark_failed(&self) {
+        *self.lock_state() = HelperPortState::Failed;
+    }
+
+    fn wait_ready(&self, deadline: Instant) -> Option<u16> {
+        loop {
+            let snapshot = *self.lock_state();
+            match snapshot {
+                HelperPortState::Ready(port) => return Some(port),
+                HelperPortState::Failed => return None,
+                HelperPortState::Pending => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 
 // Set when the app is exiting for real (tray 退出 → app.exit). Close requests
 // arriving during teardown must not be swallowed by the close-to-tray handler.
@@ -174,7 +246,7 @@ fn app_quit(app: tauri::AppHandle) {
 // Token minting, local-time formatting and the update-setup path live in
 // the lib crate (R4-3) so cargo test exercises them without the
 // requireAdministrator wiring.
-use freev6_desktop::{generate_api_token, local_timestamp, parse_helper_port, update_setup_path};
+use freev6_desktop::{generate_api_token, local_timestamp, parse_helper_start_port, update_setup_path};
 
 #[tauri::command]
 fn get_api_token(state: tauri::State<ApiToken>) -> String {
@@ -182,31 +254,8 @@ fn get_api_token(state: tauri::State<ApiToken>) -> String {
 }
 
 #[tauri::command]
-fn get_helper_port(state: tauri::State<HelperPort>) -> u16 {
-    effective_helper_port(state.0)
-}
-
-/// Actual helper loopback port for this launch. The helper publishes the port it
-/// really bound to state/helper.port: normally that equals the reserved port,
-/// but after a bind conflict (excluded range / stolen port) it falls back to an
-/// OS-assigned port and this file is the only way the shell can learn it.
-/// start_helper removes any stale file before spawning, so a read can only see
-/// this launch's handshake. Missing or malformed file → the reserved port.
-fn helper_port_file() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("state").join("helper.port"))
-}
-
-fn effective_helper_port_from(reserved: u16, port_file: Option<&std::path::Path>) -> u16 {
-    port_file
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| parse_helper_port(&text))
-        .unwrap_or(reserved)
-}
-
-fn effective_helper_port(reserved: u16) -> u16 {
-    let port_file = helper_port_file();
-    effective_helper_port_from(reserved, port_file.as_deref())
+fn get_helper_port(state: tauri::State<HelperPort>) -> HelperPortReply {
+    state.reply()
 }
 
 // Ask the OS for a free loopback port and hand it to the helper. A fixed port
@@ -732,7 +781,7 @@ fn main() {
             // 端口也随启动分配：固定 13335 时，任何残留进程都能让新 helper
             // 绑定失败（见 claim_single_instance / listenOrTakeOver）。
             let helper_port = reserve_helper_port();
-            app.manage(HelperPort(helper_port));
+            app.manage(HelperPort::new());
             // 启动前先清掉上一条命留下的 helper：单实例互斥成立时，任何还在
             // 跑的 freev6-helper.exe 都是孤儿。混合构建（新壳 + 旧 helper）
             // 正卡在这里——旧 helper 占着 :13335 且用的是上一任壳的 token，
@@ -953,11 +1002,9 @@ fn start_helper(
         .to_path_buf();
     // helper 的 stderr 落盘位置：<安装目录>\state\helper.log
     let log_path = root.join("state").join("helper.log");
-    // 上一次启动留下的端口握手文件不属于本次 spawn：先删掉，等 helper 绑定
-    // 成功后再写回真实端口（回退时它会与 FREEV6_API_PORT 不同）。
-    // 删不掉（被其它进程占着/只读/权限）就必须中止启动：残留文件仍可读，
-    // effective_helper_port_from 会把上一轮的端口当成本轮的，前端与更新关闭
-    // 都会打到错误的端口。只有"本来就不存在"可以继续。
+    // 上一轮留下的 state/helper.port 只是人类可读诊断文件（壳的端口/鉴权
+    // 不读它，只认子进程 stderr 自报）；清掉避免误导排障，删不掉时仍中止
+    // 启动（与旧行为一致，避免半清理状态）。
     remove_stale_helper_port(&root.join("state").join("helper.port"))?;
     let mut command = app
         .shell()
@@ -998,6 +1045,13 @@ fn start_helper(
                 CommandEvent::Stderr(line) => {
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
                     eprintln!("[freev6-helper] {text}");
+                    // Trusted port handshake: only a line written by this
+                    // spawned child on its stderr pipe is accepted.
+                    if let Some(port) = parse_helper_start_port(&text) {
+                        if let Some(handshake) = app_handle.try_state::<HelperPort>() {
+                            handshake.report(port);
+                        }
+                    }
                     if !text.is_empty() {
                         append_helper_log(&log_path, &text);
                         if recent.len() == 20 {
@@ -1010,6 +1064,11 @@ fn start_helper(
                     // Publish the real exit before any dialog: update_apply
                     // waits on this to know freev6-helper.exe is unlocked.
                     HELPER_TERMINATED.store(true, Ordering::Release);
+                    // The reported port dies with the child (or an exit before
+                    // the handshake line ends Pending): never keep dialing it.
+                    if let Some(handshake) = app_handle.try_state::<HelperPort>() {
+                        handshake.mark_failed();
+                    }
                     eprintln!("freev6-helper exited: {status:?}");
                     append_helper_log(
                         &log_path,
@@ -1097,19 +1156,26 @@ enum ShutdownRequest {
 /// 网络，进程不会退出——所以那是 `StoppedOnly`，不是"退出确认"。以前这里返回
 /// true，门禁误以为它会退，等 6s 超时后把 stopping 永久留在置位状态。
 fn request_helper_shutdown(app: &tauri::AppHandle, timeout: Duration) -> ShutdownRequest {
-    // 端口可能因 bind 冲突回退过：只认预留值会打到错误端口，shutdown 永远
-    // 等不到确认。与 get_helper_port 用同一套"握手文件优先"的解析。
-    let reserved = app
+    // 只用本次 spawn 的 helper 在 stderr 事件流里自报的监听端口；用户可写的
+    // state/helper.port 不再参与。Pending 时等到截止时间（冷启动可能 0.3–2.9s），
+    // Failed/超时直接 Refused，绝不把 bearer token 发去猜测的 13335 或预留端口。
+    let deadline = Instant::now() + timeout;
+    let port = match app
         .try_state::<HelperPort>()
-        .map(|state| state.0)
-        .unwrap_or(0);
-    let actual = effective_helper_port(reserved);
-    let port = if actual > 0 { actual } else { 13335 };
+        .and_then(|state| state.wait_ready(deadline))
+    {
+        Some(port) if port > 0 => port,
+        _ => return ShutdownRequest::Refused,
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ShutdownRequest::Refused;
+    }
     let token = app
         .try_state::<ApiToken>()
         .map(|state| state.0.clone())
         .unwrap_or_default();
-    let client = helper_client::HelperClient::new(port, token, timeout);
+    let client = helper_client::HelperClient::new(port, token, remaining);
     let shutdown = client.post("/api/v1/shutdown").ok().map(|reply| reply.status);
     // 只有"路由不存在"才值得回落；409 是在告诉你它正忙，再发一个 stop 只会
     // 在同一个互斥上空等一个超时。
@@ -1335,31 +1401,40 @@ mod tests {
         hotkey_set(false).expect("final unregister should succeed");
     }
 
-    // 端口握手：helper 把实际端口写进 state/helper.port；壳优先读它，文件缺失、
-    // 格式不对或为 0 时退回启动时预留的端口（与旧行为一致）。
+    // 端口握手状态机：初始 Pending；只有子进程 stderr 自报才能变 Ready；
+    // Pending 期间 /deadline 超时不给端口；子进程退出/握手失败后保持 Failed；
+    // 重复或迟到行不能改端口。状态结构根本不含 state/helper.port 路径。
     #[test]
-    fn effective_helper_port_prefers_handshake_file() {
-        let dir = std::env::temp_dir().join(format!("freev6-port-handshake-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create temp state dir");
-        let path = dir.join("helper.port");
-        std::fs::write(&path, "51234\n").expect("write handshake");
-        assert_eq!(effective_helper_port_from(39187, Some(&path)), 51234);
+    fn helper_port_handshake_is_pending_until_child_reports() {
+        let handshake = HelperPort::new();
+        assert_eq!(handshake.reply(), HelperPortReply::Pending);
+        assert_eq!(handshake.wait_ready(Instant::now()), None);
+        handshake.report(0);
+        assert_eq!(handshake.reply(), HelperPortReply::Pending);
+        handshake.report(51234);
+        assert_eq!(handshake.reply(), HelperPortReply::Ready { port: 51234 });
+        handshake.report(60000);
+        assert_eq!(handshake.reply(), HelperPortReply::Ready { port: 51234 });
+        assert_eq!(
+            handshake.wait_ready(Instant::now() + Duration::from_millis(5)),
+            Some(51234)
+        );
 
-        std::fs::write(&path, "garbage").expect("write malformed handshake");
-        assert_eq!(effective_helper_port_from(39187, Some(&path)), 39187);
-        std::fs::write(&path, "0\n").expect("write zero port");
-        assert_eq!(effective_helper_port_from(39187, Some(&path)), 39187);
+        let failed = HelperPort::new();
+        failed.mark_failed();
+        assert_eq!(failed.reply(), HelperPortReply::Failed);
+        failed.report(12345);
+        assert_eq!(failed.reply(), HelperPortReply::Failed);
+        assert_eq!(failed.wait_ready(Instant::now()), None);
 
-        std::fs::remove_file(&path).expect("remove handshake");
-        assert_eq!(effective_helper_port_from(39187, Some(&path)), 39187);
-        assert_eq!(effective_helper_port_from(39187, None), 39187);
-        assert_eq!(effective_helper_port_from(0, None), 0);
-        let _ = std::fs::remove_dir(&dir);
+        let exited = HelperPort::new();
+        exited.report(40000);
+        exited.mark_failed();
+        assert_eq!(exited.reply(), HelperPortReply::Failed);
     }
 
-    // 启动前必须清掉上一轮的 helper.port：不存在是正常的；存在时删掉；删除
-    // 真的失败（这里用目录占住该路径：RemoveFile 对目录必失败）必须上抛，
-    // 不能让本次启动接受一个自己无法作废的旧端口。
+    // 启动前清理上一轮诊断文件：不存在正常；存在可删；删除失败（目录占位）
+    // 仍按原语义上抛，避免留下误导排障的陈旧端口。
     #[test]
     fn stale_helper_port_removal_propagates_only_real_failures() {
         let dir = std::env::temp_dir().join(format!(
