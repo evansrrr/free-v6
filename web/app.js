@@ -25,6 +25,11 @@ const state = {
   usbInfo: null,
   // FAB 忙碌指示：'starting'|'stopping' 期间 setRunning 不覆盖按钮文字
   transition: null,
+  // B1：窗口是否真正活跃（可见且未最小化）。Rust 侧 SetIsVisible 同步下发；
+  // 浏览器预览/宿主未响应时保持 true（旧行为）。
+  pageActive: true,
+  // 启动完成后的自动延迟测试延后到接入点页可见时再跑（不隐藏窗口打 28 个探测）
+  autoDelayPending: false,
   // Update
   updateInfo: null,
   updatePhase: null,
@@ -115,6 +120,19 @@ const {
   shouldSampleMemory,
   shouldRefreshOnViewChange,
 } = globalThis.FreeV6MemoryPoll;
+// 轮询门控（P0-2/B1）：纯决策在 lib/poll-gate.js，node:test 覆盖。
+// 取不到模块（脚本缺失/缓存撕裂）时退到旧行为：状态/流量照旧，接入点定时器
+// 不主动门控（仍受 running/helperOnline 门控）。
+const PollGate = globalThis.FreeV6PollGate || {
+  OFF_VIEW_TRAFFIC_MS: 5000,
+  shouldPollStatus: () => true,
+  shouldPollTraffic: () => true,
+  shouldPollProxies: ({ helperOnline, running, activeView }) =>
+    Boolean(helperOnline) && Boolean(running) && activeView === 'proxies',
+  trafficHistoryGap: () => false,
+};
+let pollStatusSingle = null;
+let lastTrafficPollAt = 0;
 const MAX_LOG = 100;
 const TRAFFIC_POINTS = 60;
 
@@ -260,6 +278,14 @@ function showView(view) {
   if (view === 'settings') preloadSettingsComponents();
   // 内存卡只在仪表盘显示：从其它视图切回来时立即补采一次，不等 3 s 周期。
   if (shouldRefreshOnViewChange(oldId, view)) refreshMemorySingle();
+  // 流量轮询按视图降频/立即补样：累计计数器差值保证切换期间不丢账。
+  if (view === 'dashboard') pollTraffic(true);
+  // 接入点数据只在接入点页需要：进入即拉一次（正常停止态函数自行返回），
+  // 并把启动后待跑的自动延迟测试补上（原流量不在隐藏/其它视图打 28 个探测）。
+  if (view === 'proxies') {
+    fetchProxies();
+    maybeRunPendingAutoDelay();
+  }
 
   // A rapid second switch must not leave a third view behind: collapse any
   // view that is neither the one we animate out nor the one we bring in.
@@ -468,7 +494,7 @@ async function startProxyFlow(auto = false) {
     reportHotspotResult(started?.hotspot, auto);
     reportNetworkNotice(started?.network);
     addLog(auto ? '自动启动免流成功' : '免流模式已启动');
-    autoDelayTestAfterStart();
+    scheduleAutoDelayAfterStart();
     return { ok: true };
   } finally {
     startFlowBusy = false;
@@ -954,6 +980,29 @@ async function handleTrayQuit() {
   quitDirectly();
 }
 window.handleTrayQuit = handleTrayQuit;
+
+// B1：Rust 在 SetIsVisible(false/true) 同步下发窗口活跃态（静默启动/最小化/
+// 托盘隐藏/恢复）。暂停只跳过"发请求的入口"：累计计数器语义保证恢复后一次
+// 补差仍精确入账（traffic.js elapsed 归一化）；暂停前先把流量统计落盘。
+// 连接器/启动决策未落定时由 PollGate.shouldPollStatus 保持状态轮询，防止
+// 静默启动 + 自动运行永远等不到首次 /status 成功。
+window.__freev6SetActive = function (active) {
+  const next = active !== false;
+  if (state.pageActive === next) return;
+  state.pageActive = next;
+  if (!next) {
+    flushTrafficStats(true);
+    return;
+  }
+  lastTrafficPollAt = 0;
+  if (pollStatusSingle) pollStatusSingle();
+  pollTraffic(true);
+  refreshMemorySingle();
+  if (state.activeView === 'proxies') {
+    fetchProxies();
+    maybeRunPendingAutoDelay();
+  }
+};
 
 /* ── First-run guide (欢迎引导) ─────────────────────────────── */
 
@@ -2134,8 +2183,9 @@ let trafficIdle = false;
 // stays a plain data object.
 let systemThemeQuery = null;
 
-async function pollTraffic() {
+async function pollTraffic(force = false) {
   if (document.hidden) return;
+  if (state.pageActive === false) return;
   if (!state.proxyRunning) {
     if (trafficIdle) return;
     trafficIdle = true;
@@ -2144,6 +2194,19 @@ async function pollTraffic() {
     return;
   }
   trafficIdle = false;
+
+  // P0-2：流量账本走累计计数器差值（不丢字节）；只在仪表盘 1 Hz，其它视图
+  // 降到 5 s。恢复/切回仪表盘时 force 立即补样。
+  const pollNow = Date.now();
+  if (!force && !PollGate.shouldPollTraffic({
+    pageActive: state.pageActive,
+    hidden: document.hidden,
+    running: state.proxyRunning,
+    activeView: state.activeView,
+    now: pollNow,
+    lastAt: lastTrafficPollAt,
+  })) return;
+  lastTrafficPollAt = pollNow;
 
   // A slow /connections response (many live connections) must not overlap the
   // next tick: two snapshots could be applied out of order and look like a
@@ -2157,11 +2220,12 @@ async function pollTraffic() {
     // mihomo controller connections API. The snapshot also carries the kernel's
     // cumulative counters (uploadTotal/downloadTotal). Use those, never the
     // per-connection sum: a connection disappears from the list when it closes,
-    // so summing live connections loses its last window (and, for connections
-    // shorter than the poll interval, every byte of it).
+    // so summing live connections loses its last window, and, for connections
+    // shorter than the poll interval, every byte of it.
     const resp = await fetch('http://127.0.0.1:9090/connections', {
       headers: controllerHeaders(),
       signal: abort.signal,
+      cache: 'no-store',
     });
     if (!resp.ok) return;
     const data = await resp.json();
@@ -2219,6 +2283,10 @@ function sampleTrafficTotals(upTotal, downTotal) {
 
   // `t` is wall-clock for display/ordering; the rate was normalized with the
   // meter's monotonic clock.
+  //
+  // 隐藏暂停/切页降频后的长间隔：累计差值照常精确入账，但那个平均速率点
+  // 不代表「最近 60 秒」里的某一秒——清空曲线，避免把几分钟均值画成一个点。
+  if (PollGate.trafficHistoryGap(sample.elapsedMs)) state.trafficHistory.length = 0;
   state.trafficHistory.push({ t: Date.now(), up: sample.upRate, down: sample.downRate });
   if (state.trafficHistory.length > TRAFFIC_POINTS) state.trafficHistory.shift();
   state.totalUpload += sample.deltaUp;
@@ -2251,6 +2319,7 @@ function resetTrafficDisplay(clearCounters) {
 // 只在仪表盘且窗口可见时采样（P0-4）；其它页面与隐藏期间不调 IPC，切回
 // 仪表盘/回到前台时由 showView、visibilitychange 立即补一次。
 async function refreshMemory() {
+  if (state.pageActive === false) return;
   if (!shouldSampleMemory(state.activeView, document.hidden)) return;
   let usage;
   try {
@@ -2260,6 +2329,7 @@ async function refreshMemory() {
   }
   // 请求期间切走或窗口隐藏：丢弃这次响应，切回时会重新采样，避免旧值
   // 在刚切回的仪表盘上闪一下。
+  if (state.pageActive === false) return;
   if (!shouldSampleMemory(state.activeView, document.hidden)) return;
   if (!usage) return;
   renderMemory(Number(usage.app) || 0, Number(usage.kernel) || 0);
@@ -2293,7 +2363,17 @@ function renderMemory(appBytes, kernelBytes) {
 }
 
 async function pollStatus() {
-  if (document.hidden) return;
+  // B1/P0-2：pageActive=false 时，只有会话尚未落定（helper 未连上、首次
+  // /status 决策未做、自动启动排队/在途）才继续轮询；否则暂停。
+  if (!PollGate.shouldPollStatus({
+    pageActive: state.pageActive,
+    hidden: document.hidden,
+    helperOnline: state.helperOnline,
+    startupHandled: autoRun.startupHandled,
+    autoArmed: autoRun.armed,
+    transition: state.transition,
+    startFlowBusy,
+  })) return;
   const genAtStart = settingsWriteGen;
   const opGenAtStart = proxyOpGen;
   try {
@@ -2669,14 +2749,30 @@ function clearProxyList() {
   state.proxyDelays = {};
   state.delaysReady = false;
   state.testingDelay = false;
+  state.autoDelayPending = false;
   resetFab(); // 测试 FAB 若正停在「测试中…」一并复位
   renderNodeGrid();
 }
 
 const PROXIES_TIMEOUT_MS = 3000;
+const DELAY_PROBE_TIMEOUT_MS = 6000;
+
+// 5 s 定时器只负责"开始拉取"的时机：非接入点页/暂停/停止状态直接不请求；
+// 进入接入点页由 showView 立即调用 fetchProxies 补一次。
+function pollProxiesTick() {
+  if (!PollGate.shouldPollProxies({
+    pageActive: state.pageActive,
+    hidden: document.hidden,
+    helperOnline: state.helperOnline,
+    running: state.proxyRunning,
+    activeView: state.activeView,
+  })) return;
+  fetchProxies();
+}
 
 async function fetchProxies() {
   if (document.hidden) return;
+  if (state.pageActive === false) return;
   // 只在免流运行中拉取：停止后 :9090 已死，僵尸实例/时序竞态不得回填列表
   if (!state.helperOnline || !state.proxyRunning) return;
   if (state.proxiesPolling) return;
@@ -2685,14 +2781,21 @@ async function fetchProxies() {
   // 请求会一直挂着，而单飞标志要等它落定才复位——节点列表就此定格到下次刷新。
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROXIES_TIMEOUT_MS);
+  const groupKey = activeProxyGroupKey();
   try {
-    const resp = await fetch('http://127.0.0.1:9090/proxies', {
+    // 只取当前分组：整包 /proxies 46 KB（28 节点详情 + history），单分组端点
+    // 实测 ~0.9 KB。mihomo 的单分组响应直接是 {now, all, ...}；旧核心若仍回
+    // 整包形状，退回 data.proxies[groupKey] 兼容。
+    const resp = await fetch(`http://127.0.0.1:9090/proxies/${encodeURIComponent(groupKey)}`, {
       headers: controllerHeaders(),
       signal: controller.signal,
+      cache: 'no-store',
     });
     if (!resp.ok) return;
     const data = await resp.json();
-    const info = data.proxies?.[activeProxyGroupKey()];
+    const info = data && (typeof data.now === 'string' || Array.isArray(data.all))
+      ? data
+      : data?.proxies?.[groupKey];
     if (!info) return;
     state.proxyGroup = {
       now: info.now || '',
@@ -2764,20 +2867,26 @@ function renderNodeGrid() {
   const canPatch = signature === nodeGridSignature
     && el.querySelectorAll('.node-card').length === nodes.length;
   if (canPatch) {
-    // Same names, same order: update only the latency cells. Rebuilding the
-    // whole grid every 5s (and once per delay result) created N² components.
+    // Same names, same order: update only the cells that actually changed.
+    // 5 s 轮询通常一个字节都没变；旧实现对每张卡无条件写 className /
+    // textContent / classList / aria-checked（28 节点 = 每拍 100+ DOM 写）。
     for (const card of el.querySelectorAll('.node-card')) {
       const name = card.dataset.name;
       const view = latencyView(name, { spinner: false });
       const latency = card.querySelector('.node-latency');
       if (latency) {
-        latency.className = `node-latency ${view.cls}`;
-        latency.textContent = view.html;
+        const cls = `node-latency ${view.cls}`;
+        if (latency.className !== cls) latency.className = cls;
+        if (latency.textContent !== view.html) latency.textContent = view.html;
       }
-      card.classList.toggle('testing', view.testing);
+      if (card.classList.contains('testing') !== view.testing) {
+        card.classList.toggle('testing', view.testing);
+      }
       const selected = name === group.now;
-      card.classList.toggle('selected', selected);
-      card.setAttribute('aria-checked', String(selected));
+      if (card.classList.contains('selected') !== selected) {
+        card.classList.toggle('selected', selected);
+        card.setAttribute('aria-checked', String(selected));
+      }
     }
     return;
   }
@@ -2872,13 +2981,22 @@ async function runDelayTest() {
     while (queue.length && state.testingDelay) {
       const name = queue.shift();
       let delay = 5000;
+      const controller = new AbortController();
+      const probeTimer = setTimeout(() => controller.abort(), DELAY_PROBE_TIMEOUT_MS);
       try {
-        const resp = await fetch(`http://127.0.0.1:9090/proxies/${encodeURIComponent(name)}/delay?timeout=5000&url=http://www.gstatic.com/generate_204`, { headers: controllerHeaders() });
+        const resp = await fetch(`http://127.0.0.1:9090/proxies/${encodeURIComponent(name)}/delay?timeout=5000&url=http://www.gstatic.com/generate_204`, {
+          headers: controllerHeaders(),
+          signal: controller.signal,
+          cache: 'no-store',
+        });
         if (resp.ok) {
           const data = await resp.json();
           delay = data.delay || 5000;
         }
-      } catch (_) { /* 保持 5000 */ }
+      } catch (_) { /* 超时/不可达：保持 5000，不能挂住 worker */ }
+      finally {
+        clearTimeout(probeTimer);
+      }
       // await 期间免流可能已停止 → 迟到结果整条丢弃，不写已清空的状态
       if (!state.testingDelay) return;
       state.proxyDelays[name] = delay;
@@ -2926,12 +3044,34 @@ function wireProxyEvents() {
 }
 
 /* Auto-run one delay test after 免流模式 starts */
+// 启动后自动测试只在接入点页可见时跑（原来停在仪表盘/设置页或静默启动隐藏时
+// 也会打 28 个 /delay 探测）。其它情况只记待办，进入接入点页补跑一次。
+function scheduleAutoDelayAfterStart() {
+  if (state.activeView === 'proxies' && state.pageActive !== false && !document.hidden) {
+    autoDelayTestAfterStart();
+    return;
+  }
+  state.autoDelayPending = true;
+}
+
+function maybeRunPendingAutoDelay() {
+  if (!state.autoDelayPending) return;
+  if (state.activeView !== 'proxies' || state.pageActive === false || document.hidden) return;
+  autoDelayTestAfterStart();
+}
+
 async function autoDelayTestAfterStart() {
+  state.autoDelayPending = false;
   addLog('启动完成，自动进行延迟测试');
   // mihomo may need a moment before the proxy list is exposed
   for (let i = 0; i < 10 && (!state.proxyGroup || !state.proxyGroup.all.length); i++) {
     await new Promise(r => setTimeout(r, 1000));
     if (!state.proxyRunning) return;
+    // 期间离开接入点页/窗口失活：停止等待，切回时再补跑，不隐身发探测
+    if (state.activeView !== 'proxies' || state.pageActive === false || document.hidden) {
+      state.autoDelayPending = true;
+      return;
+    }
     await fetchProxies();
   }
   if (state.testingDelay) return;
@@ -4135,6 +4275,13 @@ function preloadSettingsComponents() {
 }
 
 function init() {
+  // B1：宿主窗口真实活跃态（静默启动/初始隐藏时 WebView2 仍按可见渲染）。
+  // 浏览器预览/无宿主时命令不可用，保持默认 true。
+  tauriInvoke('window_is_active')
+    .then((active) => {
+      if (typeof active === 'boolean') state.pageActive = active;
+    })
+    .catch(() => { /* 宿主未就绪：保持默认 true */ });
   installErrorReporting();
   setupGlassSwitches(); // 先给玻璃开关挂 .selected 兼容，再让各 wiring 读写
   loadSavedTheme();
@@ -4172,10 +4319,10 @@ function init() {
 
   // pollStatus 本身做一次完整的状态同步（/status + /runtime）；外面再包一层
   // 单飞，保证同一时刻只有一份在飞。
-  const pollStatusSingle = createSingleFlight(pollStatus);
+  pollStatusSingle = createSingleFlight(pollStatus);
   setInterval(pollStatusSingle, 3000);
   setInterval(pollTraffic, 1000);
-  setInterval(fetchProxies, 5000);
+  setInterval(pollProxiesTick, 5000);
   refreshMemorySingle();
   setInterval(refreshMemorySingle, MEMORY_REFRESH_MS);
 
@@ -4196,12 +4343,16 @@ function init() {
   let lastVisibilityRefresh = 0;
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    // B1：宿主已判为不活跃（最小化/隐藏）时，WebView2 的可见性抖动不能把轮询
+    // 重新拉起来；恢复由 Rust 的 __freev6SetActive(true) 统一补刷。
+    if (state.pageActive === false) return;
     const now = Date.now();
     if (now - lastVisibilityRefresh < 500) return;
     lastVisibilityRefresh = now;
     pollStatusSingle();
-    pollTraffic();
+    pollTraffic(true);
     refreshMemorySingle();
+    if (state.activeView === 'proxies') fetchProxies();
   });
 
   if ('requestIdleCallback' in window) {

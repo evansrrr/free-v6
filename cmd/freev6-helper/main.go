@@ -1817,6 +1817,9 @@ func withCORS(next http.Handler) http.Handler {
 
 func writeJSON(writer http.ResponseWriter, status int, value any) {
 	writer.Header().Set("Content-Type", "application/json")
+	// Polled GETs (/status, /runtime, ...) must not enter WebView2's HTTP cache:
+	// loopback JSON changes every second and stale entries only add disk writes.
+	writer.Header().Set("Cache-Control", "no-store")
 	writer.WriteHeader(status)
 	_ = json.NewEncoder(writer).Encode(value)
 }
