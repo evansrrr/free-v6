@@ -19,10 +19,10 @@ const scriptPath = path.join(root, 'scripts', 'build-helper.cmd');
 const buildScript = fs.readFileSync(scriptPath, 'utf8');
 
 const REQUIRED = ['-trimpath', '-buildvcs=false', '-ldflags "-s -w"'];
-const COMMENT_LINE = /^\s*(rem\b|::|#)/i;
+const COMMENT_LINE = /^\s*@?(rem\b|::|#)/i;
 
-// Executable batch lines only: a `rem`/`::` comment containing the flags must
-// not be able to satisfy the build-flag assertions.
+// Executable batch lines only: a `rem`/`::` (also `@rem`/`@::`) comment
+// containing the flags must not be able to satisfy the build-flag assertions.
 function executableLines(script) {
   return script.split(/\r?\n/).filter((line) => !COMMENT_LINE.test(line));
 }
@@ -53,11 +53,17 @@ test('tauri.conf.json hooks delegate to the quote-free helper build script', () 
   // Paths live in OUT/STAGE variables, so validate them against the full script.
   assert.match(buildScript, /freev6-helper-x86_64-pc-windows-msvc\.exe/, 'scripts/build-helper.cmd must name the sidecar');
   assert.match(buildScript, /freev6-helper-x86_64-pc-windows-msvc\.build\.exe/, 'scripts/build-helper.cmd must stage a temp sidecar');
+  // A clean checkout has no gitignored binaries directory: create it before go build.
+  assert.ok(
+    buildScript.includes('if not exist "src-tauri\\binaries" mkdir "src-tauri\\binaries"'),
+    'scripts/build-helper.cmd must create src-tauri\\binaries on clean checkouts',
+  );
 });
 
 test('helper build-flag validation ignores comments', () => {
   const synthetic = [
-    'rem go build -trimpath -buildvcs=false -ldflags "-s -w" -o x ./cmd/freev6-helper',
+    '@rem go build -trimpath -buildvcs=false -ldflags "-s -w" -o x ./cmd/freev6-helper',
+    '@:: go build -trimpath -buildvcs=false -ldflags "-s -w" -o x ./cmd/freev6-helper',
     'go build -o x ./cmd/freev6-helper',
   ].join('\n');
   const lines = executableLines(synthetic).filter((line) => /\bgo build\b/.test(line));
