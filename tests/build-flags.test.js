@@ -27,6 +27,16 @@ function executableLines(script) {
   return script.split(/\r?\n/).filter((line) => !COMMENT_LINE.test(line));
 }
 
+// Executable YAML lines only: a commented-out CI step must not satisfy the
+// helper-build assertions.
+function ciGoBuildLines(workflow) {
+  return workflow
+    .split(/\r?\n/)
+    .map((line) => line.trimStart())
+    .filter((line) => line && !line.startsWith('#'))
+    .filter((line) => /\bgo build\b/.test(line) && /freev6-helper-x86_64-pc-windows-msvc\.exe/.test(line));
+}
+
 function assertGoBuildLine(command, label) {
   assert.match(command, /go build\b[^\n]*\.\/cmd\/freev6-helper/, `${label} must build ./cmd/freev6-helper`);
   for (const flag of REQUIRED) {
@@ -72,7 +82,17 @@ test('helper build-flag validation ignores comments', () => {
 });
 
 test('CI helper sidecar build uses the same flags as tauri.conf.json', () => {
-  const lines = ci.split(/\r?\n/).filter((line) => /\bgo build\b/.test(line) && /freev6-helper-x86_64-pc-windows-msvc\.exe/.test(line));
+  const lines = ciGoBuildLines(ci);
   assert.equal(lines.length, 1, 'expected exactly one helper sidecar build line in ci.yml');
   assertHelperBuild(lines[0], 'ci.yml helper sidecar build');
+});
+
+test('CI helper build scan ignores commented-out steps', () => {
+  const synthetic = [
+    '#      - run: go build -trimpath -buildvcs=false -ldflags "-s -w" -o src-tauri/binaries/freev6-helper-x86_64-pc-windows-msvc.exe ./cmd/freev6-helper',
+    '      - run: go build -o src-tauri/binaries/freev6-helper-x86_64-pc-windows-msvc.exe ./cmd/freev6-helper',
+  ].join('\n');
+  const lines = ciGoBuildLines(synthetic);
+  assert.equal(lines.length, 1);
+  assert.throws(() => assertHelperBuild(lines[0], 'synthetic ci.yml'));
 });
