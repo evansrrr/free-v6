@@ -2,6 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 const gate = require('../web/lib/poll-gate.js');
 
 const activeBase = {
@@ -63,4 +66,19 @@ test('trafficHistoryGap: detect hidden/throttled gaps but keep normal 1 s sample
   assert.equal(gate.trafficHistoryGap(120000), true);
   assert.equal(gate.trafficHistoryGap(NaN), false);
   assert.equal(gate.trafficHistoryGap(3000, 2500), true);
+});
+
+test('poll-gate classic script exposes the FreeV6PollGate global', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'web', 'lib', 'poll-gate.js'), 'utf8');
+  const sandbox = {};
+  vm.runInNewContext(source, sandbox);
+  const classic = sandbox.FreeV6PollGate;
+  assert.ok(classic, 'classic script must define globalThis.FreeV6PollGate');
+  assert.equal(classic.OFF_VIEW_TRAFFIC_MS, 5000);
+  assert.equal(classic.TRAFFIC_GAP_MS, 5000);
+  for (const name of ['shouldPollStatus', 'shouldPollTraffic', 'shouldPollProxies', 'trafficHistoryGap']) {
+    assert.equal(typeof classic[name], 'function', `FreeV6PollGate.${name} must be a function`);
+  }
+  assert.equal(classic.shouldPollStatus(activeBase), true);
+  assert.equal(classic.shouldPollTraffic({ pageActive: true, hidden: false, running: true, activeView: 'dashboard' }), true);
 });
