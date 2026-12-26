@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -9,66 +11,11 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"os/exec"
-	"strconv"
-	"strings"
+	"path/filepath"
 	"sync"
+
+	"github.com/yourname/freev6/internal/fsutil"
 )
-
-// Registry sources for the dynamic-color seed: the desktop wallpaper first,
-// the Windows accent color as fallback (both read live, nothing persisted).
-const (
-	appearanceAccentKey   = `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent`
-	appearanceAccentValue = "AccentColorMenu"
-	appearanceDeskKey     = `HKCU\Control Panel\Desktop`
-	appearanceWallValue   = "WallPaper"
-)
-
-func regQuery(key, value string) (string, error) {
-	output, err := exec.Command("reg", "query", key, "/v", value).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("reg query %s: %s", key, strings.TrimSpace(string(output)))
-	}
-	return string(output), nil
-}
-
-// regReadString extracts the data of a REG_SZ / REG_EXPAND_SZ value.
-func regReadString(key, value string) (string, error) {
-	output, err := regQuery(key, value)
-	if err != nil {
-		return "", err
-	}
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		for i, field := range fields {
-			if field == "REG_SZ" || field == "REG_EXPAND_SZ" {
-				return strings.Join(fields[i+1:], " "), nil
-			}
-		}
-	}
-	return "", fmt.Errorf("value %q not found under %s", value, key)
-}
-
-// regReadDWORD parses a REG_DWORD value such as "0xff596c8b".
-func regReadDWORD(key, value string) (uint32, error) {
-	output, err := regQuery(key, value)
-	if err != nil {
-		return 0, err
-	}
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		for i, field := range fields {
-			if field == "REG_DWORD" && i+1 < len(fields) {
-				parsed, parseErr := strconv.ParseUint(fields[i+1], 0, 32)
-				if parseErr != nil {
-					return 0, fmt.Errorf("parse %q: %w", fields[i+1], parseErr)
-				}
-				return uint32(parsed), nil
-			}
-		}
-	}
-	return 0, fmt.Errorf("value %q not found under %s", value, key)
-}
 
 // formatAccent renders a Windows accent DWORD (0xAABBGGRR, low byte = red).
 // Verified against AccentPalette on this machine: StartColorMenu 0xff475675
@@ -78,44 +25,179 @@ func formatAccent(raw uint32) string {
 }
 
 func accentColor() (string, error) {
-	raw, err := regReadDWORD(appearanceAccentKey, appearanceAccentValue)
+	raw, err := readAccentColor()
 	if err != nil {
 		return "", err
 	}
 	return formatAccent(raw), nil
 }
 
-// wallpaperColor caches dominantColor per (path, mtime, size) so the status UI
-// does not re-decode a 4K wallpaper on every palette re-derive.
-var wallpaperColorCache struct {
-	sync.Mutex
-	path  string
-	mod   int64
-	size  int64
-	color string
+// dominantColor 的"确定性拒绝"：图片能解码，但采样后没有可用的主色。结果只
+// 取决于图片内容，可以安全缓存（否则灰壁纸每次 /appearance 都会重解码 4K
+// 图）；打开/解码失败不缓存，可能只是暂时的文件占用。
+var (
+	errWallpaperTooSmall     = errors.New("wallpaper too small")
+	errWallpaperTooFewPixels = errors.New("wallpaper has too few usable pixels")
+	errWallpaperMostlyGray   = errors.New("wallpaper is mostly gray")
+	errWallpaperNoColor      = errors.New("wallpaper has no usable dominant color (cached)")
+)
+
+func isWallpaperRejection(err error) bool {
+	return errors.Is(err, errWallpaperTooSmall) ||
+		errors.Is(err, errWallpaperTooFewPixels) ||
+		errors.Is(err, errWallpaperMostlyGray)
 }
 
-func wallpaperColor(path string) (string, error) {
+// appearanceCacheFile is the on-disk memo for the wallpaper's dominant color,
+// stored under <root>/state so a helper restart does not decode a 4K wallpaper
+// again (the decode is the only expensive part of /appearance: ~386 ms cold).
+const appearanceCacheFile = "appearance-cache.json"
+
+// appearanceCacheVersion invalidates persisted colors if dominantColor's
+// algorithm changes: bump it whenever the sampled color could differ.
+const appearanceCacheVersion = 1
+
+// wallpaperColorEntry is the key + value persisted in appearance-cache.json.
+// The key is exactly what the in-memory cache used: wallpaper path and its
+// (mtime, size) stamp. Any change misses and triggers a fresh decode, whose
+// result overwrites the entry. Rejected marks a wallpaper that decoded fine but
+// had no usable dominant color (mostly gray): /appearance then falls back to
+// the accent color without decoding the same image again.
+type wallpaperColorEntry struct {
+	Version  int    `json:"version"`
+	Path     string `json:"path"`
+	Mtime    int64  `json:"mtime"`
+	Size     int64  `json:"size"`
+	Color    string `json:"color"`
+	Rejected bool   `json:"rejected,omitempty"`
+}
+
+func wallpaperCachePath(stateDir string) string {
+	return filepath.Join(stateDir, appearanceCacheFile)
+}
+
+// validCachedColor only accepts the #rrggbb shape dominantColor produces;
+// anything else (hand-edited/corrupted cache) is treated as a miss.
+func validCachedColor(color string) bool {
+	if len(color) != 7 || color[0] != '#' {
+		return false
+	}
+	for i := 1; i < len(color); i++ {
+		c := color[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// loadWallpaperCache returns the stored entry only when it is for this cache
+// version and matches path + (mtime, size) exactly. A valid entry is either a
+// color or a cached "no usable color" rejection. Missing, stale or corrupt
+// files are plain misses.
+func loadWallpaperCache(stateDir, path string, mtime, size int64) (wallpaperColorEntry, bool) {
+	var entry wallpaperColorEntry
+	data, err := os.ReadFile(wallpaperCachePath(stateDir))
+	if err != nil {
+		return entry, false
+	}
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return wallpaperColorEntry{}, false
+	}
+	if entry.Version != appearanceCacheVersion || entry.Path != path ||
+		entry.Mtime != mtime || entry.Size != size {
+		return wallpaperColorEntry{}, false
+	}
+	if entry.Rejected {
+		if entry.Color != "" {
+			return wallpaperColorEntry{}, false
+		}
+		return entry, true
+	}
+	if !validCachedColor(entry.Color) {
+		return wallpaperColorEntry{}, false
+	}
+	return entry, true
+}
+
+// saveWallpaperCache persists the color memo. Best effort: a failed cache write
+// must never fail /appearance; it only costs one extra decode next launch.
+func saveWallpaperCache(stateDir string, entry wallpaperColorEntry) {
+	entry.Version = appearanceCacheVersion
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	_ = fsutil.WriteFileAtomic(wallpaperCachePath(stateDir), append(data, '\n'), 0o600)
+}
+
+// wallpaperColor caches dominantColor per (path, mtime, size) so the status UI
+// does not re-decode a 4K wallpaper on every palette re-derive. With a
+// non-empty stateDir the memo is also persisted to state/appearance-cache.json:
+// the first /appearance call after a helper restart only stats the wallpaper,
+// reads the JSON and queries the registry instead of decoding the image.
+var wallpaperColorCache struct {
+	sync.Mutex
+	path     string
+	mod      int64
+	size     int64
+	color    string
+	rejected bool
+}
+
+func wallpaperColor(path, stateDir string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
+	mtime, size := info.ModTime().UnixNano(), info.Size()
 	wallpaperColorCache.Lock()
 	defer wallpaperColorCache.Unlock()
 	if wallpaperColorCache.path == path &&
-		wallpaperColorCache.mod == info.ModTime().UnixNano() &&
-		wallpaperColorCache.size == info.Size() &&
-		wallpaperColorCache.color != "" {
+		wallpaperColorCache.mod == mtime &&
+		wallpaperColorCache.size == size &&
+		(wallpaperColorCache.color != "" || wallpaperColorCache.rejected) {
+		if wallpaperColorCache.rejected {
+			return "", errWallpaperNoColor
+		}
 		return wallpaperColorCache.color, nil
+	}
+	if stateDir != "" {
+		if entry, ok := loadWallpaperCache(stateDir, path, mtime, size); ok {
+			wallpaperColorCache.path = path
+			wallpaperColorCache.mod = mtime
+			wallpaperColorCache.size = size
+			wallpaperColorCache.color = entry.Color
+			wallpaperColorCache.rejected = entry.Rejected
+			if entry.Rejected {
+				return "", errWallpaperNoColor
+			}
+			return entry.Color, nil
+		}
 	}
 	color, err := dominantColor(path)
 	if err != nil {
+		if isWallpaperRejection(err) {
+			// 记住"这张图没有可用主色"：灰壁纸的 accent 回退无需每次重解码。
+			wallpaperColorCache.path = path
+			wallpaperColorCache.mod = mtime
+			wallpaperColorCache.size = size
+			wallpaperColorCache.color = ""
+			wallpaperColorCache.rejected = true
+			if stateDir != "" {
+				saveWallpaperCache(stateDir, wallpaperColorEntry{Path: path, Mtime: mtime, Size: size, Rejected: true})
+			}
+		}
 		return "", err
 	}
 	wallpaperColorCache.path = path
-	wallpaperColorCache.mod = info.ModTime().UnixNano()
-	wallpaperColorCache.size = info.Size()
+	wallpaperColorCache.mod = mtime
+	wallpaperColorCache.size = size
 	wallpaperColorCache.color = color
+	wallpaperColorCache.rejected = false
+	if stateDir != "" {
+		saveWallpaperCache(stateDir, wallpaperColorEntry{Path: path, Mtime: mtime, Size: size, Color: color})
+	}
 	return color, nil
 }
 
@@ -137,7 +219,7 @@ func dominantColor(path string) (string, error) {
 	bounds := img.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
 	if width < 4 || height < 4 {
-		return "", fmt.Errorf("wallpaper too small: %dx%d", width, height)
+		return "", fmt.Errorf("%w: %dx%d", errWallpaperTooSmall, width, height)
 	}
 	// ~200x200 samples max keeps 4K wallpapers cheap
 	step := int(math.Sqrt(float64(width*height) / 40000.0))
@@ -170,10 +252,10 @@ func dominantColor(path string) (string, error) {
 		}
 	}
 	if kept < 16 {
-		return "", fmt.Errorf("wallpaper has too few usable pixels")
+		return "", fmt.Errorf("%w: only %d usable samples", errWallpaperTooFewPixels, kept)
 	}
 	if avgS := sumS / float64(kept); avgS < 0.05 || sumSatWeight == 0 {
-		return "", fmt.Errorf("wallpaper is mostly gray (avg saturation %.3f)", avgS)
+		return "", fmt.Errorf("%w (avg saturation %.3f)", errWallpaperMostlyGray, avgS)
 	}
 	hue := math.Atan2(sumSin, sumCos) * 180 / math.Pi
 	if hue < 0 {
@@ -261,8 +343,8 @@ func (h *helper) appearance(writer http.ResponseWriter, request *http.Request) {
 	}
 	accent, accentErr := accentColor()
 	color, source := "", ""
-	if path, pathErr := regReadString(appearanceDeskKey, appearanceWallValue); pathErr == nil && path != "" {
-		if wallColor, wallErr := wallpaperColor(path); wallErr == nil {
+	if path, pathErr := readWallpaperPath(); pathErr == nil && path != "" {
+		if wallColor, wallErr := wallpaperColor(path, filepath.Join(h.root, "state")); wallErr == nil {
 			color, source = wallColor, "wallpaper"
 		}
 	}

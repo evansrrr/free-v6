@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yourname/freev6/internal/fsutil"
 )
 
 var ErrAlreadyRunning = errors.New("mihomo is already running")
@@ -90,7 +92,9 @@ func Start(binaryPath, configPath, homeDir, pidPath, logPath string) (int, error
 		// 挂进进程级 Job 要在写 pid 之前：pid 一旦可见，别的入口就可能来停它，
 		// 那时它应该已经在同一个 Job 里了（helper 自加入成功时这步是幂等的）。
 		assignCoreToJob(cmd.Process.Pid)
-		if err := os.WriteFile(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
+		// 原子写 pid：/status 轮询不持启动锁，非原子写可能让 Status 读到空/半截
+		// 文件并把刚启动内核的 pid 文件当无效文件删掉。
+		if err := fsutil.WriteFileAtomic(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
 			_ = cmd.Process.Kill()
 			return fmt.Errorf("write mihomo pid: %w", err)
 		}

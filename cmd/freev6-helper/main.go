@@ -60,9 +60,110 @@ const (
 	tunCleanupTimeout = 3 * time.Second
 )
 
+var (
+	// settingsPutWaitBudget 是交互式设置保存排在另一笔非重放事务后面时
+	// 最多等待的时间，必须明显小于前端 /settings 的 10s 默认截止
+	// （web/lib/api-timeouts.js DEFAULT_TIMEOUT_MS），让 busy 响应先于客户端
+	// 超时到达；超时后请求不会再在后台继续落盘或动任务计划。
+	settingsPutWaitBudget = 8 * time.Second
+	// settingsPutPollInterval 是等待 settingsPutMu 时的重试间隔。设置保存
+	// 是低频操作，毫秒级轮询换来请求取消/重放状态的及时响应。
+	settingsPutPollInterval = 5 * time.Millisecond
+	// settingsPutWaitHook, when non-nil, runs once when a settings transaction
+	// reaches the settingsPutMu wait boundary: the startup replay just before
+	// Lock, and an interactive save after its immediate checks have passed and
+	// it is about to enter the bounded poll loop. Tests use it to synchronize
+	// with that boundary deterministically; production leaves it nil.
+	settingsPutWaitHook func()
+
+	errSettingsReplayBusy    = errors.New("正在应用开机自启设置，请稍后重试")
+	errSettingsSaveBusy      = errors.New("其他设置正在保存，请稍后重试")
+	errSettingsRequestCancel = errors.New("请求已取消，设置未保存")
+)
+
+// acquireSettingsPutLock 为一次交互式设置写入（PUT /settings、reset）取得
+// settingsPutMu，返回释放函数。三种失败都不产生任何副作用：
+//   - 请求在拿到锁时或等待期间已取消（客户端断开/超时）→ 请求取消错误；
+//   - 启动自启重放正在排队或持锁 → 立即返回重放 busy，不让 schtasks/reg
+//     的预算把保存拖过前端截止时间；
+//   - 排在另一笔普通保存后超过 settingsPutWaitBudget → 返回保存 busy。
+//
+// 取得锁之后、返回之前再查一次 ctx：即使取消恰好与 TryLock 成功同时发生，
+// 也不会开始自启副作用或写入设置。
+func (h *helper) acquireSettingsPutLock(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if h.settingsPutMu.TryLock() {
+		if ctx.Err() != nil {
+			h.settingsPutMu.Unlock()
+			return nil, errSettingsRequestCancel
+		}
+		return h.settingsPutMu.Unlock, nil
+	}
+	if ctx.Err() != nil {
+		return nil, errSettingsRequestCancel
+	}
+	if h.settingsReplayActive.Load() {
+		return nil, errSettingsReplayBusy
+	}
+	deadline := time.NewTimer(settingsPutWaitBudget)
+	defer deadline.Stop()
+	ticker := time.NewTicker(settingsPutPollInterval)
+	defer ticker.Stop()
+	if settingsPutWaitHook != nil {
+		settingsPutWaitHook()
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, errSettingsRequestCancel
+		case <-deadline.C:
+			return nil, errSettingsSaveBusy
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return nil, errSettingsRequestCancel
+			}
+			if h.settingsReplayActive.Load() {
+				return nil, errSettingsReplayBusy
+			}
+			if h.settingsPutMu.TryLock() {
+				if ctx.Err() != nil {
+					h.settingsPutMu.Unlock()
+					return nil, errSettingsRequestCancel
+				}
+				return h.settingsPutMu.Unlock, nil
+			}
+		}
+	}
+}
+
+// writeSettingsPutLockError 把加锁失败转成明确的中文错误响应：busy 用 503
+// 加机器可读 code，前端据此提示稍后重试；取消的请求同样不继续执行。
+func writeSettingsPutLockError(writer http.ResponseWriter, err error) {
+	code := "settings-lock-failed"
+	switch {
+	case errors.Is(err, errSettingsReplayBusy):
+		code = "autostart-busy"
+	case errors.Is(err, errSettingsSaveBusy):
+		code = "settings-busy"
+	case errors.Is(err, errSettingsRequestCancel):
+		code = "request-canceled"
+	}
+	if code == "autostart-busy" || code == "settings-busy" {
+		writer.Header().Set("Retry-After", "1")
+	}
+	writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": err.Error(), "code": code})
+}
+
 type helper struct {
 	root string
 	mu   sync.Mutex
+	// apiPort 是本次进程真正绑定成功的 API 端口（由 Serve 前的监听器写入）。
+	// 预留端口绑定失败回退到系统分配端口后，它与 FREEV6_API_PORT 不同；USB
+	// 共享的 adb reverse 目标必须用它，否则手机连的是没人在听的预留端口。
+	// 只在启动时、开始服务前写一次，之后只读，无需加锁。
+	apiPort int
 	// server 是本地 API 服务器，shutdown 端点用它做有界 Shutdown（不能从
 	// handler 里同步调用，所以 handler 只负责调度，见 exitAfterShutdown）。
 	server *http.Server
@@ -84,11 +185,28 @@ type helper struct {
 	// 阶段 2 副作用（schtasks/reg，最长 15s）、阶段 3 写入，必须属于同一个
 	// 事务。副作用移出 settingsMu 是为了不卡住导入与启动，但没有这把锁时
 	// 两个 PUT /settings（或一个 reset）会在中间插进来：阶段 1 的判断会对
-	// 不上文件，阶段 3 也会覆盖对方的写入。
+	// 不上文件，阶段 3 也会覆盖对方的写入。reset 的整段（含撤销自启）与
+	// 启动时的后台自启重放也持这把锁，所有任务计划写入互斥。
+	//
+	// 交互式写入（PUT /settings、reset）不直接用 Lock 无限等：统一走
+	// acquireSettingsPutLock，有界等待并响应请求取消；自启重放占锁期间
+	// 立即返回明确的 busy（见 settingsReplayActive），避免前端 10s 截止后
+	// 报超时、后端却仍在之后动任务计划并落盘。
 	settingsPutMu sync.Mutex
+	// settingsReplayActive 标记启动自启重放正在排队/持有 settingsPutMu。
+	// 重放在锁内读设置、跑 schtasks/reg，耗时上限高于前端 /settings 的
+	// 10s 截止；交互式保存看到它就直接回 503 autostart-busy，不排在后面
+	// 等到超时。只在重放持有锁前后置位/清除（清除发生在 Unlock 之前）。
+	settingsReplayActive atomic.Bool
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
+	// replayMu/replayWG/replayClosed 跟踪启动自启重放 goroutine：退出路径
+	// 先关闭调度闸门再有界等待在途重放，避免 applyAutoStart 在
+	// 「建任务」与「写 Run 标记」之间被 os.Exit 截断。
+	replayMu     sync.Mutex
+	replayWG     sync.WaitGroup
+	replayClosed bool
 	// usbMu protects usbState (the latest USB sharing tunnel outcome shown by
 	// /status) and serializes the persisted USB reverse-mapping ownership file.
 	usbMu    sync.Mutex
@@ -168,6 +286,19 @@ func main() {
 		return
 	}
 	root := executableRoot()
+	// Pre-listen stages are timed individually so helper.log answers "why did
+	// the API take long to come up": job/geodata/rulesets/autostart. Prune and
+	// cleanup are optional disk hygiene and run after the listener is bound
+	// (see runStartupMaintenance) so a slow first touch (Defender/cold disk)
+	// cannot delay /status readiness any more.
+	startupStarted := time.Now()
+	stageMark := startupStarted
+	var startupStages [5]time.Duration
+	lap := func(slot int) {
+		now := time.Now()
+		startupStages[slot] = now.Sub(stageMark)
+		stageMark = now
+	}
 	// 进程树诊断进 helper.log（与 RouteCleanupLog 同一套约定）。
 	mihomo.ProcessLog = os.Stderr
 	// Job 必须在任何子进程之前创建：helper 自加入后，之后派生的核心、
@@ -175,36 +306,41 @@ func main() {
 	if err := mihomo.InitProcessJob(); err != nil {
 		fmt.Fprintf(os.Stderr, "helper: process job unavailable: %v\n", err)
 	}
+	lap(0) // job
 	h := &helper{root: root}
 	// 旧版本预置的地理数据（geosite/geoip/mmdb，合计约 27MB）已经没有引用，
 	// 静默清掉；删不掉的（被占用）下次启动再试。
 	if removed := mihomo.RemoveLegacyGeodata(root); len(removed) > 0 {
 		fmt.Fprintf(os.Stderr, "helper: removed legacy geodata: %v\n", removed)
 	}
+	lap(1) // geodata
 	// 规则集缓存：列表换过之后旧文件不会自己消失，且"序号复用"会让它被
 	// 误当成新列表加载。现在 provider 用语义名做文件名，不认识的都清掉。
 	if removed := mihomo.RemoveStaleRuleSetFiles(root); len(removed) > 0 {
 		fmt.Fprintf(os.Stderr, "helper: removed stale rule sets: %v\n", removed)
 	}
-	// 上一轮已经实测跑通过的内核不需要再留回滚位：磁盘收敛到一份 38MB。
-	// 这里只是提前回收——即使不做，下一次启动免流成功时也会收敛。
-	if store := mihomo.NewCoreStore(root); store.Verified() {
-		if removed := store.Prune(); len(removed) > 0 {
-			fmt.Fprintf(os.Stderr, "helper: pruned stale cores: %v\n", removed)
-		}
-	}
+	lap(2) // rulesets
 	// Re-apply the autostart pieces while the switch is on: refresh the task's
 	// exe path after updates move the install directory and rewrite the Task
 	// Manager marker entry (migrating old builds' direct-exe form). Task
 	// Manager's own enable/disable state is left untouched.
+	//
+	// 重放（schtasks + reg）不再挡在 listen 前面：这里只读一次设置决定要不要
+	// 排队，真正的 applyAutoStart 在监听建立后的 goroutine 里执行
+	// （reapplyAutoStartOnStartup）。autoStart 开启时每次启动都要跑子进程，
+	// 域控机/安全软件拦截下能拖出 3–6 s 的启动 lag。
+	autoStartPending := false
 	if current, err := h.loadSettings(); err == nil && current.AutoStart {
-		if syncErr := applyAutoStart(root); syncErr != nil {
-			fmt.Fprintf(os.Stderr, "autostart re-apply failed: %v\n", syncErr)
-		}
+		autoStartPending = true
 	}
-	// R3-8：清掉上次中断的内核更新残骸（.incoming-*、*.tmp、%TEMP% 包），
-	// 每次 38MB 的残骸不该等到下次成功更新才被动回收。
-	cleanupStartupArtifacts(root)
+	lap(3) // autostart（仅设置检查；重放已后台化）
+	// One line with the pre-listen stage breakdown; the shell timestamps it in
+	// helper.log like every other helper stderr line. prune+cleanup run after
+	// listen and are reported separately (startup background ...).
+	fmt.Fprintf(os.Stderr, "helper: startup stages job=%v geodata=%v rulesets=%v autostart=%v total=%v (prune+cleanup deferred)\n",
+		startupStages[0].Round(time.Millisecond), startupStages[1].Round(time.Millisecond),
+		startupStages[2].Round(time.Millisecond), startupStages[3].Round(time.Millisecond),
+		time.Since(startupStarted).Round(time.Millisecond))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/status", h.status)
 	mux.HandleFunc("/api/v1/runtime", h.runtime)
@@ -251,21 +387,83 @@ func main() {
 	// otherwise keeps our address busy forever — every relaunch died on the
 	// bind error. The shell now hands out a free port per launch, so this is
 	// the second line of defence rather than the only one.
+	//
+	// 预留端口在「shell 选中 → helper 绑定」之间仍可能被系统排除段/其它进程
+	// 抢走（现场 1/41 次 WSAEACCES）。此时不再退出整个 App：退回系统新分配的
+	// 回环端口；实际端口由随后的 stderr `starting ... api=` 行自报给壳（可信
+	// 握手），state/helper.port 只作诊断提示。
 	h.server = server
 	// 桌面壳被强杀/崩溃时，helper 自己把会话停干净再退出（旧壳不传这个 env，
 	// 监视不启用，行为与之前一致）。
 	watchParent(h.shutdownFromParent)
-	listener, err := listenOrTakeOver(addr)
+	requestedAddr := addr
+	listener, fallbackUsed, err := listenWithFallback(requestedAddr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "helper: %v\n", err)
 		os.Exit(1)
 	}
+	addr = listener.Addr().String()
+	server.Addr = addr
+	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
+		h.apiPort = tcpAddr.Port
+	}
+	if fallbackUsed {
+		fmt.Fprintf(os.Stderr, "helper: listen fallback to %s (requested %s unavailable)\n", addr, requestedAddr)
+	}
+	// state/helper.port 只是可选诊断提示，失败仅记日志继续：真正的端口由
+	// 下面紧接着打印的 `helper: starting ... api=` 行经 stderr 事件流自报给壳
+	// （可信握手）。诊断文件写失败（只读/被目录占位/ACL）绝不能把已经绑定
+	// 成功、壳也能连上的 helper 拖死。
+	publishHelperPort(filepath.Join(root, "state"), listener)
 	// 会话起点：shell 会把这行带上时间戳写进 helper.log，排障时每个会话有
 	// 可辨认的起点（root/端口/与 shell 的对应关系都在这一行里）。
 	fmt.Fprintf(os.Stderr, "helper: starting root=%s api=%s pid=%d\n", root, addr, os.Getpid())
+	// Optional disk hygiene after the API is reachable: stale core rollback
+	// copies (38MB each) and interrupted download leftovers. Runs in its own
+	// goroutine so the listener is not delayed by a slow filesystem/AV scan.
+	go h.runStartupMaintenance()
+	if autoStartPending {
+		h.startAutoStartReapply()
+	}
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		panic(err)
 	}
+}
+
+// runStartupMaintenance performs the optional post-listen cleanup:
+//   - prune stale core rollback copies once the active core has been verified
+//     (the R3-8 cleanup for interrupted update leftovers runs alongside);
+//   - [R3-8] remove stale .incoming-*/tmp geodata/core download artifacts.
+//
+// Both are idempotent and best-effort: failures only cost disk space. Timing is
+// logged separately so helper.log can prove startup readiness no longer waits
+// for them.
+func (h *helper) runStartupMaintenance() {
+	started := time.Now()
+	cleanupStart := time.Now()
+	cleanupStartupArtifacts(h.root)
+	cleanupDur := time.Since(cleanupStart)
+	// Prune only when no start/stop is in flight: the previous-core rollback
+	// slot must not disappear under a start that is about to retry it. A busy
+	// moment simply skips this round (idempotent; next start/startup retries).
+	pruneLabel := "skipped"
+	func() {
+		if !h.mu.TryLock() {
+			return
+		}
+		defer h.mu.Unlock()
+		pruneStart := time.Now()
+		defer func() { pruneLabel = time.Since(pruneStart).Round(time.Millisecond).String() }()
+		// 上一轮已经实测跑通过的内核不需要再留回滚位：磁盘收敛到一份 38MB。
+		// 这里只是提前回收——即使不做，下一次启动免流成功时也会收敛。
+		if store := mihomo.NewCoreStore(h.root); store.Verified() {
+			if removed := store.Prune(); len(removed) > 0 {
+				fmt.Fprintf(os.Stderr, "helper: pruned stale cores: %v\n", removed)
+			}
+		}
+	}()
+	fmt.Fprintf(os.Stderr, "helper: startup background cleanup=%v prune=%v total=%v\n",
+		cleanupDur.Round(time.Millisecond), pruneLabel, time.Since(started).Round(time.Millisecond))
 }
 
 func (h *helper) status(writer http.ResponseWriter, request *http.Request) {
@@ -539,6 +737,18 @@ func (h *helper) resetSettings(writer http.ResponseWriter, request *http.Request
 	if !requireMethod(writer, request, http.MethodPost) {
 		return
 	}
+	// 整段持有 settingsPutMu：撤销自启（schtasks）与清空写入必须和 PUT
+	// /settings、启动后台自启重放串行，否则重放与 reset 会同时改任务计划，
+	// 或 reset 删完任务后又被一次并发保存把开关写回 true。
+	// 锁序 settingsPutMu → configMu → settingsMu。
+	// 不自启重放占锁时立即回 503 autostart-busy；排在普通保存后最多等
+	// settingsPutWaitBudget，取消或超时都不撤销任务计划、不写设置。
+	release, lockErr := h.acquireSettingsPutLock(request.Context())
+	if lockErr != nil {
+		writeSettingsPutLockError(writer, lockErr)
+		return
+	}
+	defer release()
 	// 开机自启开着时撤销任务调度：先做有副作用的操作，失败则 500，
 	// 否则文件写了但自启任务还挂着。
 	if current, err := h.loadSettings(); err == nil && current.AutoStart {
@@ -555,10 +765,8 @@ func (h *helper) resetSettings(writer http.ResponseWriter, request *http.Request
 	// 而 reset 恰恰是那条错误信息让用户点的按钮（"请在设置中重置"）。走 RMW
 	// 会让损坏文件永远修不好，恢复入口变成闭环。先写设置还让"删文件失败"变成
 	// 无害状态：开关已经关了，残留文件不再被任何人引用。
-	// 与 PUT /settings 互斥：两者都整份写 settings，交错会让 reset 被一次
-	// 保存覆盖（或反过来）。锁序 settingsPutMu → configMu → settingsMu。
-	h.settingsPutMu.Lock()
-	defer h.settingsPutMu.Unlock()
+	// 与 PUT /settings 互斥（互斥锁已在函数开头取得）：两者都整份写
+	// settings，交错会让 reset 被一次保存覆盖（或反过来）。
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
 	defaults := defaultSettings()
@@ -644,8 +852,14 @@ func (h *helper) settings(writer http.ResponseWriter, request *http.Request) {
 		// 整个请求串行化：阶段 1 的判断、阶段 2 的副作用、阶段 3 的写入必须
 		// 属于同一个事务。只把副作用移出 settingsMu 是不够的——两个 PUT
 		// （或一个 reset）会在中间插进来，阶段 3 就把对方的写入覆盖掉了。
-		h.settingsPutMu.Lock()
-		defer h.settingsPutMu.Unlock()
+		// 取得锁即确认请求仍有效；等待重放/别的保存超时或取消时在这里
+		// 直接返回，阶段 1–3 都不执行。
+		release, lockErr := h.acquireSettingsPutLock(request.Context())
+		if lockErr != nil {
+			writeSettingsPutLockError(writer, lockErr)
+			return
+		}
+		defer release()
 
 		// 阶段 1（只判断，不落盘）：拿存储里的 autoStart 与本次请求比，决定
 		// 要不要动计划任务。probe 是副本，真正的合并留到阶段 3 按当时最新
@@ -1197,11 +1411,26 @@ func (h *helper) startTunnel(request *http.Request, rendered *renderedStart) (mi
 			_ = mihomo.Stop(rendered.pidPath)
 			return http.StatusBadGateway, errors.New("core exited before becoming ready")
 		}
+		// 就绪判定不能只看控制器、也不能只看适配器存在：2026-12-21 真机出现过
+		// 控制器/进程都在、但 Wintun bind 被系统拒绝（WSAEACCES）导致
+		// FreeV6TUN 根本没建，/proxy/start 却回 running=true 的静默无隧道故障。
+		// 启动网卡残留也可能让"适配器存在"误报；这里确认的是 TUN 适配器 +
+		// auto-route 半段默认路由真正生效。缺失即停核报错（自动运行会按 api
+		// 瞬态重试），绝不对外宣称已运行。
+		if !waitForTunReady(ctx, network.TunDeviceName, tunReadyBudget, tunReadyPoll) {
+			_ = mihomo.Stop(rendered.pidPath)
+			return http.StatusBadGateway, errTunNotReady
+		}
 		return http.StatusOK, nil
 	}
 
 	statusCode, startErr := startCore(core.Path)
 	if startErr != nil {
+		// TUN 未就绪是主机侧端口/驱动瞬态，不是内核版本问题：不标坏、不回滚，
+		// 直接返回错误让用户/自动运行稍后重试。
+		if errors.Is(startErr, errTunNotReady) {
+			return core, &startStageError{status: statusCode, message: startErr.Error()}
+		}
 		// 自动回滚：新内核起不来时退回上一版再试一次，并把它记进 bad 列表，
 		// 后续自动更新不再推这个版本，UI 也能解释"被抑制的更新"。
 		if rolled, rollErr := store.Rollback(); rollErr == nil && rolled.Path != core.Path {
@@ -1636,6 +1865,9 @@ func withCORS(next http.Handler) http.Handler {
 
 func writeJSON(writer http.ResponseWriter, status int, value any) {
 	writer.Header().Set("Content-Type", "application/json")
+	// Polled GETs (/status, /runtime, ...) must not enter WebView2's HTTP cache:
+	// loopback JSON changes every second and stale entries only add disk writes.
+	writer.Header().Set("Cache-Control", "no-store")
 	writer.WriteHeader(status)
 	_ = json.NewEncoder(writer).Encode(value)
 }

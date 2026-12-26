@@ -106,7 +106,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Build helper sidecar
-        run: go build -o src-tauri/binaries/freev6-helper-x86_64-pc-windows-msvc.exe ./cmd/freev6-helper
+        run: go build -trimpath -buildvcs=false -ldflags "-s -w" -o src-tauri/binaries/freev6-helper-x86_64-pc-windows-msvc.exe ./cmd/freev6-helper
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri

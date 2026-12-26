@@ -35,6 +35,10 @@ var (
 	parentWatchLockBudget = 420 * time.Second
 	// parentWatchBudget 是拿到锁之后的收尾预算（热点还原最长 120s）。
 	parentWatchBudget = 150 * time.Second
+	// shutdownReplayBudget 是退出前等待启动自启重放完成的上限：正常重放
+	// （路径未变）会直接跳过，只有升级搬目录/首次开启才会真的跑 schtasks+reg；
+	// 2s 足以覆盖正常完成，又不会把壳侧的退出确认窗口拖超时。
+	shutdownReplayBudget = 2 * time.Second
 )
 
 // exitProcess 是退出钩子：测试替换成记录器，避免把测试进程杀掉。
@@ -106,9 +110,21 @@ func (h *helper) lockWithin(budget time.Duration) bool {
 	return true
 }
 
+// formatStopStages 把各阶段耗时排成一行可解析的键值对，回答"停止慢在哪"：
+// restore（读快照 + 还原热点/ICS）、lock（等跨进程会话锁）、tun（关 TUN +
+// 适配器等消失）、core（停核 + 等退出）、cleanup（清路由 + 删快照）。
+func formatStopStages(result lifecycle.Result) string {
+	ms := func(d time.Duration) string { return d.Round(time.Millisecond).String() }
+	return fmt.Sprintf("helper: stop: stages restore=%s lock=%s tun=%s core=%s cleanup=%s total=%s",
+		ms(result.RestoreStage), ms(result.LockWait), ms(result.TunStage),
+		ms(result.CoreWait), ms(result.CleanupStage), ms(result.Elapsed))
+}
+
 // logStopResult 把阶段耗时写进 helper.log：teardown（关 TUN + 适配器消失）与
-// exit（进程退出）分开记，才看得出时间花在哪一步。
+// exit（进程退出）分开记，才看得出时间花在哪一步。原有汇总行保持原样（现场
+// 日志与排障习惯依赖它的措辞），另起一行写完整阶段分解。
 func (h *helper) logStopResult(result lifecycle.Result) {
+	fmt.Fprintln(os.Stderr, formatStopStages(result))
 	if result.TunAttempted {
 		fmt.Fprintf(os.Stderr, "helper: stop: tun teardown %v (adapter gone=%v, patch err=%v), exit %v (exited=%v), cleared %d route(s), total %v\n",
 			result.TunStage.Round(time.Millisecond), result.AdapterGone, result.TunErr,
@@ -172,6 +188,9 @@ func (h *helper) shutdown(writer http.ResponseWriter, request *http.Request) {
 // scheduleExit 在响应写出之后关闭监听并退出进程。
 func (h *helper) scheduleExit() {
 	go func() {
+		// 退出前先让在途的启动自启重放收尾，避免 schtasks 建任务与写 Run 标记
+		// 之间被进程退出截断；没有重放时立即返回。
+		h.waitAutoStartReplay(shutdownReplayBudget)
 		// 让响应先刷出去；Shutdown 会等连接空闲（包括本请求），最后才真正退出。
 		time.Sleep(50 * time.Millisecond)
 		if h.server != nil {
@@ -195,6 +214,7 @@ func (h *helper) shutdownFromParent() {
 	if !h.lockWithin(parentWatchLockBudget) {
 		fmt.Fprintf(os.Stderr, "helper: parent gone: session lock still held after %v, exiting without cleanup\n",
 			parentWatchLockBudget)
+		h.waitAutoStartReplay(shutdownReplayBudget)
 		exitProcess(0)
 		return
 	}
@@ -206,5 +226,6 @@ func (h *helper) shutdownFromParent() {
 		h.clearUSBShare()
 	}
 	h.mu.Unlock()
+	h.waitAutoStartReplay(shutdownReplayBudget)
 	exitProcess(0)
 }

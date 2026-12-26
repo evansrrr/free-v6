@@ -15,6 +15,7 @@
 
   const ALLOWED = [
     'window_minimize',
+    'window_is_active',
     'window_toggle_maximize',
     'window_maximized',
     'window_close',

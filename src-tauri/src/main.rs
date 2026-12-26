@@ -3,7 +3,7 @@
 mod helper_client;
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -27,9 +27,81 @@ struct HelperState {
 // to the web UI through the get_api_token command; never persisted to disk.
 struct ApiToken(String);
 
-// Loopback port the helper was told to bind this launch. 0 means "the shell
-// couldn't reserve one" and the helper fell back to its default port.
-struct HelperPort(u16);
+// Per-launch helper API port handshake. The helper reports the loopback port it
+// actually bound on its stderr event stream (read only by this shell's spawned
+// child command); state/helper.port is a human diagnostic hint and is never
+// trusted for token-bearing requests. Pending until the helper publishes,
+// Failed once it exits without publishing (or exits at all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperPortState {
+    Pending,
+    Ready(u16),
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+enum HelperPortReply {
+    Pending,
+    Failed,
+    Ready { port: u16 },
+}
+
+struct HelperPort {
+    state: Mutex<HelperPortState>,
+}
+
+impl HelperPort {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HelperPortState::Pending),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, HelperPortState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn reply(&self) -> HelperPortReply {
+        match *self.lock_state() {
+            HelperPortState::Pending => HelperPortReply::Pending,
+            HelperPortState::Failed => HelperPortReply::Failed,
+            HelperPortState::Ready(port) => HelperPortReply::Ready { port },
+        }
+    }
+
+    /// First report wins; later lines cannot retarget an already-ready launch.
+    fn report(&self, port: u16) {
+        if port == 0 {
+            return;
+        }
+        let mut state = self.lock_state();
+        if matches!(*state, HelperPortState::Pending) {
+            *state = HelperPortState::Ready(port);
+        }
+    }
+
+    fn mark_failed(&self) {
+        *self.lock_state() = HelperPortState::Failed;
+    }
+
+    fn wait_ready(&self, deadline: Instant) -> Option<u16> {
+        loop {
+            let snapshot = *self.lock_state();
+            match snapshot {
+                HelperPortState::Ready(port) => return Some(port),
+                HelperPortState::Failed => return None,
+                HelperPortState::Pending => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 
 // Set when the app is exiting for real (tray 退出 → app.exit). Close requests
 // arriving during teardown must not be swallowed by the close-to-tray handler.
@@ -46,10 +118,78 @@ static HELPER_TERMINATED: AtomicBool = AtomicBool::new(false);
 // Custom window controls for the frameless (decorations: false) window.
 // Invoked from the web UI through __TAURI_INTERNALS__.invoke.
 
+// B1: last applied WebView2 IsVisible state (see transition_active_state in
+// lib.rs). All window paths converge on reconcile_webview_active, which runs
+// observation, compare-and-store and controller call as ONE main-thread step:
+// a bool observed on another thread (hotkey/tray) could go stale before the
+// queued with_webview/eval runs and overwrite a close that landed in between.
+// The desired state is therefore always derived from the live Tauri window.
+static WEBVIEW_ACTIVE: AtomicU8 = AtomicU8::new(freev6_desktop::ACTIVE_STATE_UNSET);
+static WEBVIEW_ACTIVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn current_webview_active(app: &tauri::AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|window| {
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+/// MUST run on the Tauri main thread: window getters, `with_webview` and `eval`
+/// then execute inline, so a hide/minimize handled on the main thread cannot
+/// interleave between reading the state and applying it.
+fn reconcile_webview_active_on_main(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let active = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+    let _guard = WEBVIEW_ACTIVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = WEBVIEW_ACTIVE.load(Ordering::Acquire);
+    let (next, changed) = freev6_desktop::transition_active_state(current, active);
+    if !changed {
+        return;
+    }
+    WEBVIEW_ACTIVE.store(next, Ordering::Release);
+    // WebView2 only renders when IsVisible=true; its controller defaults to
+    // true regardless of the Tauri window's hidden/minimized state.
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window.with_webview(move |platform| {
+            // SAFETY: COM call on the live controller; with_webview runs the
+            // closure on the UI thread (inline here, we are already on it).
+            unsafe {
+                let _ = platform.controller().SetIsVisible(active);
+            }
+        });
+    }
+    // IsVisible(false) is not guaranteed to fire visibilitychange, and a
+    // hidden launch already loaded the page while the host was inactive.
+    let _ = window.eval(format!(
+        "window.__freev6SetActive && window.__freev6SetActive({})",
+        if active { "true" } else { "false" }
+    ));
+}
+
+/// Re-derive the active state from the live window on the main thread. Safe to
+/// call from any thread (hotkey thread, tray, commands, RunEvent handlers).
+fn reconcile_webview_active(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || reconcile_webview_active_on_main(&handle));
+}
+
+#[tauri::command]
+fn window_is_active(app: tauri::AppHandle) -> bool {
+    current_webview_active(&app)
+}
+
 #[tauri::command]
 fn window_minimize(app: tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.minimize();
+        if window.minimize().is_ok() {
+            reconcile_webview_active(&app);
+        }
     }
 }
 
@@ -106,7 +246,7 @@ fn app_quit(app: tauri::AppHandle) {
 // Token minting, local-time formatting and the update-setup path live in
 // the lib crate (R4-3) so cargo test exercises them without the
 // requireAdministrator wiring.
-use freev6_desktop::{generate_api_token, local_timestamp, update_setup_path};
+use freev6_desktop::{generate_api_token, local_timestamp, parse_helper_start_port, update_setup_path};
 
 #[tauri::command]
 fn get_api_token(state: tauri::State<ApiToken>) -> String {
@@ -114,8 +254,8 @@ fn get_api_token(state: tauri::State<ApiToken>) -> String {
 }
 
 #[tauri::command]
-fn get_helper_port(state: tauri::State<HelperPort>) -> u16 {
-    state.0
+fn get_helper_port(state: tauri::State<HelperPort>) -> HelperPortReply {
+    state.reply()
 }
 
 // Ask the OS for a free loopback port and hand it to the helper. A fixed port
@@ -143,8 +283,19 @@ fn reserve_helper_port() -> u16 {
 // Restarting can't fix that — only a clean reinstall could — which matches the
 // field report. Waiting for the Exit event guarantees the file is unlocked
 // before NSIS copies, so every component is replaced in the same run.
+// `async` + spawn_blocking keeps the multi-second helper-stop/NSIS waits off
+// both the Tauri main thread (UI stays responsive while the update dialog is
+// shown) and the async-runtime worker pool: the helper exit event is consumed
+// by a task on that same runtime to set HELPER_TERMINATED, so blocking an
+// async worker through the 15s wait could starve it and abort a good update.
 #[tauri::command]
-fn update_apply(app: tauri::AppHandle) -> Result<String, String> {
+async fn update_apply(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || update_apply_blocking(app))
+        .await
+        .map_err(|err| format!("更新任务异常: {err}"))?
+}
+
+fn update_apply_blocking(app: tauri::AppHandle) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
 
     // The helper downloads to a fixed per-user cache path (updateSetupDest in
@@ -194,9 +345,20 @@ fn update_apply(app: tauri::AppHandle) -> Result<String, String> {
     // helper, so anything left with that image name is a stray.
     reap_stray_helpers(Duration::from_secs(3));
     // 兜底：reap 之后还有 helper 活着说明杀不掉，此时安装会把 exe 写成半截。
-    if !process_memory::helper_pids().is_empty() {
-        clear_helper_stopping(&app);
-        return Err("仍有 freev6-helper 进程在运行，已中止更新。请手动退出 FreeV6 后重试。".into());
+    // 进程表枚举失败/不完整时同样不能放行：不知道是否还有 helper 占着 exe。
+    match classify_helper_pids(process_memory::helper_pids()) {
+        HelperScan::None => {}
+        HelperScan::Running => {
+            clear_helper_stopping(&app);
+            return Err(
+                "仍有 freev6-helper 进程在运行，已中止更新。请手动退出 FreeV6 后重试。".into(),
+            );
+        }
+        HelperScan::Unknown => {
+            eprintln!("update_apply: helper process scan failed or incomplete; aborting update");
+            clear_helper_stopping(&app);
+            return Err("无法确认 freev6-helper 进程是否仍在运行，已中止更新。请稍后重试。".into());
+        }
     }
 
     std::process::Command::new(&installer)
@@ -220,14 +382,21 @@ fn wait_helper_terminated(timeout: Duration) -> bool {
     HELPER_TERMINATED.load(Ordering::Acquire)
 }
 
-// Show (or restore) the main GUI window — shared by the tray menu item and
-// the tray left-click handler.
+// Show (or restore) the main GUI window — shared by the tray menu item, the
+// tray left-click handler and the hotkey thread. The whole sequence runs as
+// one main-thread task so WebView2 is switched on before the first frame and a
+// CloseRequested handled on the main thread can never be overwritten by a
+// stale "active" queued from the hotkey thread.
 fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            reconcile_webview_active_on_main(&handle);
+            let _ = window.set_focus();
+        }
+    });
 }
 
 // The ONLOGON autostart task launches the exe with --autostart; Task
@@ -437,11 +606,11 @@ fn hotkey_set(enabled: bool) -> Result<(), String> {
 }
 
 /* ── Memory usage (dashboard performance card) ─────────────────────── */
-// 口径与任务管理器「内存」列一致：专用工作集（Private Working Set），只算
-// 进程独占的物理页。总工作集会把共享 DLL 页在每个进程里重复计入，多进程
-// 相加后严重虚高，所以必须逐页查询。
+// 口径与任务管理器「内存」列一致：专用工作集（Private Working Set）。总工作集
+// 会把共享 DLL 页在每个进程里重复计入，多进程相加后严重虚高。
 // 应用段 = 主进程 + 其下所有 msedgewebview2 子进程（browser/渲染/GPU），
 // 不含 helper 与内核；内核段 = state/mihomo.pid 指向的 mihomo 进程。
+// 采样细节见 process_memory.rs：轻量进程发现 + 单进程专用工作集计数器。
 
 #[derive(serde::Serialize)]
 struct MemoryUsage {
@@ -457,169 +626,15 @@ fn kernel_pid() -> Option<u32> {
 }
 
 #[cfg(windows)]
-mod process_memory {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS, PROCESSENTRY32W,
-    };
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, QueryWorkingSet, PSAPI_WORKING_SET_BLOCK,
-        PSAPI_WORKING_SET_INFORMATION, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
-    };
+mod process_memory;
 
-    const PAGE_SIZE: u64 = 4096;
-    const WEBVIEW_EXE: &str = "msedgewebview2.exe";
-    // PSAPI_WORKING_SET_BLOCK 位域：Protection:5, ShareCount:3, Shared:1
-    // → Shared = bit8；置位表示该页与其它进程共享，不计入专用工作集
-    const SHARED_BIT: usize = 1 << 8;
-
-    struct ProcInfo {
-        parent: u32,
-        name: String,
-    }
-
-    fn private_working_set(pid: u32) -> u64 {
-        if pid == 0 {
-            return 0;
-        }
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
-            if handle.is_null() {
-                return 0;
-            }
-            let bytes = private_working_set_of(handle);
-            CloseHandle(handle);
-            bytes
-        }
-    }
-
-    unsafe fn private_working_set_of(handle: *mut std::ffi::c_void) -> u64 {
-        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        if K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) == 0 {
-            return 0;
-        }
-        // QueryWorkingSet 自行枚举全部驻留页并按 Shared 位标注共享页；
-        // 缓冲按页数 + 8k 页余量准备，用 Vec<u64> 承载保证 8 字节对齐。
-        let estimate = counters.WorkingSetSize / PAGE_SIZE as usize + 8192;
-        let bytes = std::mem::size_of::<usize>()
-            + estimate * std::mem::size_of::<PSAPI_WORKING_SET_BLOCK>();
-        let mut buf: Vec<u64> = vec![0; bytes.div_ceil(8)];
-        let info = buf.as_mut_ptr() as *mut PSAPI_WORKING_SET_INFORMATION;
-        if QueryWorkingSet(handle, info as *mut std::ffi::c_void, bytes as u32) == 0 {
-            // 缓冲区不足（期间工作集暴涨）→ 退回总工作集，宁可偏高也不报 0
-            return counters.WorkingSetSize as u64;
-        }
-        let entries = (*info).NumberOfEntries;
-        let pages = (*info).WorkingSetInfo.as_ptr();
-        let mut private_pages = 0u64;
-        for i in 0..entries {
-            if (*pages.add(i)).Flags & SHARED_BIT == 0 {
-                private_pages += 1;
-            }
-        }
-        private_pages * PAGE_SIZE
-    }
-
-    fn snapshot() -> HashMap<u32, ProcInfo> {
-        let mut map: HashMap<u32, ProcInfo> = HashMap::new();
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE_VALUE {
-                return map;
-            }
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            if Process32FirstW(snap, &mut entry) != 0 {
-                loop {
-                    let len = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    map.insert(
-                        entry.th32ProcessID,
-                        ProcInfo {
-                            parent: entry.th32ParentProcessID,
-                            name: String::from_utf16_lossy(&entry.szExeFile[..len]),
-                        },
-                    );
-                    if Process32NextW(snap, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snap);
-        }
-        map
-    }
-
-    /// 主进程 + 其下所有 WebView2 子进程的专用工作集合计。
-    /// kernel_pid 已由内核段单独统计，这里跳过以免重复计入应用。
-    /// 当前所有 freev6-helper.exe 的 PID。
-    ///
-    /// 退出/更新前用它判断"上一个实例的 helper 是不是还在收尾"：它现在有父
-    /// 进程监视，父一死就会自己停干净再退，先等一会儿比直接 taskkill 好——
-    /// 直接杀会把一次热点还原切成半截。
-    pub fn helper_pids() -> Vec<u32> {
-        snapshot()
-            .into_iter()
-            .filter(|(_, info)| info.name.eq_ignore_ascii_case("freev6-helper.exe"))
-            .map(|(pid, _)| pid)
-            .collect()
-    }
-
-    pub fn app_private_working_set(kernel_pid: Option<u32>) -> u64 {
-        let root = unsafe { GetCurrentProcessId() };
-        let procs = snapshot();
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (&pid, info) in &procs {
-            children.entry(info.parent).or_default().push(pid);
-        }
-
-        let mut seen: HashSet<u32> = HashSet::from([root]);
-        let mut queue: VecDeque<u32> = VecDeque::from([root]);
-        let mut total = private_working_set(root);
-        while let Some(parent) = queue.pop_front() {
-            let Some(kids) = children.get(&parent) else {
-                continue;
-            };
-            for &pid in kids {
-                if pid == 0 || !seen.insert(pid) || Some(pid) == kernel_pid {
-                    continue;
-                }
-                let is_webview = procs
-                    .get(&pid)
-                    .map(|info| info.name.eq_ignore_ascii_case(WEBVIEW_EXE))
-                    .unwrap_or(false);
-                if !is_webview {
-                    continue;
-                }
-                total += private_working_set(pid);
-                queue.push_back(pid);
-            }
-        }
-        total
-    }
-
-    pub fn private_of(pid: u32) -> u64 {
-        private_working_set(pid)
-    }
-}
-
-#[tauri::command]
+// `(async)` 让同步采样跑在 Tauri 的 async runtime 上而不是主线程；仪表盘
+// 每 3 s 一次的刷新不再阻塞窗口事件循环。
+#[tauri::command(async)]
 fn get_memory_usage() -> MemoryUsage {
     #[cfg(windows)]
     {
-        let kernel = kernel_pid();
-        MemoryUsage {
-            app: process_memory::app_private_working_set(kernel),
-            kernel: kernel.map(process_memory::private_of).unwrap_or(0),
-        }
+        process_memory::sample(kernel_pid())
     }
     #[cfg(not(windows))]
     {
@@ -766,7 +781,7 @@ fn main() {
             // 端口也随启动分配：固定 13335 时，任何残留进程都能让新 helper
             // 绑定失败（见 claim_single_instance / listenOrTakeOver）。
             let helper_port = reserve_helper_port();
-            app.manage(HelperPort(helper_port));
+            app.manage(HelperPort::new());
             // 启动前先清掉上一条命留下的 helper：单实例互斥成立时，任何还在
             // 跑的 freev6-helper.exe 都是孤儿。混合构建（新壳 + 旧 helper）
             // 正卡在这里——旧 helper 占着 :13335 且用的是上一任壳的 token，
@@ -839,15 +854,17 @@ fn main() {
             // icon; otherwise the window starts hidden (tauri.conf
             // visible:false) and appears here — including boot autostart.
             if should_show_window() {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                show_main_window(app.handle());
+            } else if app.get_webview_window("main").is_some() {
+                // 静默启动/初始隐藏（tauri.conf visible:false）：WebView2 控制器
+                // 默认仍是可见，不主动关掉会一直渲染/合成。
+                reconcile_webview_active(app.handle());
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             window_minimize,
+            window_is_active,
             window_toggle_maximize,
             window_maximized,
             window_close,
@@ -875,8 +892,20 @@ fn main() {
                     api.prevent_close();
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.hide();
+                        reconcile_webview_active(app);
                     }
                 }
+            }
+            // OS-driven minimize/restore (taskbar button, Win+Down, Win+M,
+            // taskbar preview close, Alt+Tab) never goes through our commands;
+            // both transitions emit Resized. Explicit hide/show paths call
+            // reconcile_webview_active directly because they do not.
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Resized(_),
+                ..
+            } if label == "main" => {
+                reconcile_webview_active(app);
             }
             // Programmatic exit (tray 退出) — let any late close through.
             tauri::RunEvent::ExitRequested { code: Some(_), .. } => {
@@ -945,6 +974,20 @@ fn warn_helper_blocked(detail: &str, log_path: Option<&std::path::Path>) {
     }
 }
 
+/// 尽力删除上一轮 helper 留下的端口诊断文件。NotFound 是正常情况保持安静；
+/// 其它删除错误（被目录占位/只读/ACL）返回日志文本而不阻断启动：该文件已不
+/// 参与端口发现与鉴权，没理由因为删不掉旧诊断提示而让整个应用打不开。
+fn remove_stale_helper_port(path: &std::path::Path) -> Option<String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => Some(format!(
+            "无法清理旧端口诊断文件 {}（继续启动）: {err}",
+            path.display()
+        )),
+    }
+}
+
 fn start_helper(
     app: &mut tauri::App,
     api_token: &str,
@@ -956,6 +999,14 @@ fn start_helper(
         .to_path_buf();
     // helper 的 stderr 落盘位置：<安装目录>\state\helper.log
     let log_path = root.join("state").join("helper.log");
+    // 上一轮留下的 state/helper.port 只是人类可读诊断提示（壳的端口/鉴权
+    // 不读它，只认子进程 stderr 自报）；尽力清掉避免误导排障，删不掉只记日志
+    // 继续启动——诊断文件的可删性不得阻断完全健康的启动。
+    let stale_port_hint = root.join("state").join("helper.port");
+    if let Some(warning) = remove_stale_helper_port(&stale_port_hint) {
+        append_helper_log(&log_path, &format!("shell: {warning}"));
+        eprintln!("[freev6-shell] {warning}");
+    }
     let mut command = app
         .shell()
         .sidecar("freev6-helper")?
@@ -995,6 +1046,13 @@ fn start_helper(
                 CommandEvent::Stderr(line) => {
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
                     eprintln!("[freev6-helper] {text}");
+                    // Trusted port handshake: only a line written by this
+                    // spawned child on its stderr pipe is accepted.
+                    if let Some(port) = parse_helper_start_port(&text) {
+                        if let Some(handshake) = app_handle.try_state::<HelperPort>() {
+                            handshake.report(port);
+                        }
+                    }
                     if !text.is_empty() {
                         append_helper_log(&log_path, &text);
                         if recent.len() == 20 {
@@ -1007,6 +1065,11 @@ fn start_helper(
                     // Publish the real exit before any dialog: update_apply
                     // waits on this to know freev6-helper.exe is unlocked.
                     HELPER_TERMINATED.store(true, Ordering::Release);
+                    // The reported port dies with the child (or an exit before
+                    // the handshake line ends Pending): never keep dialing it.
+                    if let Some(handshake) = app_handle.try_state::<HelperPort>() {
+                        handshake.mark_failed();
+                    }
                     eprintln!("freev6-helper exited: {status:?}");
                     append_helper_log(
                         &log_path,
@@ -1094,16 +1157,26 @@ enum ShutdownRequest {
 /// 网络，进程不会退出——所以那是 `StoppedOnly`，不是"退出确认"。以前这里返回
 /// true，门禁误以为它会退，等 6s 超时后把 stopping 永久留在置位状态。
 fn request_helper_shutdown(app: &tauri::AppHandle, timeout: Duration) -> ShutdownRequest {
-    let port = app
+    // 只用本次 spawn 的 helper 在 stderr 事件流里自报的监听端口；用户可写的
+    // state/helper.port 不再参与。Pending 时等到截止时间（冷启动可能 0.3–2.9s），
+    // Failed/超时直接 Refused，绝不把 bearer token 发去猜测的 13335 或预留端口。
+    let deadline = Instant::now() + timeout;
+    let port = match app
         .try_state::<HelperPort>()
-        .map(|state| state.0)
-        .filter(|port| *port > 0)
-        .unwrap_or(13335);
+        .and_then(|state| state.wait_ready(deadline))
+    {
+        Some(port) if port > 0 => port,
+        _ => return ShutdownRequest::Refused,
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ShutdownRequest::Refused;
+    }
     let token = app
         .try_state::<ApiToken>()
         .map(|state| state.0.clone())
         .unwrap_or_default();
-    let client = helper_client::HelperClient::new(port, token, timeout);
+    let client = helper_client::HelperClient::new(port, token, remaining);
     let shutdown = client.post("/api/v1/shutdown").ok().map(|reply| reply.status);
     // 只有"路由不存在"才值得回落；409 是在告诉你它正忙，再发一个 stop 只会
     // 在同一个互斥上空等一个超时。
@@ -1135,19 +1208,56 @@ fn clear_helper_stopping(app: &tauri::AppHandle) {
     }
 }
 
+/// helper 进程枚举的三态结论。`Unknown`（枚举 API 失败、结果不完整，或某个
+/// 存活 PID 的映像名查不到/无法确认）绝不能当成 `None`：那会让更新误以为
+/// 没有 helper 占着 exe，或让残留清理跳过强杀。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperScan {
+    None,
+    Running,
+    Unknown,
+}
+
+fn classify_helper_pids(
+    result: Result<Vec<u32>, process_memory::EnumProcessesError>,
+) -> HelperScan {
+    match result {
+        Ok(pids) if pids.is_empty() => HelperScan::None,
+        Ok(_) => HelperScan::Running,
+        Err(_) => HelperScan::Unknown,
+    }
+}
+
 /// 先等残留 helper 自己退，等不到再强杀。
 ///
 /// 单实例互斥成立时，任何还在跑的 freev6-helper.exe 都是上一任留下的孤儿。它
 /// 现在有父进程监视，父一死就会先还原网络再退出——直接 taskkill 会把这次还原
 /// 切成半截，热点客户端就此断网到下次启动。
+/// 只有明确枚举并确认"没有 helper"才直接返回；枚举失败、结果不完整或任一
+/// 存活 PID 的映像名查询失败都按未知处理，等完预算后照常强杀，不能因为读不到
+/// 进程表或读不到映像名就跳过清理。
 fn reap_stray_helpers(budget: Duration) {
     let deadline = Instant::now() + budget;
-    while !process_memory::helper_pids().is_empty() && Instant::now() < deadline {
+    let mut logged_unknown = false;
+    loop {
+        match classify_helper_pids(process_memory::helper_pids()) {
+            HelperScan::None => return,
+            HelperScan::Running => {}
+            HelperScan::Unknown => {
+                if !logged_unknown {
+                    eprintln!(
+                        "helper reap: process scan failed or incomplete; treating helper presence as unknown"
+                    );
+                    logged_unknown = true;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if !process_memory::helper_pids().is_empty() {
-        kill_stray_helpers();
-    }
+    kill_stray_helpers();
 }
 
 fn stop_helper(app: &tauri::AppHandle) {
@@ -1220,6 +1330,28 @@ mod tests {
         HELPER_TERMINATED.store(false, Ordering::Release);
     }
 
+    // 进程表枚举失败/不完整、或存活 PID 的映像名查询失败（ImageQuery）都必须
+    // 归为 Unknown：更新前检查要中止、残留清理要继续保守强杀，都不能把
+    // "读不到/不确定"当成"没有 helper"。只有完整的 Ok 列表才可能得出 None。
+    #[test]
+    fn helper_scan_distinguishes_empty_from_unknown() {
+        use process_memory::EnumProcessesError;
+        assert_eq!(classify_helper_pids(Ok(Vec::new())), HelperScan::None);
+        assert_eq!(classify_helper_pids(Ok(vec![4242])), HelperScan::Running);
+        assert_eq!(
+            classify_helper_pids(Err(EnumProcessesError::Failed)),
+            HelperScan::Unknown
+        );
+        assert_eq!(
+            classify_helper_pids(Err(EnumProcessesError::Incomplete)),
+            HelperScan::Unknown
+        );
+        assert_eq!(
+            classify_helper_pids(Err(EnumProcessesError::ImageQuery)),
+            HelperScan::Unknown
+        );
+    }
+
     // End-to-end over the real Win32 thread: enable → register, WM_HOTKEY →
     // callback, disable → unregister. Uses VK_F24 (0x87) instead of F6 so a
     // parallel test run — or any app that grabbed F6 — can't make this flaky.
@@ -1269,5 +1401,69 @@ mod tests {
         hotkey_set(true).expect("second enable is a no-op, still Ok");
         hotkey_set(false).expect("final unregister should succeed");
     }
-}
 
+    // 端口握手状态机：初始 Pending；只有子进程 stderr 自报才能变 Ready；
+    // Pending 期间 /deadline 超时不给端口；子进程退出/握手失败后保持 Failed；
+    // 重复或迟到行不能改端口。状态结构根本不含 state/helper.port 路径。
+    #[test]
+    fn helper_port_handshake_is_pending_until_child_reports() {
+        let handshake = HelperPort::new();
+        assert_eq!(handshake.reply(), HelperPortReply::Pending);
+        assert_eq!(handshake.wait_ready(Instant::now()), None);
+        handshake.report(0);
+        assert_eq!(handshake.reply(), HelperPortReply::Pending);
+        handshake.report(51234);
+        assert_eq!(handshake.reply(), HelperPortReply::Ready { port: 51234 });
+        handshake.report(60000);
+        assert_eq!(handshake.reply(), HelperPortReply::Ready { port: 51234 });
+        assert_eq!(
+            handshake.wait_ready(Instant::now() + Duration::from_millis(5)),
+            Some(51234)
+        );
+
+        let failed = HelperPort::new();
+        failed.mark_failed();
+        assert_eq!(failed.reply(), HelperPortReply::Failed);
+        failed.report(12345);
+        assert_eq!(failed.reply(), HelperPortReply::Failed);
+        assert_eq!(failed.wait_ready(Instant::now()), None);
+
+        let exited = HelperPort::new();
+        exited.report(40000);
+        exited.mark_failed();
+        assert_eq!(exited.reply(), HelperPortReply::Failed);
+    }
+
+    // 诊断文件清理尽力而为：不存在/Tauri 正常删除都返回 None；被目录占位等
+    // 删不掉时返回日志文本（只记日志继续），绝不阻断健康启动。
+    #[test]
+    fn stale_helper_port_removal_is_best_effort() {
+        let dir = std::env::temp_dir().join(format!(
+            "freev6-stale-port-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("helper.port");
+
+        // Missing → quiet ok (normal first launch / already cleaned).
+        assert!(remove_stale_helper_port(&path).is_none());
+
+        // Stale regular file → removed quietly.
+        std::fs::write(&path, "51234\n").expect("write stale handshake");
+        assert!(remove_stale_helper_port(&path).is_none());
+        assert!(!path.exists(), "stale helper.port must be gone before spawn");
+
+        // Unremovable path (a directory here) → log text, never an error that
+        // aborts start_helper; the directory stays untouched.
+        std::fs::create_dir_all(&path).expect("occupy helper.port with a directory");
+        let warning = remove_stale_helper_port(&path).expect("unremovable hint should warn");
+        assert!(
+            warning.contains("helper.port") && warning.contains("继续启动"),
+            "warning should name the path and continue: {warning}"
+        );
+        assert!(path.is_dir(), "failed removal must leave the path untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
