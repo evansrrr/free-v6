@@ -974,19 +974,16 @@ fn warn_helper_blocked(detail: &str, log_path: Option<&std::path::Path>) {
     }
 }
 
-/// 启动侧删除上一轮 helper 留下的端口握手文件。文件不存在是正常情况；
-/// 其它删除错误原样上抛，让 start_helper 失败并走既有的弹窗 + 退出路径，
-/// 绝不在读取方还能看到旧端口的情况下继续拉起新 helper。
-fn remove_stale_helper_port(path: &std::path::Path) -> std::io::Result<()> {
+/// 尽力删除上一轮 helper 留下的端口诊断文件。NotFound 是正常情况保持安静；
+/// 其它删除错误（被目录占位/只读/ACL）返回日志文本而不阻断启动：该文件已不
+/// 参与端口发现与鉴权，没理由因为删不掉旧诊断提示而让整个应用打不开。
+fn remove_stale_helper_port(path: &std::path::Path) -> Option<String> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(std::io::Error::new(
-            err.kind(),
-            format!(
-                "无法清除上一轮的端口握手文件 {}: {err}",
-                path.display()
-            ),
+        Ok(()) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => Some(format!(
+            "无法清理旧端口诊断文件 {}（继续启动）: {err}",
+            path.display()
         )),
     }
 }
@@ -1002,10 +999,14 @@ fn start_helper(
         .to_path_buf();
     // helper 的 stderr 落盘位置：<安装目录>\state\helper.log
     let log_path = root.join("state").join("helper.log");
-    // 上一轮留下的 state/helper.port 只是人类可读诊断文件（壳的端口/鉴权
-    // 不读它，只认子进程 stderr 自报）；清掉避免误导排障，删不掉时仍中止
-    // 启动（与旧行为一致，避免半清理状态）。
-    remove_stale_helper_port(&root.join("state").join("helper.port"))?;
+    // 上一轮留下的 state/helper.port 只是人类可读诊断提示（壳的端口/鉴权
+    // 不读它，只认子进程 stderr 自报）；尽力清掉避免误导排障，删不掉只记日志
+    // 继续启动——诊断文件的可删性不得阻断完全健康的启动。
+    let stale_port_hint = root.join("state").join("helper.port");
+    if let Some(warning) = remove_stale_helper_port(&stale_port_hint) {
+        append_helper_log(&log_path, &format!("shell: {warning}"));
+        eprintln!("[freev6-shell] {warning}");
+    }
     let mut command = app
         .shell()
         .sidecar("freev6-helper")?
@@ -1433,10 +1434,10 @@ mod tests {
         assert_eq!(exited.reply(), HelperPortReply::Failed);
     }
 
-    // 启动前清理上一轮诊断文件：不存在正常；存在可删；删除失败（目录占位）
-    // 仍按原语义上抛，避免留下误导排障的陈旧端口。
+    // 诊断文件清理尽力而为：不存在/Tauri 正常删除都返回 None；被目录占位等
+    // 删不掉时返回日志文本（只记日志继续），绝不阻断健康启动。
     #[test]
-    fn stale_helper_port_removal_propagates_only_real_failures() {
+    fn stale_helper_port_removal_is_best_effort() {
         let dir = std::env::temp_dir().join(format!(
             "freev6-stale-port-{}-{:?}",
             std::process::id(),
@@ -1445,20 +1446,21 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("helper.port");
 
-        // Missing → ok (normal first launch / already cleaned).
-        remove_stale_helper_port(&path).expect("missing handshake is not an error");
+        // Missing → quiet ok (normal first launch / already cleaned).
+        assert!(remove_stale_helper_port(&path).is_none());
 
-        // Stale regular file → removed so this launch cannot read it.
+        // Stale regular file → removed quietly.
         std::fs::write(&path, "51234\n").expect("write stale handshake");
-        remove_stale_helper_port(&path).expect("stale file should be removed");
+        assert!(remove_stale_helper_port(&path).is_none());
         assert!(!path.exists(), "stale helper.port must be gone before spawn");
 
-        // Unremovable path (a directory here) → error, never silently ignored.
+        // Unremovable path (a directory here) → log text, never an error that
+        // aborts start_helper; the directory stays untouched.
         std::fs::create_dir_all(&path).expect("occupy helper.port with a directory");
-        let err = remove_stale_helper_port(&path).expect_err("unremovable stale port must fail");
+        let warning = remove_stale_helper_port(&path).expect("unremovable hint should warn");
         assert!(
-            err.to_string().contains("helper.port"),
-            "error should name the path: {err}"
+            warning.contains("helper.port") && warning.contains("继续启动"),
+            "warning should name the path and continue: {warning}"
         );
         assert!(path.is_dir(), "failed removal must leave the path untouched");
 

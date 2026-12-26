@@ -433,9 +433,9 @@ func TestBindProbeIdentityLookupFailures(t *testing.T) {
 	})
 }
 
-// A failed handshake after fallback must abort startup (error), while the same
-// failure on the reserved port is only logged and stays non-fatal.
-func TestPublishHelperPortIsFatalOnlyAfterFallback(t *testing.T) {
+// state/helper.port 是可选诊断提示：预留端口与回退端口两种场景下发布失败
+// 都只能记日志，绝不能返回错误或阻断启动（端口以 stderr starting 行为准）。
+func TestPublishHelperPortFailureIsAlwaysNonFatal(t *testing.T) {
 	dir := t.TempDir()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -446,10 +446,5 @@ func TestPublishHelperPortIsFatalOnlyAfterFallback(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, helperPortFileName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := publishHelperPort(dir, listener, false); err != nil {
-		t.Fatalf("reserved-port publish failure must stay non-fatal: %v", err)
-	}
-	if err := publishHelperPort(dir, listener, true); err == nil {
-		t.Fatal("fallback publish failure must be returned so startup aborts")
-	}
+	publishHelperPort(dir, listener)
 }

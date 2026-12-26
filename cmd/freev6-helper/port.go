@@ -200,20 +200,14 @@ func writeHelperPort(stateDir string, listener net.Listener) (err error) {
 }
 
 // publishHelperPort writes the optional state/helper.port diagnostic hint for
-// the listener about to Serve. Auth/port routing uses the stderr starting line
-// printed right after this, so a failed write never hides the real port from
-// the shell; after a fallback it is still treated as fatal to keep the old
-// "failed to publish" startup-abort behavior and tests stable.
-func publishHelperPort(stateDir string, listener net.Listener, fallbackUsed bool) error {
-	err := writeHelperPort(stateDir, listener)
-	if err == nil {
-		return nil
+// the listener about to Serve. Port discovery/auth uses the stderr starting
+// line printed right after this, so every write failure (reserved OR fallback)
+// is logged and startup continues: a broken diagnostic hint must never abort
+// a helper whose real port the shell can already learn from stderr.
+func publishHelperPort(stateDir string, listener net.Listener) {
+	if err := writeHelperPort(stateDir, listener); err != nil {
+		fmt.Fprintf(os.Stderr, "helper: publish helper.port failed (diagnostic hint only): %v\n", err)
 	}
-	if fallbackUsed {
-		return fmt.Errorf("端口回退后发布实际端口失败（预留端口未在监听）: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "helper: publish helper.port: %v (reserved port remains usable)\n", err)
-	return nil
 }
 
 // netstatText runs the Windows TCP table probe. A failure is returned to the

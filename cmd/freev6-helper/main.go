@@ -404,15 +404,11 @@ func main() {
 	if fallbackUsed {
 		fmt.Fprintf(os.Stderr, "helper: listen fallback to %s (requested %s unavailable)\n", addr, requestedAddr)
 	}
-	// 端口握手写失败时不能再假装没发生：壳会先删旧文件、再等 helper 发布
-	// 实际端口。回退到系统随机端口后预留端口真的没人听，发布失败仍继续
-	// 只会得到一个壳连不上、UI 显示"组件异常"的僵死进程，不如立刻退出让壳
-	// 按启动失败路径提示。只有保留端口可用（未回退）时写失败才无害：壳自己
-	// 就会退回预留端口。
-	if err := publishHelperPort(filepath.Join(root, "state"), listener, fallbackUsed); err != nil {
-		fmt.Fprintf(os.Stderr, "helper: publish helper.port: %v\n", err)
-		os.Exit(1)
-	}
+	// state/helper.port 只是可选诊断提示，失败仅记日志继续：真正的端口由
+	// 下面紧接着打印的 `helper: starting ... api=` 行经 stderr 事件流自报给壳
+	// （可信握手）。诊断文件写失败（只读/被目录占位/ACL）绝不能把已经绑定
+	// 成功、壳也能连上的 helper 拖死。
+	publishHelperPort(filepath.Join(root, "state"), listener)
 	// 会话起点：shell 会把这行带上时间戳写进 helper.log，排障时每个会话有
 	// 可辨认的起点（root/端口/与 shell 的对应关系都在这一行里）。
 	fmt.Fprintf(os.Stderr, "helper: starting root=%s api=%s pid=%d\n", root, addr, os.Getpid())
