@@ -115,11 +115,17 @@ const { api } = globalThis.FreeV6ApiClient;
 const { createSingleFlight } = globalThis.FreeV6SingleFlight;
 // 内存卡轮询门控（P0-4）：只在仪表盘且窗口可见时采样 get_memory_usage，
 // 其它视图/隐藏期间定时器空转；切回仪表盘或回到前台时立即补采一次。
+// 与 PollGate 一样对模块缺失/缓存撕裂留兜底，不能让解构报错拖垮整页初始化。
 const {
   MEMORY_REFRESH_MS,
   shouldSampleMemory,
   shouldRefreshOnViewChange,
-} = globalThis.FreeV6MemoryPoll;
+} = globalThis.FreeV6MemoryPoll || {
+  MEMORY_REFRESH_MS: 3000,
+  shouldSampleMemory: (activeView, hidden) => activeView === 'dashboard' && !hidden,
+  shouldRefreshOnViewChange: (previousView, nextView) =>
+    previousView !== nextView && nextView === 'dashboard',
+};
 // 轮询门控（P0-2/B1）：纯决策在 lib/poll-gate.js，node:test 覆盖。
 // 取不到模块（脚本缺失/缓存撕裂）时退到旧行为：状态/流量照旧，接入点定时器
 // 不主动门控（仍受 running/helperOnline 门控）。
@@ -2817,8 +2823,9 @@ async function fetchProxies() {
   finally {
     clearTimeout(timer);
     state.proxiesPolling = false;
-    // 在途期间切了分组且当前可见/可拉：立即补拉当前分组（不缓到下一个 5 s）
-    if (groupKey !== activeProxyGroupKey() && state.helperOnline && state.proxyRunning
+    // 在途期间切了分组且当前仍在接入点页且可见/可拉：立即补拉当前分组（不缓到下一个 5 s）
+    if (groupKey !== activeProxyGroupKey() && state.activeView === 'proxies'
+        && state.helperOnline && state.proxyRunning
         && state.pageActive !== false && !document.hidden) {
       fetchProxies();
     }
