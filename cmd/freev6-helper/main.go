@@ -201,6 +201,12 @@ type helper struct {
 	// lastStop 是最近一次停止免流完成的时刻（UnixNano）。IPv6 前置检查用它
 	// 判断要不要重试：TUN 拆除后的几秒里出站必然失败，其余时候一轮定论。
 	lastStop atomic.Int64
+	// replayMu/replayWG/replayClosed 跟踪启动自启重放 goroutine：退出路径
+	// 先关闭调度闸门再有界等待在途重放，避免 applyAutoStart 在
+	// 「建任务」与「写 Run 标记」之间被 os.Exit 截断。
+	replayMu     sync.Mutex
+	replayWG     sync.WaitGroup
+	replayClosed bool
 	// usbMu protects usbState (the latest USB sharing tunnel outcome shown by
 	// /status) and serializes the persisted USB reverse-mapping ownership file.
 	usbMu    sync.Mutex

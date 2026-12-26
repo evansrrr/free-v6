@@ -35,6 +35,10 @@ var (
 	parentWatchLockBudget = 420 * time.Second
 	// parentWatchBudget 是拿到锁之后的收尾预算（热点还原最长 120s）。
 	parentWatchBudget = 150 * time.Second
+	// shutdownReplayBudget 是退出前等待启动自启重放完成的上限：正常重放
+	// （路径未变）会直接跳过，只有升级搬目录/首次开启才会真的跑 schtasks+reg；
+	// 2s 足以覆盖正常完成，又不会把壳侧的退出确认窗口拖超时。
+	shutdownReplayBudget = 2 * time.Second
 )
 
 // exitProcess 是退出钩子：测试替换成记录器，避免把测试进程杀掉。
@@ -184,6 +188,9 @@ func (h *helper) shutdown(writer http.ResponseWriter, request *http.Request) {
 // scheduleExit 在响应写出之后关闭监听并退出进程。
 func (h *helper) scheduleExit() {
 	go func() {
+		// 退出前先让在途的启动自启重放收尾，避免 schtasks 建任务与写 Run 标记
+		// 之间被进程退出截断；没有重放时立即返回。
+		h.waitAutoStartReplay(shutdownReplayBudget)
 		// 让响应先刷出去；Shutdown 会等连接空闲（包括本请求），最后才真正退出。
 		time.Sleep(50 * time.Millisecond)
 		if h.server != nil {
@@ -207,6 +214,7 @@ func (h *helper) shutdownFromParent() {
 	if !h.lockWithin(parentWatchLockBudget) {
 		fmt.Fprintf(os.Stderr, "helper: parent gone: session lock still held after %v, exiting without cleanup\n",
 			parentWatchLockBudget)
+		h.waitAutoStartReplay(shutdownReplayBudget)
 		exitProcess(0)
 		return
 	}
@@ -218,5 +226,6 @@ func (h *helper) shutdownFromParent() {
 		h.clearUSBShare()
 	}
 	h.mu.Unlock()
+	h.waitAutoStartReplay(shutdownReplayBudget)
 	exitProcess(0)
 }

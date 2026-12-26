@@ -99,6 +99,55 @@ func TestStartAutoStartReapplyReturnsImmediately(t *testing.T) {
 	}
 }
 
+// waitAutoStartReplay closes the gate for new replays and joins the in-flight
+// one before returning, so shutdown cannot exit between task creation and the
+// Run-marker write.
+func TestWaitAutoStartReplayJoinsInFlightReplay(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var applyCalls atomic.Int32
+	stubAutoStart(t, func(string) error {
+		applyCalls.Add(1)
+		entered <- struct{}{}
+		<-release
+		return nil
+	}, func() error { return nil })
+	h := &helper{root: t.TempDir()}
+	writeAutoStartSettings(t, h, true)
+
+	h.startAutoStartReapply()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replay never entered applyAutoStart")
+	}
+	joined := make(chan struct{})
+	go func() {
+		h.waitAutoStartReplay(2 * time.Second)
+		close(joined)
+	}()
+	select {
+	case <-joined:
+		t.Fatal("waitAutoStartReplay returned while the replay was still applying autostart")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-joined:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitAutoStartReplay did not return after the replay finished")
+	}
+	if got := applyCalls.Load(); got != 1 {
+		t.Fatalf("applyAutoStart called %d times, want 1", got)
+	}
+	// Gate stays closed: a later scheduling attempt must not start a new replay.
+	h.startAutoStartReapply()
+	time.Sleep(50 * time.Millisecond)
+	if got := applyCalls.Load(); got != 1 {
+		t.Fatalf("replay restarted after waitAutoStartReplay closed the gate: calls=%d", got)
+	}
+}
+
 // 任务与 Run 标记已经指向当前安装时，启动重放不应再拉起 schtasks/reg 子进程。
 func TestStartupReplaySkipsWhenAutostartAlreadyCurrent(t *testing.T) {
 	called := make(chan struct{}, 1)

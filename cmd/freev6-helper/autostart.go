@@ -294,8 +294,14 @@ type taskDefinitionDocument struct {
 	Triggers struct {
 		LogonTriggers []struct {
 			Enabled *string `xml:"Enabled"`
+			UserId  string  `xml:"UserId"`
 		} `xml:"LogonTrigger"`
 	} `xml:"Triggers"`
+	Principals struct {
+		Principals []struct {
+			UserId string `xml:"UserId"`
+		} `xml:"Principal"`
+	} `xml:"Principals"`
 	Settings struct {
 		Enabled *string `xml:"Enabled"`
 	} `xml:"Settings"`
@@ -324,9 +330,17 @@ func taskBoolDefaultTrue(value *string) bool {
 
 // taskDefinitionMatches checks the Task Scheduler definition (XML, any
 // encoding already decoded) for an enabled task with an enabled logon trigger
-// that launches this exact desktop exe with --minimized --autostart. Any doubt
-// or parse failure returns false so the caller rewrites through applyAutoStart.
-func taskDefinitionMatches(definition, exe string) bool {
+// for the current account that launches this exact desktop exe with
+// --minimized --autostart. Both the trigger's UserId and the task principal's
+// UserId must match user: a task left for another Windows account never fires
+// for this user, so taking the skip path would leave autostart broken. Any
+// doubt or parse failure returns false so the caller rewrites through
+// applyAutoStart.
+func taskDefinitionMatches(definition, exe, user string) bool {
+	user = strings.Trim(strings.TrimSpace(user), `"`)
+	if user == "" {
+		return false
+	}
 	trimmed := strings.TrimSpace(definition)
 	if strings.HasPrefix(trimmed, "<?xml") {
 		if end := strings.Index(trimmed, "?>"); end >= 0 {
@@ -345,12 +359,22 @@ func taskDefinitionMatches(definition, exe string) bool {
 	}
 	hasEnabledLogon := false
 	for _, trigger := range doc.Triggers.LogonTriggers {
-		if taskBoolDefaultTrue(trigger.Enabled) {
+		if taskBoolDefaultTrue(trigger.Enabled) && sameAccountName(trigger.UserId, user) {
 			hasEnabledLogon = true
 			break
 		}
 	}
 	if !hasEnabledLogon {
+		return false
+	}
+	hasMatchingPrincipal := false
+	for _, principal := range doc.Principals.Principals {
+		if sameAccountName(principal.UserId, user) {
+			hasMatchingPrincipal = true
+			break
+		}
+	}
+	if !hasMatchingPrincipal {
 		return false
 	}
 	wantExe := strings.Trim(strings.TrimSpace(exe), `"`)
@@ -375,6 +399,15 @@ func taskDefinitionMatches(definition, exe string) bool {
 	return false
 }
 
+// sameAccountName compares Windows account names the way Task Scheduler stores
+// them: whitespace/quotes trimmed, case-insensitive. Empty or unknown values
+// never match.
+func sameAccountName(a, b string) bool {
+	a = strings.Trim(strings.TrimSpace(a), `"`)
+	b = strings.Trim(strings.TrimSpace(b), `"`)
+	return a != "" && b != "" && strings.EqualFold(a, b)
+}
+
 // decodeTaskFile decodes the Task Scheduler task file. It is UTF-16LE with a
 // BOM on Windows; plain UTF-8 is returned as-is so a hand-written/legacy file
 // still fails closed via taskDefinitionMatches instead of panicking.
@@ -392,8 +425,44 @@ func decodeTaskFile(data []byte) string {
 // startAutoStartReapply 在 API 监听建立之后调度启动自启重放，并立即返回：
 // schtasks/reg 在域控机或被安全软件拦截的机器上可以等数秒，这段等待以前
 // 挡在 listen 前面，就是启动 lag 的长尾（实测 p90 3 s、max 6 s）。
+// 调度与退出路径的 waitAutoStartReplay 共用 replayMu，退出开始后不会再拉起
+// 新的重放。
 func (h *helper) startAutoStartReapply() {
-	go h.reapplyAutoStartOnStartup()
+	h.replayMu.Lock()
+	if h.replayClosed {
+		h.replayMu.Unlock()
+		return
+	}
+	h.replayWG.Add(1)
+	h.replayMu.Unlock()
+	go func() {
+		defer h.replayWG.Done()
+		h.reapplyAutoStartOnStartup()
+	}()
+}
+
+// waitAutoStartReplay 关闭重放调度并等待在途重放结束（最多 budget；<=0 表示
+// 无限等待）。退出路径在 os.Exit 前调用，避免 applyAutoStart 在 schtasks
+// 建任务与 reg 写 Run 标记之间被截断。
+func (h *helper) waitAutoStartReplay(budget time.Duration) {
+	h.replayMu.Lock()
+	h.replayClosed = true
+	h.replayMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		h.replayWG.Wait()
+		close(done)
+	}()
+	if budget <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 // reapplyAutoStartOnStartup 重放登录任务与 Task Manager 标记，让更新换目录
@@ -415,7 +484,7 @@ func (h *helper) reapplyAutoStartOnStartup() {
 	// busy；期间它们要么已经拿到 busy，要么会在获得锁后执行。
 	defer h.settingsReplayActive.Store(false)
 	current, err := h.loadSettings()
-	if err != nil || !current.AutoStart {
+	if err != nil || !current.AutoStart || shutdownStarted() {
 		return
 	}
 	// 升级搬目录/首次开启后这里必须重写；但只要任务+Run 标记已指向当前

@@ -39,7 +39,7 @@ func autoStartConfigured(root string) bool {
 	if err != nil {
 		return false
 	}
-	return taskDefinitionMatches(definition, exe)
+	return taskDefinitionMatches(definition, exe, currentWindowsUser())
 }
 
 func autoStartMarkerMatches(helper string) bool {
