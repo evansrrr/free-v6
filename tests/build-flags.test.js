@@ -19,13 +19,24 @@ const scriptPath = path.join(root, 'scripts', 'build-helper.cmd');
 const buildScript = fs.readFileSync(scriptPath, 'utf8');
 
 const REQUIRED = ['-trimpath', '-buildvcs=false', '-ldflags "-s -w"'];
+const COMMENT_LINE = /^\s*(rem\b|::|#)/i;
 
-function assertHelperBuild(command, label) {
+// Executable batch lines only: a `rem`/`::` comment containing the flags must
+// not be able to satisfy the build-flag assertions.
+function executableLines(script) {
+  return script.split(/\r?\n/).filter((line) => !COMMENT_LINE.test(line));
+}
+
+function assertGoBuildLine(command, label) {
   assert.match(command, /go build\b[^\n]*\.\/cmd\/freev6-helper/, `${label} must build ./cmd/freev6-helper`);
-  assert.match(command, /freev6-helper-x86_64-pc-windows-msvc\.exe/, `${label} must write the Tauri sidecar`);
   for (const flag of REQUIRED) {
     assert.ok(command.includes(flag), `${label} is missing ${flag}`);
   }
+}
+
+function assertHelperBuild(command, label) {
+  assertGoBuildLine(command, label);
+  assert.match(command, /freev6-helper-x86_64-pc-windows-msvc\.exe/, `${label} must write the Tauri sidecar`);
 }
 
 test('tauri.conf.json hooks delegate to the quote-free helper build script', () => {
@@ -36,7 +47,22 @@ test('tauri.conf.json hooks delegate to the quote-free helper build script', () 
     assert.match(command, /^scripts[\\/]build-helper\.cmd$/, `${label} should invoke scripts\\build-helper.cmd`);
     assert.ok(!command.includes('"'), `${label} must not contain double quotes (cmd/Rust quoting breaks them)`);
   }
-  assertHelperBuild(buildScript, 'scripts/build-helper.cmd');
+  const buildLines = executableLines(buildScript).filter((line) => /\bgo build\b/.test(line));
+  assert.equal(buildLines.length, 1, 'scripts/build-helper.cmd must have exactly one executable go build line');
+  assertGoBuildLine(buildLines[0], 'scripts/build-helper.cmd');
+  // Paths live in OUT/STAGE variables, so validate them against the full script.
+  assert.match(buildScript, /freev6-helper-x86_64-pc-windows-msvc\.exe/, 'scripts/build-helper.cmd must name the sidecar');
+  assert.match(buildScript, /freev6-helper-x86_64-pc-windows-msvc\.build\.exe/, 'scripts/build-helper.cmd must stage a temp sidecar');
+});
+
+test('helper build-flag validation ignores comments', () => {
+  const synthetic = [
+    'rem go build -trimpath -buildvcs=false -ldflags "-s -w" -o x ./cmd/freev6-helper',
+    'go build -o x ./cmd/freev6-helper',
+  ].join('\n');
+  const lines = executableLines(synthetic).filter((line) => /\bgo build\b/.test(line));
+  assert.equal(lines.length, 1);
+  assert.throws(() => assertGoBuildLine(lines[0], 'synthetic script'));
 });
 
 test('CI helper sidecar build uses the same flags as tauri.conf.json', () => {
