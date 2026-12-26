@@ -27,6 +27,55 @@ const (
 	stagedCoreGrace = time.Hour
 )
 
+// liveStagedFiles 记录本进程内 PrepareUpdate 已创建、尚未 Commit/Cancel 的
+// 暂存内核路径。mtime 不能证明阶段已遗弃：更新可能早已准备完成、在等 h.mu
+// （startProxy 持锁），期间机器休眠超过 1 小时；恢复后 startTunnel 的 Prune
+// 会把这个仍活着的阶段当成旧残骸删掉，随后 Commit 失败。sweep 必须跳过这些
+// 路径，只有 Cancel（或成功 Commit 后的 Cancel）才释放登记；进程崩溃后
+// 登记随内存消失，遗留文件重新回到按 mtime 的回收路径。
+var (
+	liveStagedMu    sync.Mutex
+	liveStagedFiles = map[string]struct{}{}
+)
+
+func normalizeStagedPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	return filepath.Clean(path)
+}
+
+func markLiveStaged(path string) {
+	key := normalizeStagedPath(path)
+	if key == "" {
+		return
+	}
+	liveStagedMu.Lock()
+	liveStagedFiles[key] = struct{}{}
+	liveStagedMu.Unlock()
+}
+
+func unmarkLiveStaged(path string) {
+	key := normalizeStagedPath(path)
+	if key == "" {
+		return
+	}
+	liveStagedMu.Lock()
+	delete(liveStagedFiles, key)
+	liveStagedMu.Unlock()
+}
+
+func isLiveStaged(path string) bool {
+	key := normalizeStagedPath(path)
+	if key == "" {
+		return false
+	}
+	liveStagedMu.Lock()
+	defer liveStagedMu.Unlock()
+	_, ok := liveStagedFiles[key]
+	return ok
+}
+
 // ErrNoRollback 表示没有可回滚的上一版内核。
 var ErrNoRollback = errors.New("no previous core to roll back to")
 
@@ -517,11 +566,15 @@ func (s *CoreStore) sweep(keep map[string]bool) []string {
 			continue
 		}
 		lower := strings.ToLower(name)
+		path := filepath.Join(s.CoresDir(), name)
 		// 正在进行的运行时内核更新会把解压/自检产物暂存在这里（.incoming-*.exe）。
-		// 保留窗口内的暂存件不能碰（活跃更新的下载+自检远短于 1 小时）；
-		// 超过窗口的视为更新中断留下的残骸，照常由 Prune/GC 回收，不必等到
-		// 下次 helper 重启才被 startup cleanup 清掉。
+		// 本进程登记在册的活阶段无条件保留（mtime 再老也不能删：可能暂停等锁
+		// 超过 1h）；未登记的按保留窗口：窗口内不碰，超窗视为遗弃残骸回收，
+		// 不必等到下次 helper 重启才由 startup cleanup 清掉。
 		if strings.HasPrefix(lower, ".incoming-") {
+			if isLiveStaged(path) {
+				continue
+			}
 			if info, err := entry.Info(); err != nil || time.Since(info.ModTime()) < stagedCoreGrace {
 				continue
 			}
@@ -529,7 +582,6 @@ func (s *CoreStore) sweep(keep map[string]bool) []string {
 		if !strings.HasSuffix(lower, ".exe") && !strings.HasSuffix(lower, ".tmp") {
 			continue
 		}
-		path := filepath.Join(s.CoresDir(), name)
 		if err := os.Remove(path); err == nil {
 			removed = append(removed, path)
 		}

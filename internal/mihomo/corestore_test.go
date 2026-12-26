@@ -335,6 +335,55 @@ func TestPruneReclaimsAbandonedIncomingStage(t *testing.T) {
 	}
 }
 
+// 正在等待 Commit 的活阶段不能靠 mtime 判定：准备完成后可能等 h.mu 很久
+// （startProxy 持锁）甚至跨休眠 >1h；Prune/GC 必须跳过已登记的 .incoming-*，
+// 只有 Cancel/成功 Commit 后才允许按年龄回收。
+func TestPrunePreservesLiveStagePastGraceUntilCancel(t *testing.T) {
+	root := t.TempDir()
+	store := NewCoreStore(root)
+	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(store.CoresDir(), ".incoming-live.exe")
+	writeFile(t, live, "x")
+	old := time.Now().Add(-stagedCoreGrace - time.Hour)
+	if err := os.Chtimes(live, old, old); err != nil {
+		t.Fatal(err)
+	}
+	markLiveStaged(live)
+	t.Cleanup(func() { unmarkLiveStaged(live) })
+
+	store.Prune()
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("registered live stage must survive Prune regardless of mtime: %v", err)
+	}
+	store.GC()
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("registered live stage must survive GC regardless of mtime: %v", err)
+	}
+
+	// Cancel 注销登记并删文件；成功 Commit 也走 Cancel，所以必须释放登记。
+	st := &stagedUpdate{executablePath: live}
+	st.Cancel()
+	if isLiveStaged(live) {
+		t.Fatal("Cancel must release the live-stage registration")
+	}
+	if _, err := os.Stat(live); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Cancel must remove the staged file: %v", err)
+	}
+
+	// 未登记的旧残骸仍按年龄由 Prune 回收。
+	abandoned := filepath.Join(store.CoresDir(), ".incoming-abandoned.exe")
+	writeFile(t, abandoned, "x")
+	if err := os.Chtimes(abandoned, old, old); err != nil {
+		t.Fatal(err)
+	}
+	store.Prune()
+	if _, err := os.Stat(abandoned); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unregistered old stage must be reclaimed: %v", err)
+	}
+}
+
 func TestVerifiedResetsOnEveryInstallAndRollback(t *testing.T) {
 	store := NewCoreStore(t.TempDir())
 	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
