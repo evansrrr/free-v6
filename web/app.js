@@ -3023,8 +3023,11 @@ async function runDelayTest(options = {}) {
       }
       // await 期间免流可能已停止 → 迟到结果整条丢弃，不写已清空的状态
       if (!state.testingDelay) return;
-      // 还有队列且已离开可见场景：这条结果也丢弃，暂停等待切回重跑。
-      if (auto && queue.length && !autoDelayAllowed()) {
+      // 离开可见场景：这条结果丢弃并把节点放回队首，保证每个节点要么被
+      // 记录、要么留在队列里触发 autoDelayPending 续跑（否则别的 worker 把
+      // 队列清空后，这个节点会永远没被测却报告完成）。
+      if (auto && !autoDelayAllowed()) {
+        queue.unshift(name);
         pausedForVisibility = true;
         return;
       }
