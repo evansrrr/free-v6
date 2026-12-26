@@ -402,22 +402,33 @@ unsafe fn private_working_set_by_pages(handle: HANDLE) -> u64 {
         return 0;
     }
     let estimate = counters.WorkingSetSize / PAGE_SIZE as usize + 8192;
-    let bytes = size_of::<usize>() + estimate * size_of::<PSAPI_WORKING_SET_BLOCK>();
-    let mut buf: Vec<u64> = vec![0; bytes.div_ceil(8)];
-    let info = buf.as_mut_ptr() as *mut PSAPI_WORKING_SET_INFORMATION;
-    if QueryWorkingSet(handle, info as *mut c_void, bytes as u32) == 0 {
-        // 缓冲区不足（期间工作集暴涨）→ 退回总工作集，宁可偏高也不报 0
-        return counters.WorkingSetSize as u64;
-    }
-    let entries = (*info).NumberOfEntries;
-    let pages = (*info).WorkingSetInfo.as_ptr();
-    let mut private_pages = 0u64;
-    for i in 0..entries {
-        if (*pages.add(i)).Flags & SHARED_BIT == 0 {
-            private_pages += 1;
+    let mut bytes = size_of::<usize>() + estimate * size_of::<PSAPI_WORKING_SET_BLOCK>();
+    // A process can grow its working set between GetProcessMemoryInfo and
+    // QueryWorkingSet; retry with a larger buffer instead of falling back to
+    // total working set (which would silently overcount shared pages).
+    for _ in 0..4 {
+        let mut buf: Vec<u64> = vec![0; bytes.div_ceil(8)];
+        let info = buf.as_mut_ptr() as *mut PSAPI_WORKING_SET_INFORMATION;
+        if QueryWorkingSet(handle, info as *mut c_void, bytes as u32) != 0 {
+            let entries = (*info).NumberOfEntries;
+            let pages = (*info).WorkingSetInfo.as_ptr();
+            let mut private_pages = 0u64;
+            for i in 0..entries {
+                if (*pages.add(i)).Flags & SHARED_BIT == 0 {
+                    private_pages += 1;
+                }
+            }
+            return private_pages * PAGE_SIZE;
         }
+        let next = bytes.saturating_mul(2);
+        if next <= bytes || next > (1usize << 30) {
+            break;
+        }
+        bytes = next;
     }
-    private_pages * PAGE_SIZE
+    // Unavailable after retries: report 0 (the sampler's existing "unknown"
+    // convention) rather than passing shared pages off as private.
+    0
 }
 
 unsafe fn parent_pid(handle: HANDLE) -> Option<u32> {

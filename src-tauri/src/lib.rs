@@ -213,10 +213,12 @@ pub fn app_private_working_set(rows: &[ProcessRow], root_pid: u32, kernel_pid: O
         children.entry(row.parent_pid).or_default().push(row.pid);
     }
 
-    let mut total = by_pid
-        .get(&root_pid)
-        .map(|row| row.private_working_set)
-        .unwrap_or(0);
+    let Some(root_row) = by_pid.get(&root_pid) else {
+        // 根进程不在本次采样表里（枚举不全/已退出）：不能把 PID 恰好匹配
+        // 其旧 PID 的孤儿 WebView 当作应用内存。
+        return 0;
+    };
+    let mut total = root_row.private_working_set;
     let mut seen: HashSet<u32> = HashSet::from([root_pid]);
     let mut queue: VecDeque<u32> = VecDeque::from([root_pid]);
     while let Some(parent) = queue.pop_front() {
@@ -444,6 +446,17 @@ mod tests {
         const MB: u64 = 1024 * 1024;
         let rows = vec![row(101, 101, ProcessKind::WebView, 9)];
         assert_eq!(app_private_working_set(&rows, 101, None), 9 * MB);
+        assert_eq!(app_private_working_set(&rows, 404, None), 0);
+    }
+
+    // 根进程缺失时，残留的 parent_pid 恰好等于它旧 PID 的 WebView 孤儿不能
+    // 被计入（不完整进程表下应报 0，而不是凭空得出应用内存）。
+    #[test]
+    fn app_tree_requires_root_process_to_count_orphans() {
+        let rows = vec![
+            row(200, 404, ProcessKind::WebView, 50),
+            row(201, 200, ProcessKind::WebView, 30),
+        ];
         assert_eq!(app_private_working_set(&rows, 404, None), 0);
     }
 
