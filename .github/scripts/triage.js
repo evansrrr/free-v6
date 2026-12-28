@@ -41,6 +41,12 @@ const TITLE_TYPE_LABELS = {
   docs: ['documentation'],
 };
 
+// Type labels are derived from the PR title, so retitling (fix -> docs) must
+// drop the previous managed label instead of accumulating both. Labels outside
+// this set (area:*, size:*, status:*, dependencies, manual labels) are never
+// removed by title classification.
+const MANAGED_TYPE_LABELS = ['bug', 'enhancement', 'type: perf', 'documentation'];
+
 const LINKED_ISSUE = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+#\d+/i;
 
 const REVIEW_REQUEST_ACTIONS = ['opened', 'reopened', 'ready_for_review'];
@@ -115,7 +121,11 @@ function planPullRequest(pr, action) {
     add(LABELS.needsTitleFix);
   } else {
     if (has(LABELS.needsTitleFix)) plan.removeLabels.push(LABELS.needsTitleFix);
-    for (const name of TITLE_TYPE_LABELS[type] || []) add(name);
+    const wanted = TITLE_TYPE_LABELS[type] || [];
+    for (const name of MANAGED_TYPE_LABELS) {
+      if (!wanted.includes(name) && has(name)) plan.removeLabels.push(name);
+    }
+    for (const name of wanted) add(name);
   }
 
   if (/dependabot/i.test(author)) add(LABELS.dependencies);
@@ -187,6 +197,7 @@ module.exports = {
   LABELS,
   SIZE_LABELS,
   TITLE_TYPE_LABELS,
+  MANAGED_TYPE_LABELS,
   titleType,
   sizeLabel,
   planIssue,

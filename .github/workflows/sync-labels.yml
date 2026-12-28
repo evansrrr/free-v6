@@ -21,6 +21,9 @@ concurrency:
 
 jobs:
   sync:
+    # Only main's labels.yml is authoritative; manual dispatch on another
+    # branch must not delete labels defined on main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

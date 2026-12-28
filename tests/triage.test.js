@@ -129,7 +129,26 @@ test('planPullRequest requires an issue link for fix/feat/perf only', () => {
   assert.ok(linked.removeLabels.includes('status: needs-issue-link'));
 });
 
-test('planPullRequest labels dependabot PRs and replaces stale size', () => {
+test('planPullRequest adds dependencies for dependabot when missing and keeps it when present', () => {
+  const added = triage.planPullRequest(pull({
+    title: 'chore(deps): bump the cargo group',
+    author: 'dependabot[bot]',
+    body: '',
+    labels: [],
+  }), 'opened');
+  assert.ok(added.addLabels.includes('dependencies'), 'missing dependencies label must be added');
+
+  const kept = triage.planPullRequest(pull({
+    title: 'chore(deps): bump the cargo group',
+    author: 'dependabot[bot]',
+    body: '',
+    labels: ['dependencies'],
+  }), 'opened');
+  assert.ok(!kept.addLabels.includes('dependencies'), 'existing dependencies label must not be re-added');
+  assert.ok(!kept.removeLabels.includes('dependencies'), 'existing dependencies label must be kept');
+});
+
+test('planPullRequest replaces stale size labels', () => {
   const plan = triage.planPullRequest(pull({
     title: 'chore(deps): bump the cargo group',
     author: 'dependabot[bot]',
@@ -138,10 +157,28 @@ test('planPullRequest labels dependabot PRs and replaces stale size', () => {
     additions: 900,
     deletions: 200,
   }), 'opened');
-  assert.ok(!plan.addLabels.includes('dependencies'), 'existing dependencies label is kept, not re-added');
   assert.ok(plan.addLabels.includes('size: xl'));
   assert.deepEqual(plan.removeLabels, ['size: xs']);
   assert.equal(plan.requestReview, true);
+});
+
+test('planPullRequest drops stale managed type labels when the title type changes', () => {
+  // fix -> docs: bug must be removed, documentation added, manual area label kept.
+  const retitled = triage.planPullRequest(pull({
+    title: 'docs: explain hotspot setup',
+    labels: ['bug', 'area: network', 'size: xs'],
+  }), 'edited');
+  assert.deepEqual(retitled.removeLabels.filter((l) => l !== 'size: xs').sort(), ['bug']);
+  assert.ok(retitled.addLabels.includes('documentation'));
+  assert.ok(!retitled.removeLabels.includes('area: network'));
+
+  // A type with no mapped label (refactor) still clears the old managed label.
+  const unmapped = triage.planPullRequest(pull({
+    title: 'refactor(helper): split file',
+    labels: ['bug', 'enhancement', 'type: perf', 'documentation'],
+  }), 'edited');
+  assert.deepEqual(unmapped.removeLabels.sort(), ['bug', 'documentation', 'enhancement', 'type: perf']);
+  assert.ok(unmapped.addLabels.every((l) => !triage.MANAGED_TYPE_LABELS.includes(l)));
 });
 
 test('planPullRequest skips review request for maintainer or already-requested reviewer', () => {
@@ -156,12 +193,12 @@ test('runPullRequest wires the plan into GitHub API calls', async () => {
   const github = {
     rest: {
       issues: {
-        removeLabel: async (args) => calls.push(['removeLabel', args.name]),
-        addLabels: async (args) => calls.push(['addLabels', args.labels]),
-        addAssignees: async (args) => calls.push(['addAssignees', args.assignees]),
+        removeLabel: async (args) => calls.push(['removeLabel', args.owner, args.repo, args.issue_number, args.name]),
+        addLabels: async (args) => calls.push(['addLabels', args.owner, args.repo, args.issue_number, args.labels]),
+        addAssignees: async (args) => calls.push(['addAssignees', args.owner, args.repo, args.issue_number, args.assignees]),
       },
       pulls: {
-        requestReviewers: async (args) => calls.push(['requestReviewers', args.reviewers]),
+        requestReviewers: async (args) => calls.push(['requestReviewers', args.owner, args.repo, args.pull_number, args.reviewers]),
       },
     },
   };
@@ -185,10 +222,10 @@ test('runPullRequest wires the plan into GitHub API calls', async () => {
   };
   await triage.runPullRequest({ github, context });
   assert.deepEqual(calls, [
-    ['removeLabel', 'size: m'],
-    ['addLabels', ['size: xs', 'bug', 'status: needs-issue-link']],
-    ['addAssignees', ['evansrrr']],
-    ['requestReviewers', ['evansrrr']],
+    ['removeLabel', 'evansrrr', 'free-v6', 42, 'size: m'],
+    ['addLabels', 'evansrrr', 'free-v6', 42, ['size: xs', 'bug', 'status: needs-issue-link']],
+    ['addAssignees', 'evansrrr', 'free-v6', 42, ['evansrrr']],
+    ['requestReviewers', 'evansrrr', 'free-v6', 42, ['evansrrr']],
   ]);
 });
 
@@ -198,8 +235,8 @@ test('runIssue wires the issue plan into GitHub API calls', async () => {
     rest: {
       issues: {
         removeLabel: async () => { throw new Error('should not remove labels'); },
-        addLabels: async (args) => calls.push(['addLabels', args.labels]),
-        addAssignees: async (args) => calls.push(['addAssignees', args.assignees]),
+        addLabels: async (args) => calls.push(['addLabels', args.owner, args.repo, args.issue_number, args.labels]),
+        addAssignees: async (args) => calls.push(['addAssignees', args.owner, args.repo, args.issue_number, args.assignees]),
       },
       pulls: { requestReviewers: async () => { throw new Error('should not request reviewers'); } },
     },
@@ -210,7 +247,7 @@ test('runIssue wires the issue plan into GitHub API calls', async () => {
   };
   await triage.runIssue({ github, context });
   assert.deepEqual(calls, [
-    ['addLabels', ['status: needs-triage']],
-    ['addAssignees', ['evansrrr']],
+    ['addLabels', 'evansrrr', 'free-v6', 7, ['status: needs-triage']],
+    ['addAssignees', 'evansrrr', 'free-v6', 7, ['evansrrr']],
   ]);
 });
