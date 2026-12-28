@@ -1,7 +1,7 @@
 name: Welcome
 
-# Greets first-time issue/PR authors once (actions/first-interaction ignores
-# returning contributors). Bot authors are skipped.
+# Greets a contributor's first issue/PR only (prior issues and PRs both count).
+# Runs from the base branch with no PR head checkout; bot authors are skipped.
 on:
   issues:
     types: [opened]
@@ -13,22 +13,24 @@ permissions:
 
 jobs:
   welcome:
-    if: github.actor != 'dependabot[bot]' && github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       issues: write
       pull-requests: write
     steps:
-      - uses: actions/first-interaction@1c4688942c71f71d4f5502a26ea67c331730fa4d # v3.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          issue_message: |
-            感谢你的第一条 issue！维护者会尽快查看和分诊。
-            提交前请确认日志与配置已脱敏（不要包含 token、密码、订阅链接或节点地址）；详细说明见 CONTRIBUTING.md。
-          pr_message: |
-            感谢你的第一个 PR！请确认：
-            - PR 标题遵循 Conventional Commits（英文，例如 `fix(web): ...`）；
-            - 已按 PR 模板完成本地验证（Go / Node / Rust / 格式检查）；
-            - 涉及真实网络、安装或启停的改动，请写明隔离环境实测结果。
-            详细流程见 CONTRIBUTING.md。
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const welcome = require('./.github/scripts/welcome.js');
+            if (context.payload.pull_request) {
+              await welcome.runPullRequest({ github, context });
+            } else {
+              await welcome.runIssue({ github, context });
+            }

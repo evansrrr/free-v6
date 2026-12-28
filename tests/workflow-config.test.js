@@ -92,16 +92,13 @@ test('labels.yml defines unique labels including standard and prefixed groups', 
   }
 });
 
-test('labeler.yml labels exist in labels.yml', () => {
+test('area labels derived from changed paths exist in labels.yml', () => {
   const names = new Set(labelDefinitions());
-  const keys = [];
-  for (const line of read('.github/labeler.yml').split(/\r?\n/)) {
-    if (/^\s*#/.test(line) || line.trim() === '') continue;
-    const match = /^([^\s].*?):\s*(?:#.*)?$/.exec(line);
-    if (match) keys.push(scalar(match[1]));
+  const triage = require('../.github/scripts/triage.js');
+  assert.ok(triage.AREA_LABELS.length >= 5, 'expected area:* labels');
+  for (const label of triage.AREA_LABELS) {
+    assert.ok(names.has(label), `triage applies unknown area label "${label}"`);
   }
-  assert.ok(keys.includes('area: helper') && keys.includes('area: web'), 'expected area:* labels in labeler.yml');
-  for (const key of keys) assert.ok(names.has(key), `labeler.yml references unknown label "${key}"`);
 });
 
 test('issue form labels exist in labels.yml', () => {
@@ -194,8 +191,13 @@ test('workflow scanning ignores block scalars and accepts YAML scalar quoting fo
   assert.ok(stripped.includes('uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'));
 
   assert.deepEqual(inlineList('"bug", \'status: needs-triage\', other'), ['bug', 'status: needs-triage', 'other']);
+  // A single-quoted unknown label must still be extracted (so the label check sees it).
+  assert.deepEqual(inlineList('"bug", "status: needs-triage", \'status: acccepted\''), [
+    'bug', 'status: needs-triage', 'status: acccepted',
+  ]);
   assert.equal(scalar('"area: helper"'), 'area: helper');
   assert.equal(scalar("'area: helper'"), 'area: helper');
   assert.equal(scalar('bug  # comment'), 'bug');
   assert.equal(scalar('"status: needs-title-fix"'), 'status: needs-title-fix');
+  assert.equal(scalar('"status: acccepted"'), 'status: acccepted');
 });

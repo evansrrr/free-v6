@@ -188,17 +188,61 @@ test('planPullRequest skips review request for maintainer or already-requested r
   assert.equal(triage.planPullRequest(pull(), 'ready_for_review').requestReview, true);
 });
 
+test('planPullRequest derives area labels from changed paths', () => {
+  const plan = triage.planPullRequest(pull({
+    body: 'Fixes #1',
+    labels: ['area: network', 'bug'],
+    files: ['web/app.js', 'src-tauri/src/main.rs', '.github/workflows/ci.yml'],
+  }), 'synchronize');
+  assert.ok(plan.addLabels.includes('area: web'));
+  assert.ok(plan.addLabels.includes('area: ci'));
+  assert.ok(plan.addLabels.includes('area: tauri'));
+  assert.ok(plan.removeLabels.includes('area: network'), 'stale area label must be removed');
+  assert.ok(!plan.removeLabels.includes('bug'), 'managed type labels are not area labels');
+  assert.deepEqual(triage.areaLabels(['internal/network/ics.go', 'internal/mihomo/config.go']), [
+    'area: network',
+    'area: helper',
+  ]);
+  // Files that stop matching drop the stale area label; unrelated labels stay.
+  const shrunk = triage.planPullRequest(pull({
+    body: 'Fixes #1',
+    labels: ['area: network', 'area: web', 'priority: high'],
+    files: ['web/app.js'],
+  }), 'synchronize');
+  assert.ok(shrunk.removeLabels.includes('area: network'));
+  assert.ok(!shrunk.removeLabels.includes('area: web'));
+  assert.ok(!shrunk.removeLabels.includes('priority: high'));
+});
+
+test('linked-issue detection ignores HTML comments such as the PR template hint', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const template = fs.readFileSync(path.join(__dirname, '..', '.github', 'pull_request_template.md'), 'utf8');
+  assert.ok(/Fixes #\d+/.test(template), 'template is expected to contain a commented Fixes hint');
+
+  // Using the untouched template must still flag the missing issue link...
+  const empty = triage.planPullRequest(pull({ body: template }), 'opened');
+  assert.ok(empty.addLabels.includes('status: needs-issue-link'));
+  assert.equal(triage.stripHtmlComments(template).includes('Fixes #123'), false);
+
+  // ...while a real link outside the comments clears it.
+  const filled = triage.planPullRequest(pull({ body: template.replace('Fixes #\n', 'Fixes #123\n') }), 'opened');
+  assert.ok(!filled.addLabels.includes('status: needs-issue-link'));
+});
+
 test('runPullRequest wires the plan into GitHub API calls', async () => {
   const calls = [];
   const github = {
+    paginate: async (method, params) => method(params),
     rest: {
+      pulls: {
+        listFiles: async () => [{ filename: 'web/app.js' }, { filename: 'internal/network/ics.go' }],
+        requestReviewers: async (args) => calls.push(['requestReviewers', args.owner, args.repo, args.pull_number, args.reviewers]),
+      },
       issues: {
         removeLabel: async (args) => calls.push(['removeLabel', args.owner, args.repo, args.issue_number, args.name]),
         addLabels: async (args) => calls.push(['addLabels', args.owner, args.repo, args.issue_number, args.labels]),
         addAssignees: async (args) => calls.push(['addAssignees', args.owner, args.repo, args.issue_number, args.assignees]),
-      },
-      pulls: {
-        requestReviewers: async (args) => calls.push(['requestReviewers', args.owner, args.repo, args.pull_number, args.reviewers]),
       },
     },
   };
@@ -223,10 +267,50 @@ test('runPullRequest wires the plan into GitHub API calls', async () => {
   await triage.runPullRequest({ github, context });
   assert.deepEqual(calls, [
     ['removeLabel', 'evansrrr', 'free-v6', 42, 'size: m'],
-    ['addLabels', 'evansrrr', 'free-v6', 42, ['size: xs', 'bug', 'status: needs-issue-link']],
+    ['addLabels', 'evansrrr', 'free-v6', 42, ['size: xs', 'area: web', 'area: network', 'bug', 'status: needs-issue-link']],
     ['addAssignees', 'evansrrr', 'free-v6', 42, ['evansrrr']],
     ['requestReviewers', 'evansrrr', 'free-v6', 42, ['evansrrr']],
   ]);
+});
+
+test('runPullRequest skips file listing and API writes for drafts', async () => {
+  let listed = 0;
+  let wrote = 0;
+  const github = {
+    paginate: async (method, params) => { listed += 1; return method(params); },
+    rest: {
+      pulls: {
+        listFiles: async () => { throw new Error('draft PR must not list files'); },
+        requestReviewers: async () => { wrote += 1; },
+      },
+      issues: {
+        removeLabel: async () => { wrote += 1; },
+        addLabels: async () => { wrote += 1; },
+        addAssignees: async () => { wrote += 1; },
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'evansrrr', repo: 'free-v6' },
+    payload: {
+      action: 'opened',
+      pull_request: {
+        number: 43,
+        title: 'wip',
+        body: '',
+        draft: true,
+        user: { login: 'contributor' },
+        labels: [],
+        additions: 1,
+        deletions: 0,
+        assignees: [],
+        requested_reviewers: [],
+      },
+    },
+  };
+  await triage.runPullRequest({ github, context });
+  assert.equal(listed, 0);
+  assert.equal(wrote, 0);
 });
 
 test('runIssue wires the issue plan into GitHub API calls', async () => {

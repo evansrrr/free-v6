@@ -2,9 +2,8 @@
 # Synced to GitHub by .github/workflows/sync-labels.yml on pushes to main.
 # Standard labels are kept for compatibility with existing issues/PRs; the
 # prefixed groups (area:, size:, status:, priority:) are matched by the triage
-# scripts and templates, so keep them in sync with .github/scripts/triage.js,
-# .github/labeler.yml and .github/ISSUE_TEMPLATE/*.yml (tests/workflow-config.test.js
-# enforces that every referenced label exists here).
+# synced with .github/scripts/triage.js and .github/ISSUE_TEMPLATE/*.yml
+# (tests/workflow-config.test.js enforces that every referenced label exists here).
 
 # --- standard labels -------------------------------------------------------
 - name: "bug"
@@ -53,7 +52,7 @@
   color: "#b60205"
   description: "Security-related issue; vulnerabilities go through private advisories"
 
-# --- area:* (set by .github/labeler.yml from changed paths) ----------------
+# --- area:* (set by triage from changed paths) -----------------------------
 - name: "area: helper"
   color: "#1d76db"
   description: "Go helper, lifecycle, mihomo core integration and self-update"

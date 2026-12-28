@@ -47,12 +47,43 @@ const TITLE_TYPE_LABELS = {
 // removed by title classification.
 const MANAGED_TYPE_LABELS = ['bug', 'enhancement', 'type: perf', 'documentation'];
 
+// Title-derived labels only; area:* labels come from changed file paths
+// (AREA_RULES) and are applied through the same add/remove API calls so this
+// workflow is the single label writer and never rewrites the whole label set.
 const LINKED_ISSUE = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+#\d+/i;
+
+// Path-prefix -> area:* label mapping (formerly actions/labeler; merged here
+// so label writes are serialized by this workflow's per-PR concurrency group
+// and never resurrect labels that triage removed in a parallel run).
+const AREA_RULES = [
+  ['area: helper', ['cmd/', 'internal/lifecycle/', 'internal/mihomo/', 'internal/appupdate/']],
+  ['area: network', ['internal/network/']],
+  ['area: tauri', ['src-tauri/']],
+  ['area: web', ['web/', 'tests/']],
+  ['area: ci', ['.github/', 'scripts/', 'internal/mirrors/']],
+];
+const AREA_LABELS = AREA_RULES.map(([label]) => label);
 
 const REVIEW_REQUEST_ACTIONS = ['opened', 'reopened', 'ready_for_review'];
 
 function labelNames(labels) {
   return (labels || []).map((label) => (typeof label === 'string' ? label : label && label.name)).filter(Boolean);
+}
+
+/** Removes HTML comments so template hints/commented-out text never match. */
+function stripHtmlComments(text) {
+  return String(text || '').replace(/<!--[\s\S]*?-->/g, ' ');
+}
+
+/** area:* labels for the given changed file paths. */
+function areaLabels(files) {
+  const matched = new Set();
+  for (const file of files || []) {
+    for (const [label, prefixes] of AREA_RULES) {
+      if (prefixes.some((prefix) => String(file).startsWith(prefix))) matched.add(label);
+    }
+  }
+  return [...matched];
 }
 
 /** Returns the conventional type prefix ("fix", "feat", ...) or null. */
@@ -115,6 +146,15 @@ function planPullRequest(pr, action) {
   }
   add(size);
 
+  // area:* — derived from changed paths; only area:* labels are touched.
+  if (Array.isArray(pr.files)) {
+    const wantedAreas = areaLabels(pr.files);
+    for (const name of labels) {
+      if (name.startsWith('area:') && !wantedAreas.includes(name)) plan.removeLabels.push(name);
+    }
+    for (const name of wantedAreas) add(name);
+  }
+
   // Title policy: conventional prefix → type labels; otherwise flag the title.
   const type = titleType(pr.title);
   if (!type) {
@@ -133,7 +173,7 @@ function planPullRequest(pr, action) {
   // Linked issue hint (non-blocking): only fix/feat/perf need one, and
   // skip-changelog explicitly opts out. Manual labels are preserved.
   const wantsIssue = type === 'fix' || type === 'feat' || type === 'perf';
-  const linked = LINKED_ISSUE.test(String(pr.body || ''));
+  const linked = LINKED_ISSUE.test(stripHtmlComments(pr.body));
   const exempt = has(LABELS.skipChangelog);
   if (wantsIssue && !linked && !exempt) {
     add(LABELS.needsIssueLink);
@@ -178,6 +218,16 @@ async function runIssue({ github, context }) {
 
 async function runPullRequest({ github, context }) {
   const pr = context.payload.pull_request;
+  let files = null;
+  if (!pr.draft) {
+    const changed = await github.paginate(github.rest.pulls.listFiles, {
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      pull_number: pr.number,
+      per_page: 100,
+    });
+    files = changed.map((entry) => entry.filename);
+  }
   const plan = planPullRequest({
     title: pr.title,
     body: pr.body,
@@ -188,6 +238,7 @@ async function runPullRequest({ github, context }) {
     deletions: pr.deletions,
     assignees: pr.assignees,
     requestedReviewers: (pr.requested_reviewers || []).map((reviewer) => reviewer.login),
+    files,
   }, context.payload.action);
   await applyPlan(github, context, pr.number, plan);
 }
@@ -198,8 +249,11 @@ module.exports = {
   SIZE_LABELS,
   TITLE_TYPE_LABELS,
   MANAGED_TYPE_LABELS,
+  AREA_LABELS,
   titleType,
   sizeLabel,
+  areaLabels,
+  stripHtmlComments,
   planIssue,
   planPullRequest,
   runIssue,

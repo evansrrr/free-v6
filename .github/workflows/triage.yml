@@ -38,8 +38,8 @@ jobs:
             await triage.runIssue({ github, context });
 
   pull_request:
-    # Skip events caused by github-actions[bot] itself (labeler labels, our own
-    # label writes): otherwise each label change would re-trigger triage. Manual
+    # Skip events caused by github-actions[bot] itself (our own label writes):
+    # otherwise each label change would re-trigger triage in a loop. Manual
     # label changes by the maintainer still run (e.g. adding skip-changelog).
     if: github.event_name == 'pull_request_target' && github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
