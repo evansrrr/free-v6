@@ -1,0 +1,1 @@
+temporary smoke-test fixture for triage automation; safe to delete
