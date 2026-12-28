@@ -1,0 +1,37 @@
+name: Stale issues
+
+# Only pokes issues explicitly waiting on the author (status: waiting-author
+# or needs-repro). Accepted / blocked / security / help-wanted issues are
+# exempt, and pull requests are never marked stale or closed automatically.
+on:
+  schedule:
+    - cron: '43 1 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          any-of-issue-labels: 'status: waiting-author,status: needs-repro'
+          exempt-issue-labels: 'security,status: accepted,status: blocked,good first issue,help wanted'
+          days-before-issue-stale: 21
+          days-before-issue-close: 14
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          stale-issue-label: 'status: stale'
+          stale-issue-message: |
+            这个 issue 在等待作者补充信息（复现步骤或回复）已超过 21 天，暂时标记为过期。补充信息或回复后会自动移除过期标记；若再过 14 天仍无回应将被关闭，之后可随时重新打开。
+          close-issue-message: |
+            由于长时间没有新的回复，这个 issue 已自动关闭。如果问题仍然存在，欢迎补充信息后重新打开，或新开一个 issue。
+          remove-stale-when-updated: true
+          operations-per-run: 30
