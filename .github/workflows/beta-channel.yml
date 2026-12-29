@@ -30,10 +30,13 @@ on:
     - cron: '17 1,7,13,19 * * *'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   sync:
+    # Only this job needs to write releases; the workflow default stays read.
+    permissions:
+      contents: write
     # 手动触发/定时触发不看 prerelease 标记：调用方已经明确指定了 tag，定时任务
     # 自己会筛出预发布。事件触发时以 tag 为准（带 '-' 即预发布），不看 release
     # 上那个可被手工改错的复选框——发版脚本标错一次，测试版通道就会断一整轮。
