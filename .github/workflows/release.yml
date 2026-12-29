@@ -23,9 +23,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write        # create the draft release + upload assets
-  id-token: write        # provenance attestation
-  attestations: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -41,6 +39,13 @@ env:
 jobs:
   build-and-release:
     runs-on: windows-latest
+    # Write permissions live at job level (least privilege; top level stays
+    # read-only): create the draft release + upload assets, and mint the
+    # provenance attestation.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     # A full Rust release build plus signing and verification: 90 minutes is
     # generous headroom over the observed ~20; without a bound a hung job
     # burns the runner for the default 360.

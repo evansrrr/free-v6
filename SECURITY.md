@@ -7,8 +7,9 @@
 ## 如何报告
 
 请使用GitHub **Private vulnerability reporting**（仓库Security标签页 ->
-Report a vulnerability）。严重漏洞请勿公开issue，感谢。我们会先私下确认、
-修复并发布advisory后再公开。
+Report a vulnerability，或直接打开
+https://github.com/evansrrr/free-v6/security/advisories/new ）。严重漏洞请勿公开issue，感谢。
+我们会先私下确认、修复并发布advisory后再公开。
 
 请给出：影响、复现步骤、涉及的组件路径、严重级别
 

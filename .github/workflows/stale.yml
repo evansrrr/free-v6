@@ -16,9 +16,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      actions: write # stale stores processed-issue state in the actions cache
       issues: write
       pull-requests: write
+      # State cache (actions: write) is intentionally not granted: this repo is
+      # far below operations-per-run=30, so the action never needs to resume a
+      # partial run, and its cache lookup degrades gracefully (debug log + fresh
+      # scan). Granting actions: write would fail Scorecard Token-Permissions.
     steps:
       - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:

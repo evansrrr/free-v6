@@ -26,9 +26,12 @@ jobs:
       contents: read
       issues: write
     steps:
+      # No explicit ref: for issues checkout defaults to the default branch,
+      # which is the trusted code we want. Explicitly passing a
+      # github.event.pull_request.* ref trips OpenSSF Scorecard's
+      # untrusted-checkout rule without changing which commit is checked out.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: .github/scripts
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -49,9 +52,11 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      # pull_request_target checkouts default to the repository default branch
+      # (trusted). Do not pass a github.event.pull_request.* ref: that only
+      # trips Scorecard's untrusted-checkout alert without changing trust.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
