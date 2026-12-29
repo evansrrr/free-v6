@@ -2,15 +2,25 @@ package appupdate
 
 import (
 	"crypto/ed25519"
+	"encoding/base64"
 	"testing"
 )
 
 // FuzzVerifyWith feeds arbitrary manifest / signature-envelope bytes to the
 // update-manifest verifier (the trust boundary for self-update). It must
-// never panic on malformed envelopes, and a successful verification must be
-// deterministic and impossible without a key set.
+// never panic on malformed envelopes; a valid envelope must verify
+// deterministically and must never verify with an empty key set.
 func FuzzVerifyWith(f *testing.F) {
+	// Deterministic test-only key (all-zero seed) so the seeded valid envelope
+	// below exercises the success path; production keys come from keys.go.
+	priv := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	pub := priv.Public().(ed25519.PublicKey)
+	keySet := map[string]ed25519.PublicKey{"test": pub}
+	manifest := []byte(`{"version":"1.0.0"}`)
+	validEnvelope := "v1.test." + base64.StdEncoding.EncodeToString(ed25519.Sign(priv, manifest))
+
 	seeds := [][2]string{
+		{string(manifest), validEnvelope},
 		{"", ""},
 		{"{\"version\":\"1.0.0\"}", ""},
 		{"{\"version\":\"1.0.0\"}", "garbage"},
@@ -24,11 +34,7 @@ func FuzzVerifyWith(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, manifest, envelope []byte) {
 		_ = EnvelopeKeyID(envelope)
-		keySet := map[string]ed25519.PublicKey{
-			"test": make(ed25519.PublicKey, ed25519.PublicKeySize),
-		}
-		err := VerifyWith(keySet, manifest, envelope)
-		if err != nil {
+		if err := VerifyWith(keySet, manifest, envelope); err != nil {
 			return
 		}
 		if err := VerifyWith(keySet, manifest, envelope); err != nil {

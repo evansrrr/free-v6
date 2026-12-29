@@ -52,9 +52,9 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      # pull_request_target checkout defaults to the PR's base branch (trusted).
-      # Do not pass a github.event.pull_request.* ref: it changes nothing for
-      # pull_request_target and triggers Scorecard's untrusted-checkout alert.
+      # pull_request_target checkouts default to the repository default branch
+      # (trusted). Do not pass a github.event.pull_request.* ref: that only
+      # trips Scorecard's untrusted-checkout alert without changing trust.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

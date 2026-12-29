@@ -20,9 +20,9 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      # Default checkout only: default branch for issues, PR base branch for
-      # pull_request_target. Passing a github.event.pull_request.* ref would
-      # trip Scorecard's untrusted-checkout alert without changing the code.
+      # Default checkout only: default branch for both events (trusted code).
+      # Passing a github.event.pull_request.* ref would trip Scorecard's
+      # untrusted-checkout alert without changing which branch is trusted.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
