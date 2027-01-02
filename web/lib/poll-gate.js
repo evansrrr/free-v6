@@ -4,7 +4,9 @@
  *
  * 两个不同的"隐藏"概念：
  *   - hidden        = 浏览器 visibilityState（真正后台页；现状保持不变）
- *   - pageActive    = 宿主窗口可见且未最小化（Rust SetIsVisible 同步；浏览器预览恒 true）
+ *   - pageActive    = 宿主窗口可见（最小化保持 true，收集与绘制不暂停；
+ *                     仅托盘隐藏/静默启动为 false。Rust SetIsVisible 同步；
+ *                     浏览器预览恒 true）
  *
  * 关键安全约束：/status 同时承担"首次连上补查 + 自动启动"决策，helper 冷启动
  * 需要 0.3–2.9 s 才监听。pageActive=false 时只有在会话已经完全落定后才允许

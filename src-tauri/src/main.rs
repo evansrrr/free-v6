@@ -130,19 +130,28 @@ static WEBVIEW_ACTIVE_LOCK: Mutex<()> = Mutex::new(());
 fn current_webview_active(app: &tauri::AppHandle) -> bool {
     app.get_webview_window("main")
         .map(|window| {
-            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+            freev6_desktop::webview_active(
+                window.is_visible().unwrap_or(false),
+                window.is_minimized().unwrap_or(false),
+            )
         })
         .unwrap_or(false)
 }
 
 /// MUST run on the Tauri main thread: window getters, `with_webview` and `eval`
-/// then execute inline, so a hide/minimize handled on the main thread cannot
+/// then execute inline, so a hide handled on the main thread cannot
 /// interleave between reading the state and applying it.
 fn reconcile_webview_active_on_main(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let active = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+    // Policy (freev6_desktop::webview_active): tray-only/hidden pauses the
+    // WebView; minimized stays active so traffic collection and the chart
+    // keep running in real time.
+    let active = freev6_desktop::webview_active(
+        window.is_visible().unwrap_or(false),
+        window.is_minimized().unwrap_or(false),
+    );
     let _guard = WEBVIEW_ACTIVE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -896,10 +905,14 @@ fn main() {
                     }
                 }
             }
-            // OS-driven minimize/restore (taskbar button, Win+Down, Win+M,
-            // taskbar preview close, Alt+Tab) never goes through our commands;
-            // both transitions emit Resized. Explicit hide/show paths call
-            // reconcile_webview_active directly because they do not.
+            // OS-driven window geometry changes (taskbar button, Win+Down,
+            // Win+M, taskbar preview close, Alt+Tab) never go through our
+            // commands and emit Resized. Minimize/restore no longer flips the
+            // active state (minimized keeps collecting + drawing), but the
+            // reconcile stays as a safety net: it re-derives from the live
+            // window and dedupes to a no-op when nothing changed. Explicit
+            // hide/show paths call reconcile_webview_active directly because
+            // they do not emit Resized.
             tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::Resized(_),
