@@ -25,7 +25,8 @@ const state = {
   usbInfo: null,
   // FAB 忙碌指示：'starting'|'stopping' 期间 setRunning 不覆盖按钮文字
   transition: null,
-  // B1：窗口是否真正活跃（可见且未最小化）。Rust 侧 SetIsVisible 同步下发；
+  // B1：窗口是否真正活跃（宿主窗口可见；最小化保持活跃，仅托盘隐藏/静默
+  // 启动为 false）。Rust 侧 SetIsVisible 同步下发；
   // 浏览器预览/宿主未响应时保持 true（旧行为）。
   pageActive: true,
   // 启动完成后的自动延迟测试延后到接入点页可见时再跑（不隐藏窗口打 28 个探测）
@@ -989,11 +990,12 @@ async function handleTrayQuit() {
 }
 window.handleTrayQuit = handleTrayQuit;
 
-// B1：Rust 在 SetIsVisible(false/true) 同步下发窗口活跃态（静默启动/最小化/
-// 托盘隐藏/恢复）。暂停只跳过"发请求的入口"：累计计数器语义保证恢复后一次
-// 补差仍精确入账（traffic.js elapsed 归一化）；暂停前先把流量统计落盘。
-// 连接器/启动决策未落定时由 PollGate.shouldPollStatus 保持状态轮询，防止
-// 静默启动 + 自动运行永远等不到首次 /status 成功。
+// B1：Rust 在 SetIsVisible(false/true) 同步下发窗口活跃态（静默启动/
+// 托盘隐藏/恢复）。最小化不再暂停：流量收集与图表绘制实时继续，只有窗口
+// 隐藏（仅保留托盘）才暂停。暂停只跳过"发请求的入口"：累计计数器语义保证
+// 恢复后一次补差仍精确入账（traffic.js elapsed 归一化）；暂停前先把流量统计
+// 落盘。连接器/启动决策未落定时由 PollGate.shouldPollStatus 保持状态轮询，
+// 防止静默启动 + 自动运行永远等不到首次 /status 成功。
 window.__freev6SetActive = function (active) {
   activeStateGen += 1;
   const next = active !== false;
@@ -4398,8 +4400,9 @@ function init() {
   let lastVisibilityRefresh = 0;
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
-    // B1：宿主已判为不活跃（最小化/隐藏）时，WebView2 的可见性抖动不能把轮询
-    // 重新拉起来；恢复由 Rust 的 __freev6SetActive(true) 统一补刷。
+    // B1：宿主已判为不活跃（托盘隐藏/静默启动）时，WebView2 的可见性抖动不能
+    // 把轮询重新拉起来；恢复由 Rust 的 __freev6SetActive(true) 统一补刷。
+    // 最小化保持 pageActive=true，轮询不中断。
     if (state.pageActive === false) return;
     const now = Date.now();
     if (now - lastVisibilityRefresh < 500) return;

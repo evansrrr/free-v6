@@ -32,6 +32,23 @@ pub fn transition_active_state(current: u8, active: bool) -> (u8, bool) {
     (next, current != next)
 }
 
+/// B1 active-state policy: which window states keep the WebView active
+/// (rendering + JS polling).
+///
+/// - Tray-only (`visible == false`, incl. silent start): inactive —
+///   `SetIsVisible(false)` + JS polling pause. This is the CPU/GPU saving
+///   path (measured: minimized-visible CPU 4-7% -> hidden 0.1%).
+/// - Minimized (`visible == true && minimized == true`): active — the user
+///   wants traffic collection and chart drawing to continue in real time
+///   while minimized, so the controller stays IsVisible=true (measured:
+///   WebView2 keeps rendering and rAF is not throttled while minimized).
+///
+/// `minimized` stays in the signature so call sites read unambiguously;
+/// only visibility drives the decision.
+pub fn webview_active(visible: bool, _minimized: bool) -> bool {
+    visible
+}
+
 #[cfg(test)]
 mod active_state_tests {
     use super::*;
@@ -48,6 +65,14 @@ mod active_state_tests {
         assert_eq!(transition_active_state(ACTIVE_STATE_OFF, false), (ACTIVE_STATE_OFF, false));
         assert_eq!(transition_active_state(ACTIVE_STATE_ON, false), (ACTIVE_STATE_OFF, true));
         assert_eq!(transition_active_state(ACTIVE_STATE_OFF, true), (ACTIVE_STATE_ON, true));
+    }
+
+    #[test]
+    fn active_policy_keeps_minimized_live_and_pauses_tray_only() {
+        assert!(webview_active(true, false)); // shown
+        assert!(webview_active(true, true)); // minimized: keep collecting + drawing
+        assert!(!webview_active(false, false)); // tray-only: pause
+        assert!(!webview_active(false, true)); // hidden while minimized: pause
     }
 }
 
