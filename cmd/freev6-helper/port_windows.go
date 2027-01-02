@@ -37,12 +37,16 @@ func killProcess(pid int) error {
 // the kernel, so unlike `tasklist` there is no localized column layout and no
 // stdout that another tool could poison. The substring covers the installed
 // (freev6-helper.exe) and dev sidecar (freev6-helper-<triple>.exe) names.
-func isHelperPID(pid int) bool {
+//
+// A lookup failure is returned as an error, never collapsed into false: an
+// unreadable live helper must fail closed (surface the bind error) instead of
+// being mistaken for a foreign squatter and shadowed by a second helper.
+func lookupHelperPID(pid int) (bool, error) {
 	path, err := processImagePath(uint32(pid))
 	if err != nil {
-		return false
+		return false, err
 	}
-	return strings.Contains(strings.ToLower(path), "freev6-helper")
+	return strings.Contains(strings.ToLower(path), "freev6-helper"), nil
 }
 
 // isOrphaned reports whether the holder's desktop parent is gone (the Task

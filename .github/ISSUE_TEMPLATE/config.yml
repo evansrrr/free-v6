@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用问题 / 交流讨论
+    url: https://github.com/evansrrr/free-v6/discussions
+    about: 使用疑问、配置交流、经验分享请到 Discussions。
+  - name: 安全漏洞（私下披露）
+    url: https://github.com/evansrrr/free-v6/security/advisories/new
+    about: 请勿在公开 issue 中披露漏洞细节；请通过私密安全通告提交，流程见 SECURITY.md。

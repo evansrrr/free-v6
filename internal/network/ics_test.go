@@ -97,6 +97,9 @@ func TestBuildHotspotDetectCommandAndParse(t *testing.T) {
 	if !strings.Contains(cmd, "'"+DefaultHotspotGateway+"'") {
 		t.Fatalf("detect command must embed gateway literal:\n%s", cmd)
 	}
+	if !strings.Contains(cmd, "$mgr.TetheringOperationalState") || strings.Contains(cmd, ".TetheringState") {
+		t.Fatalf("detect command must read the real WinRT TetheringOperationalState member:\n%s", cmd)
+	}
 	status, err := ParseHotspotStatus([]byte(`{"active":true,"privateAlias":"Local Area Connection* 3","privateIP":"192.168.137.1","tethering":false}`))
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +161,7 @@ func TestBuildICSRestoreScript(t *testing.T) {
 }
 
 // WinRT 切换脚本：改绑目标必须是 TunDeviceName 字面量（回归：字符串拼接
-// 曾把 Go 表达式原样写进 PowerShell）；成败以 TetheringState 轮询为准，
+// 曾把 Go 表达式原样写进 PowerShell）；成败以 TetheringOperationalState 轮询为准，
 // 绝不读异步 op 的 .Status/GetResults（部分机器上该属性为空，曾把进行中
 // 的启动误判为“启动热点未完成”的假失败）；定位失败必须发生在停止之前。
 func TestBuildWinRTSwitchScript(t *testing.T) {
@@ -204,7 +207,7 @@ func TestBuildWinRTSwitchScript(t *testing.T) {
 	if !strings.Contains(script, "$stage = 'recovered'") {
 		t.Fatal("switch script must mark a successful in-script rollback")
 	}
-	for _, expected := range []string{"StartTetheringAsync", "StopTetheringAsync", "originalProfile", "TetheringState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace"} {
+	for _, expected := range []string{"StartTetheringAsync", "StopTetheringAsync", "originalProfile", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace"} {
 		if !strings.Contains(script, expected) {
 			t.Errorf("winrt switch missing %q", expected)
 		}
@@ -215,7 +218,7 @@ func TestBuildWinRTSwitchScript(t *testing.T) {
 		t.Fatal("switch script must fall back to gateway IP probing when state reads are empty")
 	}
 	if strings.Contains(script, "Wait-Op") || strings.Contains(script, "op2.Status") || strings.Contains(script, ".GetResults") {
-		t.Fatal("switch script must judge by TetheringState polling, never by async op .Status/GetResults")
+		t.Fatal("switch script must judge by TetheringOperationalState polling, never by async op .Status/GetResults")
 	}
 	// 先定位 tunP（含 not-found 抛错），再发生任何停止动作：否则热点
 	// 停了之后才发现目标不存在，就没人把它拉起来。
@@ -232,6 +235,23 @@ func TestBuildWinRTSwitchScript(t *testing.T) {
 	// 留在关闭状态。
 	if !strings.Contains(script, "CreateFromConnectionProfile($origP).StartTetheringAsync()") {
 		t.Fatal("switch rollback must reuse the resolved upstream profile object")
+	}
+	// P1：缓存 manager 可能不承载热点（网关探测判活来自别的配置）。停止后必须
+	// 等确认关闭；未确认时逐个配置补停再等，仍确认不了必须在 Start TUN 前
+	// 按失败退出，不能带着仍开着的旧热点去启动 TUN（网关会让 Wait-Up 假成功）。
+	stopOk := strings.Index(script, "$stopConfirmed = Wait-Heat 'Down' 40")
+	retryStop := strings.Index(script, "$stopConfirmed = Wait-Heat 'Down' 25")
+	stopFail := strings.Index(script, "热点未确认停止")
+	startStage := strings.Index(script, "$stage = 'starting'")
+	startTun := strings.Index(script, "CreateFromConnectionProfile($tunP).StartTetheringAsync()")
+	if stopOk < 0 || retryStop < 0 || stopFail < 0 || startStage < 0 || startTun < 0 {
+		t.Fatalf("switch stop confirmation missing (ok=%d retry=%d fail=%d stage=%d start=%d)", stopOk, retryStop, stopFail, startStage, startTun)
+	}
+	if !(stopOk < retryStop && retryStop < stopFail && stopFail < startStage && startStage < startTun) {
+		t.Fatalf("switch must confirm stop (with per-profile fallback) before starting TUN (ok=%d retry=%d fail=%d stage=%d start=%d)", stopOk, retryStop, stopFail, startStage, startTun)
+	}
+	if strings.Count(script, "foreach ($p in $profiles)") < 3 {
+		t.Error("switch needs both the initial per-profile fallback and the unconfirmed-stop retry over all profiles")
 	}
 }
 
@@ -267,13 +287,62 @@ func TestBuildWinRTRestoreScript(t *testing.T) {
 	if !strings.Contains(script, "'WLAN'") {
 		t.Fatalf("restore must embed original profile:\n%s", script)
 	}
-	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress"} {
+	for _, expected := range []string{"not-running", "restarted", "StartTetheringAsync", "TetheringOperationalState", "Wait-Heat", DefaultHotspotGateway, "IsNullOrWhiteSpace", "Get-NetIPAddress", "Get-SettledHeatState", "Wait-HeatSettled 75", "indeterminate", "stop-not-confirmed", "$downConfirmed = Wait-Heat 'Down' 40", "$downConfirmed = Wait-Heat 'Down' 25"} {
 		if !strings.Contains(script, expected) {
 			t.Errorf("winrt restore missing %q", expected)
 		}
 	}
+	// P1：停下绑在 TUN 上的热点后必须确认关闭；未确认时逐个配置补停再等，
+	// 仍确认不了就 stop-not-confirmed，不再 Start 目标上游（旧热点若仍在原处，
+	// 网关会让 Wait-Up 假成功，留下死热点）。
+	stopCheck := strings.Index(script, "$downConfirmed = Wait-Heat 'Down' 40")
+	stopNotConfirmed := strings.Index(script, "$reason = 'stop-not-confirmed")
+	startTarget := strings.Index(script, "CreateFromConnectionProfile($target).StartTetheringAsync()")
+	guardStart := strings.Index(script, "if ($reason -eq '') {\n        try { $null = $tm::CreateFromConnectionProfile($target).StartTetheringAsync() }")
+	if stopCheck < 0 || stopNotConfirmed < 0 || startTarget < 0 || guardStart < 0 || !(stopCheck < stopNotConfirmed && stopNotConfirmed < startTarget) {
+		t.Fatalf("restore must confirm stop before starting the target profile (check=%d notConfirmed=%d guard=%d start=%d)", stopCheck, stopNotConfirmed, guardStart, startTarget)
+	}
 	if strings.Contains(script, "Wait-Op") || strings.Contains(script, "op2.Status") || strings.Contains(script, ".GetResults") {
-		t.Fatal("restore script must judge by TetheringState polling, never by async op .Status/GetResults")
+		t.Fatal("restore script must judge by TetheringOperationalState polling, never by async op .Status/GetResults")
+	}
+	// not-running 只能在状态落定后写入：等待超时的 indeterminate 不能被
+	// 随后的 if (-not $up) 覆盖，否则过渡态又会被当成「本就关闭」。
+	if !strings.Contains(script, "if ($reason -eq '' -and -not $up) { $reason = 'not-running' }") {
+		t.Fatal("restore must only report not-running once the state has settled")
+	}
+	if strings.Contains(script, "if (-not $up) { $reason = 'not-running' }") {
+		t.Fatal("restore must not treat an unsettled/indeterminate state as not-running")
+	}
+	// 等待落定必须发生在任何停止/启动动作之前；成功分支只分类等待返回的
+	// 那次落定观测（$settled），绝不再调 Test-HeatUp / Get-HeatState 重读
+	// —— 两次读取之间从 On 滑到 InTransition/Unknown 会被误报 not-running。
+	waitCall := strings.Index(script, "$settled = Wait-HeatSettled 75")
+	settleNull := strings.Index(script, "if ($null -eq $settled) {")
+	settleReason := strings.Index(script, "$reason = 'indeterminate (final: ' + (Get-HeatState) + ')'")
+	classifyUp := strings.Index(script, "  $up = ($settled -eq 'On')")
+	notRunning := strings.Index(script, "if ($reason -eq '' -and -not $up) { $reason = 'not-running' }")
+	firstAction := strings.Index(script, "StopTetheringAsync")
+	if waitCall < 0 || settleNull < 0 || settleReason < 0 || classifyUp < 0 || notRunning < 0 || firstAction < 0 {
+		t.Fatalf("restore settle decision missing (wait=%d null=%d reason=%d classify=%d notRunning=%d firstAction=%d)", waitCall, settleNull, settleReason, classifyUp, notRunning, firstAction)
+	}
+	if !(waitCall < settleNull && settleNull < settleReason && settleReason < classifyUp && classifyUp < notRunning && notRunning < firstAction) {
+		t.Fatalf("restore must classify the settled observation before touching tethering (wait=%d null=%d reason=%d classify=%d notRunning=%d firstAction=%d)", waitCall, settleNull, settleReason, classifyUp, notRunning, firstAction)
+	}
+	// 落定等待之后到第一个停止/启动动作之间不得再重读状态做判定。
+	// （indeterminate 诊断里的 Get-HeatState 只拼进错误原因，不参与分类。）
+	decision := script[classifyUp:firstAction]
+	for _, reRead := range []string{"Test-HeatUp", "Get-HeatState", "Get-SettledHeatState", "Wait-HeatSettled", "Test-HeatDown"} {
+		if strings.Contains(decision, reRead) {
+			t.Errorf("restore decision after the settled wait must not re-read via %s:\n%s", reRead, decision)
+		}
+	}
+	// 等待返回值本身就是分类依据：落定后的非 On（Off 或确认关闭空串）才
+	// not-running；$null（超时）只写 indeterminate，绝不能落到 not-running。
+	if strings.Contains(script, "$settled -eq $false") || strings.Contains(script, "if ($settled)") {
+		t.Error("restore must not coerce the settled observation to bool (an empty string is a confirmed Off, not a timeout)")
+	}
+	if got := strings.Count(script[waitCall:firstAction], "Wait-HeatSettled"); got != 1 {
+		t.Errorf("restore must call Wait-HeatSettled exactly once between the wait and the first action, got %d occurrences", got)
 	}
 	// 单引号注入防护
 	script = BuildWinRTRestoreScript("it's wlan")
@@ -384,6 +453,98 @@ func TestBuildWinRTRecoverScript(t *testing.T) {
 	for _, shared := range []string{"Get-HeatState", "Wait-Heat", "original-profile-missing", "start-failed"} {
 		if !strings.Contains(recoverScript, shared) || !strings.Contains(restoreScript, shared) {
 			t.Fatalf("recover and restore must share %q", shared)
+		}
+	}
+	// 恢复路径同样先等状态落定：过渡态/未知超时后报 indeterminate（而非
+	// 当成关闭就直接拉起），RecoverWinRT 据此返回错误、快照保留到下次自愈。
+	for _, expected := range []string{"Get-SettledHeatState", "$settled = Wait-HeatSettled 75", "if ($null -eq $settled) {", "$reason = 'indeterminate (final: ' + (Get-HeatState) + ')'", "$up = ($settled -eq 'On')"} {
+		if !strings.Contains(recoverScript, expected) {
+			t.Errorf("recover script missing settled-state wait %q", expected)
+		}
+	}
+	if strings.Contains(recoverScript, "if ($reason -eq '' -and -not $up)") {
+		t.Fatal("recover script must not adopt the restore-only not-running skip")
+	}
+	settleWait := strings.Index(recoverScript, "$settled = Wait-HeatSettled 75")
+	classifyUp := strings.Index(recoverScript, "$up = ($settled -eq 'On')")
+	firstAction := strings.Index(recoverScript, "StopTetheringAsync")
+	if settleWait < 0 || classifyUp < 0 || firstAction < 0 || !(settleWait < classifyUp && classifyUp < firstAction) {
+		t.Fatalf("recover must wait for a settled state and classify it before stopping/starting tethering (settleWait=%d classifyUp=%d firstAction=%d)", settleWait, classifyUp, firstAction)
+	}
+	decision := recoverScript[classifyUp:firstAction]
+	for _, reRead := range []string{"Test-HeatUp", "Get-HeatState", "Get-SettledHeatState", "Wait-HeatSettled", "Test-HeatDown"} {
+		if strings.Contains(decision, reRead) {
+			t.Errorf("recover decision after the settled wait must not re-read via %s:\n%s", reRead, decision)
+		}
+	}
+	if got := strings.Count(recoverScript[settleWait:firstAction], "Wait-HeatSettled"); got != 1 {
+		t.Errorf("recover must call Wait-HeatSettled exactly once between the wait and the first action, got %d occurrences", got)
+	}
+}
+
+// P0-2：Wait-Heat 的每个 tick 以前都对全部连接配置重新
+// CreateFromConnectionProfile 并读 TetheringOperationalState（本机 27 条 ~0.5 s/tick），
+// 再加 500 ms sleep，是停止 4–18 s 长尾的主因。现在只轮询脚本已缓存的
+// 目标 manager，tick 200 ms；各阶段 ticks 等比放大，总预算不变。
+func TestWinRTHeatPollingUsesCachedTargetManagersAndShortTick(t *testing.T) {
+	scripts := map[string]string{
+		"switch":  BuildWinRTSwitchScript("USTB-Student 2"),
+		"restore": BuildWinRTRestoreScript("USTB-Student 2"),
+		"recover": BuildWinRTRecoverScript("USTB-Student 2"),
+	}
+	for name, script := range scripts {
+		if !strings.Contains(script, "foreach ($m in $heatMgrs)") {
+			t.Errorf("%s: Get-HeatState must iterate the cached target managers", name)
+		}
+		if !strings.Contains(script, "Start-Sleep -Milliseconds 200") {
+			t.Errorf("%s: Wait-Heat tick must be 200 ms", name)
+		}
+		if strings.Contains(script, "Start-Sleep -Milliseconds 500") {
+			t.Errorf("%s: old 500 ms tick must be gone", name)
+		}
+		if strings.Contains(script, "CreateFromConnectionProfile($p).TetheringOperationalState") {
+			t.Errorf("%s: per-tick manager creation must be gone", name)
+		}
+		if strings.Contains(script, ".TetheringState") || !strings.Contains(script, "$m.TetheringOperationalState") {
+			t.Errorf("%s: heat polling must read the real WinRT TetheringOperationalState member", name)
+		}
+		// 缓存的两个 manager 可能都不知道真实热点挂在另一条配置上：它们报 Off
+		// 或读空时，在线网关必须仍把状态判成 On（见 Windows 行为测试；过渡态
+		// 不在此列，保持原样返回）。
+		if !strings.Contains(script, `if ($found -eq '' -or $found -eq 'Off') {`) ||
+			!strings.Contains(script, "if (Test-HeatGateway) { return 'On' }") {
+			t.Errorf("%s: live gateway evidence must override cached Off/unknown states", name)
+		}
+	}
+
+	// 目标 manager：switch 缓存原上游与 TUN；restore/recover 缓存 TUN 与目标上游。
+	for name, script := range scripts {
+		if !strings.Contains(script, "$heatMgrs = @(") {
+			t.Errorf("%s: script must build the target manager list", name)
+		}
+	}
+	switchScript := scripts["switch"]
+	for _, want := range []string{
+		"$heatMgrs = @($origMgr, $tunMgr)",
+		"$origMgr.StopTetheringAsync()",
+		"Wait-Heat 'Down' 40",                                  // 40 * 200ms = 8s
+		"Wait-Heat 'Up' 100",                                   // 100 * 200ms = 20s
+		"Wait-Heat 'Up' 50",                                    // 50 * 200ms = 10s（回滚）
+		"CreateFromConnectionProfile($p).StopTetheringAsync()", // 缓存 manager 不可用时的旧兜底
+	} {
+		if !strings.Contains(switchScript, want) {
+			t.Errorf("winrt switch missing %q", want)
+		}
+	}
+	tetherScript := scripts["restore"]
+	for _, want := range []string{
+		"$heatMgrs = @($tunMgr, $targetMgr)",
+		"$tunMgr.StopTetheringAsync()",
+		"Wait-Heat 'Down' 40", // 8s
+		"Wait-Heat 'Up' 75",   // 75 * 200ms = 15s
+	} {
+		if !strings.Contains(tetherScript, want) {
+			t.Errorf("winrt restore missing %q", want)
 		}
 	}
 }

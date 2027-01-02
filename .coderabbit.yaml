@@ -1,0 +1,28 @@
+# CodeRabbit configuration (schema v2).
+# Advisory AI review only: CodeRabbit is never a required status check and
+# never merges or tags releases. See docs.github workflow notes in the
+# maintainer docs (local, not tracked).
+# Reference: https://docs.coderabbit.ai/reference/configuration
+language: zh-CN
+early_access: false
+
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    drafts: false
+    # Free OSS quota is consumed per push; review once automatically and let
+    # maintainers trigger re-reviews with `@coderabbitai review`.
+    auto_incremental_review: false
+    auto_pause_after_reviewed_commits: 5
+    ignore_usernames:
+      - dependabot[bot]
+      - github-actions[bot]
+  path_filters:
+    - '!**/*.lock'
+    - '!**/*.min.js'
+  auto_apply_labels: false
+  suggested_labels: true
+
+chat:
+  auto_reply: true

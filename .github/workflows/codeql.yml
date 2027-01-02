@@ -1,0 +1,74 @@
+name: CodeQL
+
+# Advanced setup replaces CodeQL "default setup" because default setup does
+# not run on Dependabot pull requests (GitHub limitation), which left every
+# dependency PR with a neutral "configurations not found" CodeQL check and
+# no PR-level analysis at all.
+#
+# Languages, build modes and analysis categories mirror the former default
+# setup so existing alerts and PR comparisons stay valid:
+#   * go: autobuild, everything else: build-mode none
+#   * category "/language:<lang>" for each analysis
+#
+# Prerequisites: disable default setup in
+# Settings -> Advanced Security -> CodeQL analysis ("Switch to advanced" or
+# "Disable CodeQL"). GitHub rejects SARIF uploads from this workflow while
+# default setup is enabled.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '30 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: go
+            build-mode: autobuild
+          - language: javascript-typescript
+            build-mode: none
+          - language: python
+            build-mode: none
+          - language: rust
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Go autobuild runs `go build ./...`; install the toolchain pinned by
+      # go.mod instead of relying on whatever Go the runner image ships.
+      - if: matrix.language == 'go'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: '/language:${{ matrix.language }}'

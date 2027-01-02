@@ -13,6 +13,12 @@ import (
 // 完成：FreeV6TUN 连接存在才能显式禁用其共享角色。失败返回错误，调用方
 // 保留快照、下次启动免流前自愈还原。
 //
+// winrt 路径只跑 RestoreWinRT：切换时没有直接改过 HNetShare 角色（经典 ICS
+// 尝试失败会先就地回滚，之后才走 WinRT 兜底），重启 tethering 时 Windows
+// 自己会收回 TUN 的共享并把热点角色恢复原样；以前无条件追加的
+// RestoreICSSharing 是第二个 PowerShell + COM 枚举（~250ms 起步），属于
+// 白跑的固定税。ics / pending 路径仍照旧还原 HNetShare 角色。
+//
 // 停止流程只用这个入口：网卡 DNS 全程没被改过，没有需要还原的东西。
 func RestoreHotspot(ctx context.Context, snapshot Snapshot) error {
 	if snapshot.Hotspot == nil || !snapshot.Hotspot.Applied {
@@ -20,12 +26,13 @@ func RestoreHotspot(ctx context.Context, snapshot Snapshot) error {
 	}
 	var issues []string
 	if snapshot.Hotspot.Path == "winrt" {
-		if err := RestoreWinRT(ctx, snapshot.Hotspot.OriginalProfile); err != nil {
+		if err := winRTRestore(ctx, snapshot.Hotspot.OriginalProfile); err != nil {
 			issues = append(issues, err.Error())
 		}
-	}
-	if err := RestoreICSSharing(ctx, snapshot); err != nil {
-		issues = append(issues, err.Error())
+	} else {
+		if err := restoreICSSharing(ctx, snapshot); err != nil {
+			issues = append(issues, err.Error())
+		}
 	}
 	if len(issues) > 0 {
 		return fmt.Errorf("%s", strings.Join(issues, "; "))
@@ -62,9 +69,10 @@ func RestoreLeftoverSnapshot(ctx context.Context, snapshot Snapshot) error {
 	}
 }
 
-// 自愈专用的两个可替换入口，便于用例在不碰真实热点/COM 的前提下断言「自愈
-// 走的是会拉起关闭热点的恢复路径，而不是停止路径的严格还原」。
+// 可替换的副作用入口：用例在不碰真实热点/COM 的前提下断言停止与自愈各走
+// 哪条还原路径（winrt 只还原 tethering；经典/占位路径还原 ICS 角色）。
 var (
+	winRTRestore      = RestoreWinRT
 	winRTRecover      = RecoverWinRT
 	restoreICSSharing = RestoreICSSharing
 )

@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,6 +98,43 @@ func TestShutdownRunsOnceAndExits(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(calls); got != 1 {
 		t.Fatalf("cleanup must run exactly once, calls=%d", got)
+	}
+}
+
+// 阶段分解必须逐项出现：排障时要能一眼看出慢在还原、等锁还是清理。
+func TestFormatStopStagesListsEveryStage(t *testing.T) {
+	result := lifecycle.Result{
+		RestoreStage: 1234 * time.Millisecond,
+		LockWait:     5 * time.Millisecond,
+		TunStage:     2300 * time.Millisecond,
+		CoreWait:     140 * time.Millisecond,
+		CleanupStage: 480 * time.Millisecond,
+		Elapsed:      4159 * time.Millisecond,
+	}
+	line := formatStopStages(result)
+	if !strings.HasPrefix(line, "helper: stop: stages ") {
+		t.Fatalf("line must keep the helper: stop: prefix so helper.log readers find it: %q", line)
+	}
+	for _, want := range []string{
+		"restore=1.234s", "lock=5ms", "tun=2.3s", "core=140ms", "cleanup=480ms", "total=4.159s",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("missing %q in %q", want, line)
+		}
+	}
+	for _, key := range []string{"restore", "lock", "tun", "core", "cleanup", "total"} {
+		if strings.Count(line, key+"=") != 1 {
+			t.Errorf("key %q must appear exactly once in %q", key, line)
+		}
+	}
+}
+
+// 阶段耗时的零值也要照常成行：没有 TUN 步骤的停止同样需要分解。
+func TestFormatStopStagesZeroValues(t *testing.T) {
+	line := formatStopStages(lifecycle.Result{Elapsed: 70 * time.Millisecond})
+	want := fmt.Sprintf("restore=0s lock=0s tun=0s core=0s cleanup=0s total=%v", (70 * time.Millisecond).String())
+	if !strings.Contains(line, want) {
+		t.Fatalf("zero-stage line = %q, want it to contain %q", line, want)
 	}
 }
 

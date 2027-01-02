@@ -53,5 +53,31 @@
     return { checked, pillVisible, pillText, pillReady: checked, showButton, buttonLabel, blockedByApp, blockedLog };
   }
 
-  return { decideCoreRow };
+  // decideUsbShare 决定 USB 共享子页的状态行与链接展示（设置开关 + /status 的
+  // 隧道运行态）：未启用 / 已建立 / 未检测到设备 / 建立失败 / 等待启动。
+  function decideUsbShare(input) {
+    const info = input.usbInfo || {};
+    // Only a disabled-aware link: a stale vlessLink from /status must never
+    // re-enable copy/send while USB sharing is switched off.
+    const link = input.usbShare && typeof info.vlessLink === 'string' ? info.vlessLink : '';
+    let statusText = '未启用';
+    if (input.usbShare) {
+      // applied 只在本次免流真的在跑时才算就绪：核心退出后 /status 里可能
+      // 还留着上次的 applied=true，不能继续提示手机去连接。
+      if (info.applied && input.proxyRunning) statusText = '隧道已建立，在手机 VPN 客户端连接即可';
+      else if (info.reason === 'no-device') statusText = '未检测到已授权的 USB 调试设备';
+      else if (info.reason === 'failed') statusText = info.error || '建立隧道失败';
+      else if (!input.proxyRunning) statusText = '启动免流时自动建立隧道';
+      else statusText = '等待建立隧道';
+    }
+    return {
+      statusText,
+      isError: Boolean(input.usbShare && info.reason === 'failed'),
+      showLink: Boolean(link),
+      linkText: link || '启用后生成',
+      canSend: Boolean(link),
+    };
+  }
+
+  return { decideCoreRow, decideUsbShare };
 });

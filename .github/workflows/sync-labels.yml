@@ -1,0 +1,35 @@
+name: Sync labels
+
+# .github/labels.yml is the single source of truth for label definitions.
+# Runs after merge to main; the action reads the file through the GitHub API
+# (no checkout) and creates/updates labels, deleting labels absent from it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/labels.yml'
+      - '.github/workflows/sync-labels.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: sync-labels
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Only main's labels.yml is authoritative; manual dispatch on another
+    # branch must not delete labels defined on main.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: crazy-max/ghaction-github-labeler@092cfbf23c7572d3b5d55be3d667ede3df412e52 # v7.0.0
+        with:
+          files: .github/labels.yml
+          skip-delete: false
+          dry-run: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}

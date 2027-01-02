@@ -500,7 +500,9 @@ type stagedUpdate struct {
 	warning        string
 }
 
-// Cancel 清理本次更新的临时产物。幂等。
+// Cancel 清理本次更新的临时产物。幂等。成功 Commit 也走这里：
+// Install 已把 exe rename 走，Remove 只是 no-op；同时必须注销活阶段登记，
+// 否则被删除后的路径会一直留在保护集合里。
 func (st *stagedUpdate) Cancel() {
 	if st == nil {
 		return
@@ -509,6 +511,7 @@ func (st *stagedUpdate) Cancel() {
 		_ = os.Remove(st.archivePath)
 	}
 	if st.executablePath != "" {
+		unmarkLiveStaged(st.executablePath)
 		_ = os.Remove(st.executablePath)
 	}
 }
@@ -591,6 +594,9 @@ func (s *CoreStore) PrepareUpdate(ctx context.Context, manifest CoreManifest, fo
 	executablePath := executable.Name()
 	_ = executable.Close()
 	staged.executablePath = executablePath
+	// 登记活阶段：从此刻到 Commit/Cancel 之间，任何 Prune/GC 的 sweep 都不得
+	// 因 mtime 超过保留窗口删除它（例如准备完成后长时间等 h.mu/休眠）。
+	markLiveStaged(executablePath)
 	if err := extractArchive(archivePath, executablePath); err != nil {
 		staged.Cancel()
 		if isDiskFull(err) {

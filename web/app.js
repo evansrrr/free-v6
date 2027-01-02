@@ -18,8 +18,18 @@ const state = {
   hotspotShare: false,
   // /status 下报的热点共享运行态（下降沿弹“下次生效”提示用）
   hotspotActive: false,
+  // USB 共享（手机 VPN 经 adb reverse 走免流）：设置开关 + 可选 adb 路径；
+  // usbInfo 是 /status 下报的隧道运行态（applied/reason/vlessLink）。
+  usbShare: false,
+  adbPath: '',
+  usbInfo: null,
   // FAB 忙碌指示：'starting'|'stopping' 期间 setRunning 不覆盖按钮文字
   transition: null,
+  // B1：窗口是否真正活跃（可见且未最小化）。Rust 侧 SetIsVisible 同步下发；
+  // 浏览器预览/宿主未响应时保持 true（旧行为）。
+  pageActive: true,
+  // 启动完成后的自动延迟测试延后到接入点页可见时再跑（不隐藏窗口打 28 个探测）
+  autoDelayPending: false,
   // Update
   updateInfo: null,
   updatePhase: null,
@@ -103,6 +113,34 @@ const { api } = globalThis.FreeV6ApiClient;
 // 状态轮询的单飞（R9-1）：helper 半死时 3s 的 interval 不会把 /status 与
 // /runtime 越叠越多（各 10s 超时），晚到的旧响应也不会再覆盖新状态。
 const { createSingleFlight } = globalThis.FreeV6SingleFlight;
+// 内存卡轮询门控（P0-4）：只在仪表盘且窗口可见时采样 get_memory_usage，
+// 其它视图/隐藏期间定时器空转；切回仪表盘或回到前台时立即补采一次。
+// 与 PollGate 一样对模块缺失/缓存撕裂留兜底，不能让解构报错拖垮整页初始化。
+const {
+  MEMORY_REFRESH_MS,
+  shouldSampleMemory,
+  shouldRefreshOnViewChange,
+} = globalThis.FreeV6MemoryPoll || {
+  MEMORY_REFRESH_MS: 3000,
+  shouldSampleMemory: (activeView, hidden) => activeView === 'dashboard' && !hidden,
+  shouldRefreshOnViewChange: (previousView, nextView) =>
+    previousView !== nextView && nextView === 'dashboard',
+};
+// 轮询门控（P0-2/B1）：纯决策在 lib/poll-gate.js，node:test 覆盖。
+// 取不到模块（脚本缺失/缓存撕裂）时退到旧行为：状态/流量照旧，接入点定时器
+// 不主动门控（仍受 running/helperOnline 门控）。
+const PollGate = globalThis.FreeV6PollGate || {
+  OFF_VIEW_TRAFFIC_MS: 5000,
+  shouldPollStatus: ({ hidden }) => !hidden,
+  shouldPollTraffic: ({ hidden, running }) => !hidden && Boolean(running),
+  shouldPollProxies: ({ hidden, pageActive, helperOnline, running, activeView }) =>
+    !hidden && pageActive !== false && Boolean(helperOnline) && Boolean(running)
+      && activeView === 'proxies',
+  trafficHistoryGap: () => false,
+};
+let pollStatusSingle = null;
+let activeStateGen = 0;
+let lastTrafficPollAt = 0;
 const MAX_LOG = 100;
 const TRAFFIC_POINTS = 60;
 
@@ -246,6 +284,16 @@ function showView(view) {
   // sees the view the user just asked for.
   state.activeView = view;
   if (view === 'settings') preloadSettingsComponents();
+  // 内存卡只在仪表盘显示：从其它视图切回来时立即补采一次，不等 3 s 周期。
+  if (shouldRefreshOnViewChange(oldId, view)) refreshMemorySingle();
+  // 流量轮询按视图降频/立即补样：累计计数器差值保证切换期间不丢账。
+  if (view === 'dashboard') pollTraffic(true);
+  // 接入点数据只在接入点页需要：进入即拉一次（正常停止态函数自行返回），
+  // 并把启动后待跑的自动延迟测试补上（原流量不在隐藏/其它视图打 28 个探测）。
+  if (view === 'proxies') {
+    fetchProxies();
+    maybeRunPendingAutoDelay();
+  }
 
   // A rapid second switch must not leave a third view behind: collapse any
   // view that is neither the one we animate out nor the one we bring in.
@@ -379,11 +427,9 @@ function fabDone() {
 
 /* ── start ── */
 
-// core detect → IPv6 gatekeeper → /proxy/start。
+// core detect → IPv6 check (advisory) → /proxy/start.
 // output { ok: true } or { ok: false, reason, message, detail }：
 //   core    no runtime core detected
-//   offline no internet
-//   net     not cernet2 IPv6
 //   busy    last start still in progress
 //   api     /proxy/start failed
 // auto=true
@@ -411,23 +457,28 @@ async function startProxyFlow(auto = false) {
     } catch (_) { /* 保持上次已知状态 */ }
     if (!state.runtimePresent) return { ok: false, reason: 'core', message: '未检测到运行内核' };
 
-    // IPv6 gate: only works on campus IPv6. Developer mode skips it.
+    // IPv6 check: advisory only. No usable campus IPv6 → remind the user and
+    // still try to start: whether the tunnel really works is decided by
+    // /proxy/start, not by this hint. Developer mode skips the probe.
     if (!state.devMode) {
       if (!auto) addLog('检测本机 IPv6…');
-      let ip = '';
-      let detail = '';
+      let verdict;
       try {
-        ip = await detectPublicIPv6();
+        verdict = await detectPublicIPv6();
       } catch (e) {
-        detail = `（检测失败: ${e.message}）`;
+        verdict = { ip: '', note: '', warning: `IPv6 检测失败（${e.message}）` };
       }
-      if (!ip) {
-        return { ok: false, reason: 'offline', message: `IPv6 检测失败${detail}`, detail };
+      if (verdict.warning) {
+        // Auto-run retries every 5s; emit the same reminder at most once per
+        // automatic session instead of re-toasting/appending on every attempt.
+        if (!auto || autoRun.lastIPv6Warning !== verdict.warning) {
+          if (auto) autoRun.lastIPv6Warning = verdict.warning;
+          addLog(`IPv6 检测提醒：${verdict.warning}（不阻止启动，继续尝试）`);
+          showToast(`IPv6 检测提醒：${verdict.warning}`, 'warning');
+        }
+      } else if (!auto) {
+        addLog(`IPv6 检测通过: ${verdict.ip}${verdict.note ? `（${verdict.note}）` : ''}`);
       }
-      if (!isInCampusIPv6(ip)) {
-        return { ok: false, reason: 'net', message: `当前网络不支持免流${detail}`, detail };
-      }
-      if (!auto) addLog(`IPv6 检测通过: ${ip}${ipv6CheckNote ? `（${ipv6CheckNote}）` : ''}`);
     } else if (!auto) {
       addLog('开发者模式：跳过 IPv6 检测');
     }
@@ -451,7 +502,7 @@ async function startProxyFlow(auto = false) {
     reportHotspotResult(started?.hotspot, auto);
     reportNetworkNotice(started?.network);
     addLog(auto ? '自动启动免流成功' : '免流模式已启动');
-    autoDelayTestAfterStart();
+    scheduleAutoDelayAfterStart();
     return { ok: true };
   } finally {
     startFlowBusy = false;
@@ -495,9 +546,6 @@ function reportStartFailure(res) {
   if (res.reason === 'core') {
     showCoreDialog();
     addLog('启动已取消：未检测到运行内核，请先下载', true);
-  } else if (res.reason === 'net' || res.reason === 'offline') {
-    showNetGateDialog();
-    addLog(`启动已取消：当前网络不支持免流${res.detail || ''}`, true);
   } else {
     addLog(`操作失败: ${res.message}`, true);
     // helper 现在把英文原文放在 detail（port-conflict / warp-register 等），
@@ -526,11 +574,10 @@ function reportStartFailure(res) {
 /* ── 自动运行免流 (设置 → 通用) ──────────────────────────────── */
 
 // 开关打开后：软件被打开（helper 首次连上）即自动尝试启动免流。开机自启动
-// 常落在网络就绪之前，因此离线 / IPv6 探测失败 / 接入凭据未注册都视为
-// “时机未到”，监听 online 事件并按间隔重试；核心缺失、非校园网、启动接口
-// 报错等确定性失败才弹出主窗口交给用户处理。
+// 常落在网络就绪之前，因此接口异常 / 接入凭据未注册都视为“时机未到”，监听
+// online 事件并按间隔重试；核心缺失等确定性失败才弹出主窗口交给用户处理。
 // 每个会话只走一轮：启动成功、失败或用户手动接管（FAB 启动/停止）后不再自动尝试。
-const autoRun = { armed: false, done: false, startupHandled: false, tries: 0, offlineTries: 0, regTries: 0, timer: null, lastWhy: '' };
+const autoRun = { armed: false, done: false, startupHandled: false, tries: 0, offlineTries: 0, regTries: 0, timer: null, lastWhy: '', lastIPv6Warning: '' };
 const AUTO_RUN_RETRY_MS = 5000;
 const AUTO_RUN_MAX_TRIES = 60;       // 短预算：已联网但接口/凭据类瞬态未就绪（≈5 分钟）
 const AUTO_RUN_MAX_OFFLINE = 120;    // 长预算：开机冷启动「时机未到」类（≈10 分钟）
@@ -568,6 +615,7 @@ function maybeArmAutoRun() {
   autoRun.offlineTries = 0;
   autoRun.regTries = 0;
   autoRun.lastWhy = '';
+  autoRun.lastIPv6Warning = '';
   addLog('自动运行免流已就绪');
   // 自动启动期间按钮给过渡态反馈（排队/重试等待显示「启动中…」）
   fabPhase('启动中…');
@@ -616,8 +664,6 @@ async function autoRunFail(res) {
   try { await tauriInvoke('window_show'); } catch (_) { /* 浏览器预览无宿主 */ }
   if (res.reason === 'core') {
     showCoreDialog();
-  } else if (res.reason === 'net') {
-    showNetGateDialog();
   } else {
     // 没有专用弹窗：直接展开日志，让用户看到失败原因
     $('#logDrawer')?.classList.add('open');
@@ -651,12 +697,8 @@ async function runAutoStart() {
     fabDone(); // 成功：按钮定形「停止免流」（setRunning 的文案被过渡态挡住）
     return;
   }
-  // 开机冷启动的「时机未到」用长预算重试：v6 探测失败、此刻 v6 尚非校园
-  // 前缀（网卡半就绪的瞬态假象）都不该一击致命地弹窗放弃。
-  if (res.reason === 'offline' || res.reason === 'net') {
-    autoRunRetry(res.message, true);
-    return;
-  }
+  // 开机冷启动的网络未就绪不在检测阶段拦停（IPv6 检测只是提醒），由
+  // /proxy/start 的真实失败（api）按瞬态错误重试。
   if (res.reason === 'busy' || res.reason === 'helper') {
     autoRunRetry(res.message);
     return;
@@ -674,34 +716,25 @@ async function runAutoStart() {
   await autoRunFail(res);
 }
 
-/* ── IPv6 gate (启动免流前检测) ─────────────────────────────── */
+/* ── IPv6 check (启动免流前的提示性检测) ────────────────────── */
 
 // 判定逻辑全在 web/ipv6gate.js（纯函数，node:test 里跑同一份代码）：
-// 校园前缀、逐地址取舍、放行/拦停全在那里，这里只负责发请求与打日志。
+// 校园前缀、逐地址取舍、提醒文案全在那里，这里只负责发请求与打日志。
 const IPv6Gate = typeof FreeV6IPv6Gate !== 'undefined' ? FreeV6IPv6Gate : null;
-
-function isInCampusIPv6(ip) {
-  return IPv6Gate ? IPv6Gate.isInCampusIPv6(ip) : false;
-}
-
-// 最近一次检测的补充说明（哪张网卡、出站 RTT），只用于日志。
-let ipv6CheckNote = '';
 
 // IPv6 前置检查。helper 只做两件事：列出本机的全局 IPv6（纯本地，微秒级），
 // 再逐个地址绑源做一次 TCP 握手确认"这个地址"能出网（字面量地址，不查 DNS、
 // 不调回显 API）。
 //
-// 放行/拦停的判断在 FreeV6IPv6Gate.decideIPv6Gate（web/ipv6gate.js），这里只
-// 执行它给出的结论：记它要求的日志、把备注写进 ipv6CheckNote、必要时抛出原因。
+// 结论只用于提醒（FreeV6IPv6Gate.decideIPv6Gate，web/ipv6gate.js）：记它要求
+// 的日志，把 warning 交给调用方弹 toast，然后照常启动免流。请求本身失败也
+// 绝不拦停——由调用方把异常折叠成提醒。
 async function detectPublicIPv6() {
-  ipv6CheckNote = '';
   if (!IPv6Gate) throw new Error('检测模块未加载（ipv6gate.js）');
   const res = await api('/ipv6/probe');
   const decision = IPv6Gate.decideIPv6Gate(res);
   for (const message of decision.messages || []) addLog(message);
-  if (decision.action === 'block') throw new Error(decision.error);
-  ipv6CheckNote = decision.note || '';
-  return decision.ip;
+  return { ip: decision.ip || '', note: decision.note || '', warning: decision.warning || '' };
 }
 
 /* ── Dialog layers: focus, inert, Escape ─────────────────────── */
@@ -801,14 +834,6 @@ function installDialogKeyboard() {
     }
     if (e.key === 'Tab') trapDialogTab(e);
   });
-}
-
-function showNetGateDialog() {
-  openDialogLayer($('#netDialogScrim'));
-}
-
-function closeNetGateDialog() {
-  closeDialogLayer($('#netDialogScrim'));
 }
 
 /* ── Missing core (启动免流前的下载引导) ────────────────────── */
@@ -963,6 +988,30 @@ async function handleTrayQuit() {
   quitDirectly();
 }
 window.handleTrayQuit = handleTrayQuit;
+
+// B1：Rust 在 SetIsVisible(false/true) 同步下发窗口活跃态（静默启动/最小化/
+// 托盘隐藏/恢复）。暂停只跳过"发请求的入口"：累计计数器语义保证恢复后一次
+// 补差仍精确入账（traffic.js elapsed 归一化）；暂停前先把流量统计落盘。
+// 连接器/启动决策未落定时由 PollGate.shouldPollStatus 保持状态轮询，防止
+// 静默启动 + 自动运行永远等不到首次 /status 成功。
+window.__freev6SetActive = function (active) {
+  activeStateGen += 1;
+  const next = active !== false;
+  if (state.pageActive === next) return;
+  state.pageActive = next;
+  if (!next) {
+    flushTrafficStats(true);
+    return;
+  }
+  lastTrafficPollAt = 0;
+  if (pollStatusSingle) pollStatusSingle();
+  pollTraffic(true);
+  refreshMemorySingle();
+  if (state.activeView === 'proxies') {
+    fetchProxies();
+    maybeRunPendingAutoDelay();
+  }
+};
 
 /* ── First-run guide (欢迎引导) ─────────────────────────────── */
 
@@ -1307,10 +1356,19 @@ function setMode(mode, persist = true, silent = false) {
 
 // 设置写入代数。PUT /settings 发出时 +1、落定（成功/失败）时再 +1；任何
 // 在写入开始前发出、写入落定前返回的 /status 响应都会对不上代数，其
-// settings 字段整块丢弃。helper 的 /status 每次要拉起 PowerShell 查管理员
-// 权限（数百 ms），这种慢响应携带的还是写入前的旧值——若照单全收，刚拨好
-// 的开关会被旧值拨回去，表现就是「自动运行免流按钮不显示状态切换」。
+// settings 字段整块丢弃。helper 繁忙或被安全软件拖慢时 /status 可能晚于
+// 保存落定才返回，携带的还是写入前的旧值——若照单全收，刚拨好的开关会被
+// 旧值拨回去，表现就是「自动运行免流按钮不显示状态切换」。
 let settingsWriteGen = 0;
+// 写入未落定（已 gen++ 但 PUT 还没成功/失败返回）时，任何 /status 快照都
+// 不回灌设置字段：慢响应携带的可能是写入开始前的旧值，照单全收会把刚拨好
+// 的开关拨回去。
+let settingsWritePending = 0;
+// USB 共享两个字段的"最后确认值"（= 最近一次成功 PUT 时发送的值，或最近
+// 一次轮询从服务器确认的值）。保存失败回滚必须回到确认值，而不是 optimistic
+// 期间被中间编辑覆盖的 state 快照。
+let usbShareConfirmed = null;
+let adbPathConfirmed = null;
 
 function persistSettings() {
   // 失败统一走这里：日志 + 红叉 toast + 隔一个宏任务才返回 false。
@@ -1324,9 +1382,20 @@ function persistSettings() {
   };
   if (!state.helperOnline) return fail('helper 未连接，设置未保存');
   settingsWriteGen += 1;
-  return api('/settings', { method: 'PUT', body: JSON.stringify({ mode: state.mode, campusCidrs: state.cidrs, devMode: state.devMode, autoStart: state.autoStart, silentStart: state.silentStart, autoRunProxy: state.autoRunProxy, hotkeyEnabled: state.hotkeyEnabled, hotspotShare: state.hotspotShare, chainEnabled: state.chain.enabled, cloudEnabled: state.cloud.enabled }) })
-    .then(() => { settingsWriteGen += 1; addLog('设置已保存'); return true; })
-    .catch((e) => { settingsWriteGen += 1; return fail(`保存设置失败: ${e.message}`); });
+  settingsWritePending += 1;
+  // PUT 发送的是整份 state，成功后服务器上的 USB 两个字段就等于此刻快照。
+  const snapshotUsbShare = state.usbShare;
+  const snapshotAdbPath = state.adbPath;
+  return api('/settings', { method: 'PUT', body: JSON.stringify({ mode: state.mode, campusCidrs: state.cidrs, devMode: state.devMode, autoStart: state.autoStart, silentStart: state.silentStart, autoRunProxy: state.autoRunProxy, hotkeyEnabled: state.hotkeyEnabled, hotspotShare: state.hotspotShare, usbShare: state.usbShare, adbPath: state.adbPath, chainEnabled: state.chain.enabled, cloudEnabled: state.cloud.enabled }) })
+    .then(() => {
+      settingsWriteGen += 1;
+      usbShareConfirmed = snapshotUsbShare;
+      adbPathConfirmed = snapshotAdbPath;
+      addLog('设置已保存');
+      return true;
+    })
+    .catch((e) => { settingsWriteGen += 1; return fail(`保存设置失败: ${e.message}`); })
+    .finally(() => { settingsWritePending -= 1; });
 }
 
 /* ── Settings save feedback (toast) ─────────────────────────── */
@@ -1339,10 +1408,11 @@ function showToast(message, type = 'success') {
   const icon = el?.querySelector('.toast-icon');
   if (!el || !text) return;
   text.textContent = message;
-  // 失败提示用红叉（Material Symbols 的 close 字形），成功保持绿勾；
-  // md-icon 的字形来自 light DOM 文本，textContent 直接换字形即可。
-  if (icon) icon.textContent = type === 'error' ? 'close' : 'check_circle';
+  // 失败提示用红叉（Material Symbols 的 close 字形）、提醒用黄色感叹号，
+  // 成功保持绿勾；md-icon 的字形来自 light DOM 文本，textContent 直接换字形即可。
+  if (icon) icon.textContent = type === 'error' ? 'close' : type === 'warning' ? 'warning' : 'check_circle';
   el.classList.toggle('toast-error', type === 'error');
+  el.classList.toggle('toast-warning', type === 'warning');
   el.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
@@ -2054,7 +2124,7 @@ async function refreshBackendState() {
     state.helperOnline = true;
     // helper 刚就绪：公告还没查过的话补查一次（不阻塞后续状态同步）
     ensureNoticeChecked();
-    if (genAtStart === settingsWriteGen) {
+    if (genAtStart === settingsWriteGen && settingsWritePending === 0) {
       state.mode = status.settings?.mode || state.mode;
       state.cidrs = status.settings?.campusCidrs || state.cidrs;
       if (typeof status.settings?.devMode === 'boolean') state.devMode = status.settings.devMode;
@@ -2062,7 +2132,13 @@ async function refreshBackendState() {
       if (typeof status.settings?.silentStart === 'boolean') state.silentStart = status.settings.silentStart;
       if (typeof status.settings?.autoRunProxy === 'boolean') state.autoRunProxy = status.settings.autoRunProxy;
       if (typeof status.settings?.hotkeyEnabled === 'boolean') state.hotkeyEnabled = status.settings.hotkeyEnabled;
+      if (typeof status.settings?.usbShare === 'boolean') state.usbShare = status.settings.usbShare;
+      if (typeof status.settings?.adbPath === 'string') state.adbPath = status.settings.adbPath;
+      // 这份快照落定且没有写入在途：它就是最新的服务器确认值。
+      usbShareConfirmed = state.usbShare;
+      adbPathConfirmed = state.adbPath;
     }
+    state.usbInfo = status.usbShare || null;
 
     setMode(state.mode, false, true);
     setRunning(Boolean(status.proxy?.running));
@@ -2094,6 +2170,12 @@ async function refreshBackendState() {
     state.runtimePresent = false;
     state.runtimeChecked = false;
     updateSettingsUI();
+    if (error && error.code === 'helper-not-ready') {
+      // 新壳：helper 尚未在 stderr 自报绑定端口（冷启动 0.3–2.9s）。不是故障，
+      // 3s 状态轮询会继续重试；不记红字，也不猜端口。
+      addLog('helper 正在启动，等待就绪…');
+      return;
+    }
     // 401 不是"helper 没起来"，而是端口上活着另一个 token 不同的 helper
     // （重复启动/上次遗留的进程，多见于固定端口的老版本壳）。
     if (error.code === 'unauthorized' || error.message === 'unauthorized') {
@@ -2116,8 +2198,9 @@ let trafficIdle = false;
 // stays a plain data object.
 let systemThemeQuery = null;
 
-async function pollTraffic() {
+async function pollTraffic(force = false) {
   if (document.hidden) return;
+  if (state.pageActive === false) return;
   if (!state.proxyRunning) {
     if (trafficIdle) return;
     trafficIdle = true;
@@ -2126,6 +2209,19 @@ async function pollTraffic() {
     return;
   }
   trafficIdle = false;
+
+  // P0-2：流量账本走累计计数器差值（不丢字节）；只在仪表盘 1 Hz，其它视图
+  // 降到 5 s。恢复/切回仪表盘时 force 立即补样。
+  const pollNow = Date.now();
+  if (!force && !PollGate.shouldPollTraffic({
+    pageActive: state.pageActive,
+    hidden: document.hidden,
+    running: state.proxyRunning,
+    activeView: state.activeView,
+    now: pollNow,
+    lastAt: lastTrafficPollAt,
+  })) return;
+  lastTrafficPollAt = pollNow;
 
   // A slow /connections response (many live connections) must not overlap the
   // next tick: two snapshots could be applied out of order and look like a
@@ -2139,11 +2235,12 @@ async function pollTraffic() {
     // mihomo controller connections API. The snapshot also carries the kernel's
     // cumulative counters (uploadTotal/downloadTotal). Use those, never the
     // per-connection sum: a connection disappears from the list when it closes,
-    // so summing live connections loses its last window (and, for connections
-    // shorter than the poll interval, every byte of it).
+    // so summing live connections loses its last window, and, for connections
+    // shorter than the poll interval, every byte of it.
     const resp = await fetch('http://127.0.0.1:9090/connections', {
       headers: controllerHeaders(),
       signal: abort.signal,
+      cache: 'no-store',
     });
     if (!resp.ok) return;
     const data = await resp.json();
@@ -2201,6 +2298,10 @@ function sampleTrafficTotals(upTotal, downTotal) {
 
   // `t` is wall-clock for display/ordering; the rate was normalized with the
   // meter's monotonic clock.
+  //
+  // 隐藏暂停/切页降频后的长间隔：累计差值照常精确入账，但那个平均速率点
+  // 不代表「最近 60 秒」里的某一秒——清空曲线，避免把几分钟均值画成一个点。
+  if (PollGate.trafficHistoryGap(sample.elapsedMs)) state.trafficHistory.length = 0;
   state.trafficHistory.push({ t: Date.now(), up: sample.upRate, down: sample.downRate });
   if (state.trafficHistory.length > TRAFFIC_POINTS) state.trafficHistory.shift();
   state.totalUpload += sample.deltaUp;
@@ -2230,17 +2331,28 @@ function resetTrafficDisplay(clearCounters) {
 /* ── Memory card (dashboard) ───────────────────────────────────── */
 // 数据来自 Rust get_memory_usage（Working Set）。浏览器直接调试时没有
 // Tauri bridge，调用返回 undefined —— 保持占位符，且不写日志以免刷屏。
+// 只在仪表盘且窗口可见时采样（P0-4）；其它页面与隐藏期间不调 IPC，切回
+// 仪表盘/回到前台时由 showView、visibilitychange 立即补一次。
 async function refreshMemory() {
-  if (document.hidden) return;
+  if (state.pageActive === false) return;
+  if (!shouldSampleMemory(state.activeView, document.hidden)) return;
   let usage;
   try {
     usage = await tauriInvoke('get_memory_usage');
   } catch (_) {
     return;
   }
+  // 请求期间切走或窗口隐藏：丢弃这次响应，切回时会重新采样，避免旧值
+  // 在刚切回的仪表盘上闪一下。
+  if (state.pageActive === false) return;
+  if (!shouldSampleMemory(state.activeView, document.hidden)) return;
   if (!usage) return;
   renderMemory(Number(usage.app) || 0, Number(usage.kernel) || 0);
 }
+
+// 单飞：3 s 定时器、切回仪表盘、回到前台可能同时触发；上一轮未落定时
+// 直接跳过（与 pollStatusSingle 同一约定）。
+const refreshMemorySingle = createSingleFlight(refreshMemory);
 
 function renderMemory(appBytes, kernelBytes) {
   const MB = 1024 * 1024;
@@ -2266,7 +2378,17 @@ function renderMemory(appBytes, kernelBytes) {
 }
 
 async function pollStatus() {
-  if (document.hidden) return;
+  // B1/P0-2：pageActive=false 时，只有会话尚未落定（helper 未连上、首次
+  // /status 决策未做、自动启动排队/在途）才继续轮询；否则暂停。
+  if (!PollGate.shouldPollStatus({
+    pageActive: state.pageActive,
+    hidden: document.hidden,
+    helperOnline: state.helperOnline,
+    startupHandled: autoRun.startupHandled,
+    autoArmed: autoRun.armed,
+    transition: state.transition,
+    startFlowBusy,
+  })) return;
   const genAtStart = settingsWriteGen;
   const opGenAtStart = proxyOpGen;
   try {
@@ -2317,7 +2439,7 @@ async function pollStatus() {
     // Not a user setting: the controller secret must follow the helper even
     // while a settings write is in flight, otherwise 9090 calls 401.
     if (typeof status.controllerSecret === 'string') state.controllerSecret = status.controllerSecret;
-    if (genAtStart === settingsWriteGen) {
+    if (genAtStart === settingsWriteGen && settingsWritePending === 0) {
       state.mode = status.settings?.mode || state.mode;
       // campusCidrs used to be synced only by refreshBackendState.
       if (Array.isArray(status.settings?.campusCidrs)) state.cidrs = status.settings.campusCidrs;
@@ -2329,16 +2451,25 @@ async function pollStatus() {
       const nextAutoRunProxy = typeof status.settings?.autoRunProxy === 'boolean' ? status.settings.autoRunProxy : state.autoRunProxy;
       const nextHotkeyEnabled = typeof status.settings?.hotkeyEnabled === 'boolean' ? status.settings.hotkeyEnabled : state.hotkeyEnabled;
       const nextHotspotShare = typeof status.settings?.hotspotShare === 'boolean' ? status.settings.hotspotShare : state.hotspotShare;
-      if (nextDevMode !== state.devMode || nextAutoStart !== state.autoStart || nextSilentStart !== state.silentStart || nextAutoRunProxy !== state.autoRunProxy || nextHotkeyEnabled !== state.hotkeyEnabled || nextHotspotShare !== state.hotspotShare) {
+      const nextUsbShare = typeof status.settings?.usbShare === 'boolean' ? status.settings.usbShare : state.usbShare;
+      const nextAdbPath = typeof status.settings?.adbPath === 'string' ? status.settings.adbPath : state.adbPath;
+      if (nextDevMode !== state.devMode || nextAutoStart !== state.autoStart || nextSilentStart !== state.silentStart || nextAutoRunProxy !== state.autoRunProxy || nextHotkeyEnabled !== state.hotkeyEnabled || nextHotspotShare !== state.hotspotShare || nextUsbShare !== state.usbShare || nextAdbPath !== state.adbPath) {
         state.devMode = nextDevMode;
         state.autoStart = nextAutoStart;
         state.silentStart = nextSilentStart;
         state.autoRunProxy = nextAutoRunProxy;
         state.hotkeyEnabled = nextHotkeyEnabled;
         state.hotspotShare = nextHotspotShare;
+        state.usbShare = nextUsbShare;
+        state.adbPath = nextAdbPath;
         updateSettingsUI();
       }
+      usbShareConfirmed = state.usbShare;
+      adbPathConfirmed = state.adbPath;
     }
+    // USB 共享隧道运行态每轮都同步（不影响设置写入代数）。
+    state.usbInfo = status.usbShare || null;
+    updateUsbShareUI();
     // 热点共享下降沿：仍在共享但 active 掉线 → 弹“下次启动生效”提示，
     // 每次断开只弹一次（hotspotActive 记上次值；停止免流后不弹）。
     const hsStatus = status.hotspot;
@@ -2428,12 +2559,6 @@ function wireEvents() {
 
   // Log drawer
   $('#logsButton')?.addEventListener('click', openLogsDrawer);
-
-  // Unsupported-network dialog: dismiss via button, backdrop or Escape
-  $('#netDialogOk')?.addEventListener('click', closeNetGateDialog);
-  $('#netDialogScrim')?.addEventListener('click', (e) => {
-    if (e.target?.id === 'netDialogScrim') closeNetGateDialog();
-  });
 
   // Missing-core dialog: 下载 / 取消 / 遮罩 / Escape（下载成功后自动关闭）
   $('#coreDialogDownload')?.addEventListener('click', async () => {
@@ -2639,14 +2764,30 @@ function clearProxyList() {
   state.proxyDelays = {};
   state.delaysReady = false;
   state.testingDelay = false;
+  state.autoDelayPending = false;
   resetFab(); // 测试 FAB 若正停在「测试中…」一并复位
   renderNodeGrid();
 }
 
 const PROXIES_TIMEOUT_MS = 3000;
+const DELAY_PROBE_TIMEOUT_MS = 6000;
+
+// 5 s 定时器只负责"开始拉取"的时机：非接入点页/暂停/停止状态直接不请求；
+// 进入接入点页由 showView 立即调用 fetchProxies 补一次。
+function pollProxiesTick() {
+  if (!PollGate.shouldPollProxies({
+    pageActive: state.pageActive,
+    hidden: document.hidden,
+    helperOnline: state.helperOnline,
+    running: state.proxyRunning,
+    activeView: state.activeView,
+  })) return;
+  fetchProxies();
+}
 
 async function fetchProxies() {
   if (document.hidden) return;
+  if (state.pageActive === false) return;
   // 只在免流运行中拉取：停止后 :9090 已死，僵尸实例/时序竞态不得回填列表
   if (!state.helperOnline || !state.proxyRunning) return;
   if (state.proxiesPolling) return;
@@ -2655,15 +2796,24 @@ async function fetchProxies() {
   // 请求会一直挂着，而单飞标志要等它落定才复位——节点列表就此定格到下次刷新。
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROXIES_TIMEOUT_MS);
+  const groupKey = activeProxyGroupKey();
   try {
-    const resp = await fetch('http://127.0.0.1:9090/proxies', {
+    // 只取当前分组：整包 /proxies 46 KB（28 节点详情 + history），单分组端点
+    // 实测 ~0.9 KB。mihomo 的单分组响应直接是 {now, all, ...}；旧核心若仍回
+    // 整包形状，退回 data.proxies[groupKey] 兼容。
+    const resp = await fetch(`http://127.0.0.1:9090/proxies/${encodeURIComponent(groupKey)}`, {
       headers: controllerHeaders(),
       signal: controller.signal,
+      cache: 'no-store',
     });
     if (!resp.ok) return;
     const data = await resp.json();
-    const info = data.proxies?.[activeProxyGroupKey()];
+    const info = data && (typeof data.now === 'string' || Array.isArray(data.all))
+      ? data
+      : data?.proxies?.[groupKey];
     if (!info) return;
+    // 页签在请求在途时切过：这份响应属于旧分组，不能写进新页签的状态
+    if (groupKey !== activeProxyGroupKey()) return;
     state.proxyGroup = {
       now: info.now || '',
       all: info.all || [],
@@ -2673,6 +2823,12 @@ async function fetchProxies() {
   finally {
     clearTimeout(timer);
     state.proxiesPolling = false;
+    // 在途期间切了分组且当前仍在接入点页且可见/可拉：立即补拉当前分组（不缓到下一个 5 s）
+    if (groupKey !== activeProxyGroupKey() && state.activeView === 'proxies'
+        && state.helperOnline && state.proxyRunning
+        && state.pageActive !== false && !document.hidden) {
+      fetchProxies();
+    }
   }
 }
 
@@ -2734,20 +2890,26 @@ function renderNodeGrid() {
   const canPatch = signature === nodeGridSignature
     && el.querySelectorAll('.node-card').length === nodes.length;
   if (canPatch) {
-    // Same names, same order: update only the latency cells. Rebuilding the
-    // whole grid every 5s (and once per delay result) created N² components.
+    // Same names, same order: update only the cells that actually changed.
+    // 5 s 轮询通常一个字节都没变；旧实现对每张卡无条件写 className /
+    // textContent / classList / aria-checked（28 节点 = 每拍 100+ DOM 写）。
     for (const card of el.querySelectorAll('.node-card')) {
       const name = card.dataset.name;
       const view = latencyView(name, { spinner: false });
       const latency = card.querySelector('.node-latency');
       if (latency) {
-        latency.className = `node-latency ${view.cls}`;
-        latency.textContent = view.html;
+        const cls = `node-latency ${view.cls}`;
+        if (latency.className !== cls) latency.className = cls;
+        if (latency.textContent !== view.html) latency.textContent = view.html;
       }
-      card.classList.toggle('testing', view.testing);
+      if (card.classList.contains('testing') !== view.testing) {
+        card.classList.toggle('testing', view.testing);
+      }
       const selected = name === group.now;
-      card.classList.toggle('selected', selected);
-      card.setAttribute('aria-checked', String(selected));
+      if (card.classList.contains('selected') !== selected) {
+        card.classList.toggle('selected', selected);
+        card.setAttribute('aria-checked', String(selected));
+      }
     }
     return;
   }
@@ -2807,8 +2969,9 @@ async function switchProxy(name) {
   }
 }
 
-async function runDelayTest() {
+async function runDelayTest(options = {}) {
   if (state.testingDelay) return;
+  const auto = Boolean(options && options.auto);
   state.testingDelay = true;
   state.proxyDelays = {};
   state.delaysReady = false;
@@ -2835,22 +2998,46 @@ async function runDelayTest() {
   let completed = 0;
   const CONCURRENCY = 6;
   const queue = [...nodes];
+  let pausedForVisibility = false;
 
   async function testNext() {
     // 停止免流会置 testingDelay=false 清空列表：在飞测试立即退出，
-    // 不再往已清空的状态里写过期延迟值、也不再改 FAB 文案
+    // 不再往已清空的状态里写过期延迟值、也不再改 FAB 文案。
+    // 自动测试只在接入点页可见时继续发探测：中途离开/窗口失活就停，
+    // 剩余队列记为 autoDelayPending，切回后补跑（手动测试不受此限）。
     while (queue.length && state.testingDelay) {
+      if (auto && !autoDelayAllowed()) {
+        pausedForVisibility = true;
+        return;
+      }
       const name = queue.shift();
       let delay = 5000;
+      const controller = new AbortController();
+      const probeTimer = setTimeout(() => controller.abort(), DELAY_PROBE_TIMEOUT_MS);
       try {
-        const resp = await fetch(`http://127.0.0.1:9090/proxies/${encodeURIComponent(name)}/delay?timeout=5000&url=http://www.gstatic.com/generate_204`, { headers: controllerHeaders() });
+        const resp = await fetch(`http://127.0.0.1:9090/proxies/${encodeURIComponent(name)}/delay?timeout=5000&url=http://www.gstatic.com/generate_204`, {
+          headers: controllerHeaders(),
+          signal: controller.signal,
+          cache: 'no-store',
+        });
         if (resp.ok) {
           const data = await resp.json();
           delay = data.delay || 5000;
         }
-      } catch (_) { /* 保持 5000 */ }
+      } catch (_) { /* 超时/不可达：保持 5000，不能挂住 worker */ }
+      finally {
+        clearTimeout(probeTimer);
+      }
       // await 期间免流可能已停止 → 迟到结果整条丢弃，不写已清空的状态
       if (!state.testingDelay) return;
+      // 离开可见场景：这条结果丢弃并把节点放回队首，保证每个节点要么被
+      // 记录、要么留在队列里触发 autoDelayPending 续跑（否则别的 worker 把
+      // 队列清空后，这个节点会永远没被测却报告完成）。
+      if (auto && !autoDelayAllowed()) {
+        queue.unshift(name);
+        pausedForVisibility = true;
+        return;
+      }
       state.proxyDelays[name] = delay;
       completed++;
       fabLabel(fab, `测试中 ${completed}/${nodes.length}`);
@@ -2865,6 +3052,15 @@ async function runDelayTest() {
   await Promise.all(workers);
   // 免流已停止（clearProxyList 把 testingDelay 置 false）→ 收尾不再写入
   if (!state.testingDelay) return;
+  if (auto && pausedForVisibility && queue.length > 0) {
+    state.testingDelay = false;
+    state.autoDelayPending = true;
+    resetFab();
+    renderNodeGrid();
+    if (autoDelayAllowed()) maybeRunPendingAutoDelay();
+    else addLog('自动延迟测试已暂停（离开接入点页或窗口失活），切回后继续');
+    return;
+  }
 
   state.testingDelay = false;
   state.delaysReady = true;
@@ -2886,7 +3082,7 @@ function resetFab() {
 }
 
 function wireProxyEvents() {
-  $('#delayTestFab')?.addEventListener('click', runDelayTest);
+  $('#delayTestFab')?.addEventListener('click', () => runDelayTest());
   // 接入点/链式代理分组页签（md-filter-chip 自身切换 selected，这里只换数据）
   $$('#proxiesTabs .setting-seg').forEach(chip => {
     chip.addEventListener('click', () => {
@@ -2896,17 +3092,43 @@ function wireProxyEvents() {
 }
 
 /* Auto-run one delay test after 免流模式 starts */
+// 启动后自动测试只在接入点页可见时跑（原来停在仪表盘/设置页或静默启动隐藏时
+// 也会打 28 个 /delay 探测）。其它情况只记待办，进入接入点页补跑一次。
+function autoDelayAllowed() {
+  return state.activeView === 'proxies' && state.pageActive !== false && !document.hidden;
+}
+
+function scheduleAutoDelayAfterStart() {
+  if (autoDelayAllowed()) {
+    autoDelayTestAfterStart();
+    return;
+  }
+  state.autoDelayPending = true;
+}
+
+function maybeRunPendingAutoDelay() {
+  if (!state.autoDelayPending) return;
+  if (!autoDelayAllowed()) return;
+  autoDelayTestAfterStart();
+}
+
 async function autoDelayTestAfterStart() {
+  state.autoDelayPending = false;
   addLog('启动完成，自动进行延迟测试');
   // mihomo may need a moment before the proxy list is exposed
   for (let i = 0; i < 10 && (!state.proxyGroup || !state.proxyGroup.all.length); i++) {
     await new Promise(r => setTimeout(r, 1000));
     if (!state.proxyRunning) return;
+    // 期间离开接入点页/窗口失活：停止等待，切回时再补跑，不隐身发探测
+    if (state.activeView !== 'proxies' || state.pageActive === false || document.hidden) {
+      state.autoDelayPending = true;
+      return;
+    }
     await fetchProxies();
   }
   if (state.testingDelay) return;
   if (state.proxyGroup && state.proxyGroup.all.length) {
-    runDelayTest();
+    runDelayTest({ auto: true });
   } else {
     addLog('跳过自动延迟测试: 接入点列表未就绪', true);
   }
@@ -2939,6 +3161,26 @@ function renderCidrs() {
 // SettingsDecisions 是 lib/settings-decisions.js（阶段三拆出的纯决策核心）。
 const SettingsDecisions = globalThis.FreeV6SettingsDecisions;
 
+// USB 共享子页：状态行 / 链接文本 / 按钮显隐。决策在
+// lib/settings-decisions.js（decideUsbShare，node:test 覆盖），这里只写 DOM。
+function updateUsbShareUI() {
+  const decision = SettingsDecisions.decideUsbShare({
+    usbShare: state.usbShare,
+    proxyRunning: Boolean(state.proxyRunning),
+    usbInfo: state.usbInfo,
+  });
+  const statusEl = $('#usbStatusLine');
+  if (statusEl) statusEl.textContent = decision.statusText;
+  const linkEl = $('#usbLinkText');
+  if (linkEl) linkEl.textContent = decision.linkText;
+  const copyBtn = $('#usbCopyLink');
+  if (copyBtn) copyBtn.hidden = !decision.showLink;
+  const sendBtn = $('#usbSendLink');
+  if (sendBtn) sendBtn.hidden = !decision.canSend;
+  const sendFlBtn = $('#usbSendFlClash');
+  if (sendFlBtn) sendFlBtn.hidden = !decision.canSend;
+}
+
 function updateSettingsUI() {
   // Mode segmented chips (md-filter-chip)
   $$('#settingsModeGroup .setting-seg').forEach(seg => {
@@ -2961,6 +3203,11 @@ function updateSettingsUI() {
   if (hotkeySwitch) hotkeySwitch.selected = state.hotkeyEnabled;
   const hotspotSwitch = $('#hotspotShareSwitch');
   if (hotspotSwitch) hotspotSwitch.selected = state.hotspotShare;
+  const usbShareSwitch = $('#usbShareSwitch');
+  if (usbShareSwitch) usbShareSwitch.selected = state.usbShare;
+  const adbPathInput = $('#adbPathInput');
+  if (adbPathInput && document.activeElement !== adbPathInput) adbPathInput.value = state.adbPath;
+  updateUsbShareUI();
   const dynSwitch = $('#dynamicColorSwitch');
   if (dynSwitch) dynSwitch.selected = state.dynamicColor;
   const oledSwitch = $('#pureBlackSwitch');
@@ -3187,6 +3434,7 @@ function maskUrl(value) {
 // well-known credential parameters without hiding the rest of the message.
 function redactSecrets(text) {
   return String(text ?? '')
+    .replace(/vless:\/\/[^@\/\s]+@/g, 'vless://***@')
     .replace(/([?&](?:token|key|sub|auth|password|signature)=)[^&\s"']+/gi, '$1***');
 }
 
@@ -3321,7 +3569,7 @@ function wireSettingsEvents() {
   });
   // 使用说明: 直接在系统浏览器打开使用说明页面
   $('#readmeItem')?.addEventListener('click', () => {
-    openExternal('https://freev6.cc.cd');
+    openExternal('https://www.free-v6.com/guide/usage');
   });
 
   // 重置设置：弹确认弹窗，不直接执行
@@ -3384,6 +3632,7 @@ function wireSettingsEvents() {
   wireSubPage('#cidrSettingItem', '#cidrPage', '#cidrBack');
   wireSubPage('#chainSettingItem', '#chainPage', '#chainBack');
   wireSubPage('#cloudSettingItem', '#cloudPage', '#cloudBack');
+  wireSubPage('#usbShareItem', '#usbPage', '#usbBack');
 
   // 备用配置子页：获取/刷新、清除、开关
   $('#cloudFetch')?.addEventListener('click', submitCloudProfile);
@@ -3567,6 +3816,81 @@ function wireSettingsEvents() {
     }
     addLog(next ? '已开启共享移动热点' : '已关闭共享移动热点');
     notifyEffectiveNextStart(saved);
+  });
+
+  // USB 共享（手机 VPN 经 adb reverse 走免流）—— 同热点共享：运行中改动
+  // 下次启动生效；保存失败拨回开关。
+  $('#usbShareSwitch')?.addEventListener('change', async (e) => {
+    const next = e.target.selected;
+    const previous = usbShareConfirmed !== null ? usbShareConfirmed : state.usbShare;
+    if (next === previous) return;
+    state.usbShare = next;
+    const saved = await persistSettings();
+    if (!saved) {
+      state.usbShare = previous;
+      e.target.selected = previous;
+      return;
+    }
+    addLog(next ? '已开启 USB 共享（启动免流时建立 adb reverse 隧道）' : '已关闭 USB 共享');
+    notifyEffectiveNextStart(saved);
+  });
+
+  $('#saveAdbPath')?.addEventListener('click', async () => {
+    const input = $('#adbPathInput');
+    const next = String(input?.value || '').trim();
+    if (next === state.adbPath) {
+      showToast('adb 路径未变化');
+      return;
+    }
+    const previous = adbPathConfirmed !== null ? adbPathConfirmed : state.adbPath;
+    state.adbPath = next;
+    const saved = await persistSettings();
+    if (!saved) {
+      state.adbPath = previous;
+      if (input) input.value = previous;
+      return;
+    }
+    addLog(next ? `已保存 adb 路径: ${next}` : '已清空 adb 路径（自动探测）');
+    showToast('adb 路径已保存');
+  });
+
+  $('#usbCopyLink')?.addEventListener('click', async () => {
+    const link = state.usbInfo?.vlessLink || '';
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      showToast('VLESS 链接已复制');
+    } catch (_) {
+      addLog('复制失败，请直接在设置页选中链接文本手动复制（链接不在日志中显示）', true);
+      return;
+    }
+    addLog('已复制 USB 共享 VLESS 链接，在手机 v2rayNG 中从剪贴板导入即可');
+  });
+
+  $('#usbSendLink')?.addEventListener('click', async () => {
+    try {
+      await api('/usb-share/send', { method: 'POST', body: JSON.stringify({ client: 'v2rayng' }) });
+      showToast('已推送到手机，请在手机上确认导入');
+      addLog('已通过 adb 把 VLESS 链接发送到手机 v2rayNG');
+    } catch (e) {
+      const message = e?.message || '发送失败';
+      showToast(message, 'error');
+      addLog('发送到 v2rayNG 失败: ' + message, true);
+    }
+  });
+
+  // FlClash：先 adb reverse 一个配置订阅端口，再用 clash://install-config
+  // 深链让 FlClash 拉取“MATCH→VLESS”的全量配置（不绕过国内流量）。
+  $('#usbSendFlClash')?.addEventListener('click', async () => {
+    try {
+      await api('/usb-share/send', { method: 'POST', body: JSON.stringify({ client: 'flclash' }) });
+      showToast('已在 FlClash 打开导入');
+      addLog('已把 USB 共享配置推送到手机 FlClash，请在手机上确认导入并开启 VPN');
+    } catch (e) {
+      const message = e?.message || '发送失败';
+      showToast(message, 'error');
+      addLog('发送到 FlClash 失败: ' + message, true);
+    }
   });
 
   // Dynamic color — seed from the wallpaper (system accent as fallback) via
@@ -4003,6 +4327,16 @@ function preloadSettingsComponents() {
 }
 
 function init() {
+  // B1：宿主窗口真实活跃态（静默启动/初始隐藏时 WebView2 仍按可见渲染）。
+  // 浏览器预览/无宿主时命令不可用，保持默认 true。invoke 返回前若已有更新的
+  // __freev6SetActive 回调（窗口刚恢复/隐藏），旧快照必须丢弃，不能覆盖它。
+  const activeGenAtInit = activeStateGen;
+  tauriInvoke('window_is_active')
+    .then((active) => {
+      if (activeStateGen !== activeGenAtInit) return;
+      if (typeof active === 'boolean') state.pageActive = active;
+    })
+    .catch(() => { /* 宿主未就绪：保持默认 true */ });
   installErrorReporting();
   setupGlassSwitches(); // 先给玻璃开关挂 .selected 兼容，再让各 wiring 读写
   loadSavedTheme();
@@ -4015,7 +4349,7 @@ function init() {
   wireSettingsEvents();
   wireBackgroundEvents();
   installDialogKeyboard();
-  ['#wallpaperItem', '#cidrSettingItem', '#chainSettingItem', '#cloudSettingItem',
+  ['#wallpaperItem', '#cidrSettingItem', '#chainSettingItem', '#cloudSettingItem', '#usbShareItem',
     '#resetSettingsItem', '#readmeItem', '#feedbackItem', '#githubItem']
     .forEach(sel => makeButtonLike($(sel)));
   renderLogs();
@@ -4040,12 +4374,12 @@ function init() {
 
   // pollStatus 本身做一次完整的状态同步（/status + /runtime）；外面再包一层
   // 单飞，保证同一时刻只有一份在飞。
-  const pollStatusSingle = createSingleFlight(pollStatus);
+  pollStatusSingle = createSingleFlight(pollStatus);
   setInterval(pollStatusSingle, 3000);
   setInterval(pollTraffic, 1000);
-  setInterval(fetchProxies, 5000);
-  refreshMemory();
-  setInterval(refreshMemory, 3000);
+  setInterval(pollProxiesTick, 5000);
+  refreshMemorySingle();
+  setInterval(refreshMemorySingle, MEMORY_REFRESH_MS);
 
   // 自动运行免流：网络恢复后立即重试（离线期间按间隔静默等待）
   window.addEventListener('online', () => {
@@ -4064,12 +4398,19 @@ function init() {
   let lastVisibilityRefresh = 0;
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    // B1：宿主已判为不活跃（最小化/隐藏）时，WebView2 的可见性抖动不能把轮询
+    // 重新拉起来；恢复由 Rust 的 __freev6SetActive(true) 统一补刷。
+    if (state.pageActive === false) return;
     const now = Date.now();
     if (now - lastVisibilityRefresh < 500) return;
     lastVisibilityRefresh = now;
     pollStatusSingle();
-    pollTraffic();
-    refreshMemory();
+    pollTraffic(true);
+    refreshMemorySingle();
+    if (state.activeView === 'proxies') {
+      fetchProxies();
+      maybeRunPendingAutoDelay();
+    }
   });
 
   if ('requestIdleCallback' in window) {

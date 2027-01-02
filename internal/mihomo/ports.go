@@ -3,6 +3,8 @@ package mihomo
 import (
 	"fmt"
 	"net"
+
+	"github.com/yourname/freev6/internal/usbshare"
 )
 
 type ListenPort struct {
@@ -22,6 +24,11 @@ var requiredListenPorts = []ListenPort{
 	{Network: "udp", Address: "0.0.0.0:1053", Name: "DNS"},
 }
 
+// usbShareListenPort 是 USB 共享 VLESS 入站的固定监听地址（渲染与端口自检
+// 共用 usbshare.Port 这一个来源）。
+var usbShareListenPort = ListenPort{Network: "tcp", Address: fmt.Sprintf("127.0.0.1:%d", usbshare.Port), Name: "usb share"}
+
+// CheckListenPorts 检查内核固定监听端口在启动前全部可用。
 func CheckListenPorts() error {
 	for _, port := range requiredListenPorts {
 		listener, err := listenPort(port)
@@ -30,6 +37,17 @@ func CheckListenPorts() error {
 		}
 		_ = listener.Close()
 	}
+	return nil
+}
+
+// CheckUSBSharePort 检查 USB 共享的 VLESS 入站端口在启动前可用。只在设置开启
+// USB 共享时调用——没启用的人不该被 17891 占用拦下启动。
+func CheckUSBSharePort() error {
+	listener, err := listenPort(usbShareListenPort)
+	if err != nil {
+		return fmt.Errorf("mihomo %s port %s is unavailable: %w", usbShareListenPort.Name, usbShareListenPort.Address, err)
+	}
+	_ = listener.Close()
 	return nil
 }
 

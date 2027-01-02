@@ -34,6 +34,7 @@
     [/^\/notice\b/, 20000],
     [/^\/update\/download\b/, 10000],
     [/^\/runtime\/download\b/, 10000],
+    [/^\/usb-share\b/, 15000], // 服务端 adb 预算 8s（devices + reverse / am start）
   ];
 
   // 其余接口（/status、/settings、/progress…）服务端都在 1s 内返回。

@@ -71,6 +71,8 @@ type Options struct {
 type Result struct {
 	RestoreErr     error // 热点还原失败（快照保留，下次启动自愈）
 	RestoreSkipped error // 快照损坏/读不了；快照不存在不算（那是正常情况）
+	// RestoreStage 是"读快照 → 还原热点/ICS"的耗时；没有快照时只含读快照。
+	RestoreStage time.Duration
 
 	TunAttempted bool // 停之前核心在运行，尝试过关 TUN
 	AdapterGone  bool
@@ -78,8 +80,14 @@ type Result struct {
 	// TunStage 是"发 PATCH → 适配器消失/拿到 PATCH 结果"的耗时，用于日志排障。
 	TunStage time.Duration
 
+	// LockWait 是等跨进程会话锁的耗时（热点还原之后、关 TUN 之前）。
+	LockWait time.Duration
+
 	CoreWait   time.Duration
 	CoreExited bool
+
+	// CleanupStage 是"重读内核状态 → 清残留路由 → 删快照"的耗时。
+	CleanupStage time.Duration
 
 	ClearedRoutes   int
 	SnapshotRemoved bool
@@ -120,16 +128,28 @@ func StopSession(ctx context.Context, opt Options) (Result, error) {
 		result.RestoreErr = opt.RestoreHotspot(restoreCtx, snapshot)
 		cancel()
 	}
+	result.RestoreStage = time.Since(started)
 
 	// 2) 临界区：关 TUN → 停核 → 重读 → 清路由 → 删快照。
+	lockRequested := time.Now()
+	lockEntered := false
 	lockErr := opt.Lock(func() error {
+		lockEntered = true
+		result.LockWait = time.Since(lockRequested)
 		opt.disableTun(ctx, &result)
 		if stopErr := opt.stopCore(&result); stopErr != nil {
 			return stopErr
 		}
+		cleanupStarted := time.Now()
 		opt.cleanup(ctx, &result, snapExists, snapModTime)
+		result.CleanupStage = time.Since(cleanupStarted)
 		return nil
 	})
+	if !lockEntered {
+		// 没进临界区（等锁超时/失败）：等待本身就耗掉了这段时间，后续阶段
+		// 都没有执行，各阶段耗时为 0。
+		result.LockWait = time.Since(lockRequested)
+	}
 	result.Elapsed = time.Since(started)
 	return result, lockErr
 }

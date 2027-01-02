@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -269,6 +270,117 @@ func TestPruneKeepsOnlyActiveCore(t *testing.T) {
 	}
 	if _, err := store.Active(); err != nil {
 		t.Fatalf("active core must stay usable: %v", err)
+	}
+}
+
+// 正在进行的运行时更新把自检产物暂存为 .incoming-*.exe；Prune/GC 不能把它
+// 当残留删掉（否则后台启动维护/启动成功后的回收会让更新 Commit 找不到文件）。
+func TestPruneKeepsStagedIncomingUpdate(t *testing.T) {
+	root := t.TempDir()
+	store := NewCoreStore(root)
+	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	if !store.MarkVerified("core-v0.1.0") {
+		t.Fatal("the active version must be markable")
+	}
+	coresDir := store.CoresDir()
+	staged := filepath.Join(coresDir, ".incoming-staged.exe")
+	staleOther := filepath.Join(coresDir, "core-v0.0.9.exe")
+	staleTmp := filepath.Join(coresDir, "half-download.tmp")
+	for _, path := range []string{staged, staleOther, staleTmp} {
+		writeFile(t, path, "x")
+	}
+	store.Prune()
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("staged .incoming update must survive Prune: %v", err)
+	}
+	for _, path := range []string{staleOther, staleTmp} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s should still be pruned", filepath.Base(path))
+		}
+	}
+}
+
+// 超过保留窗口的 .incoming-* 是更新中途被杀留下的残骸：Prune/GC 必须能回收，
+// 而不是要等到「下次 helper 重启再等满 1 小时」才有机会清掉；窗口内的暂存件
+// （包括原子拷贝的 .incoming-copy-*.tmp）仍必须保留。
+func TestPruneReclaimsAbandonedIncomingStage(t *testing.T) {
+	root := t.TempDir()
+	store := NewCoreStore(root)
+	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	coresDir := store.CoresDir()
+	abandoned := filepath.Join(coresDir, ".incoming-abandoned.exe")
+	abandonedTmp := filepath.Join(coresDir, ".incoming-copy-abandoned.tmp")
+	freshCopy := filepath.Join(coresDir, ".incoming-copy-fresh.tmp")
+	for _, path := range []string{abandoned, abandonedTmp, freshCopy} {
+		writeFile(t, path, "x")
+	}
+	old := time.Now().Add(-stagedCoreGrace - time.Minute)
+	for _, path := range []string{abandoned, abandonedTmp} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Prune()
+	for _, path := range []string{abandoned, abandonedTmp} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("abandoned stage %s must be reclaimed by Prune", filepath.Base(path))
+		}
+	}
+	if _, err := os.Stat(freshCopy); err != nil {
+		t.Fatalf("fresh staged copy must survive Prune: %v", err)
+	}
+}
+
+// 正在等待 Commit 的活阶段不能靠 mtime 判定：准备完成后可能等 h.mu 很久
+// （startProxy 持锁）甚至跨休眠 >1h；Prune/GC 必须跳过已登记的 .incoming-*，
+// 只有 Cancel/成功 Commit 后才允许按年龄回收。
+func TestPrunePreservesLiveStagePastGraceUntilCancel(t *testing.T) {
+	root := t.TempDir()
+	store := NewCoreStore(root)
+	if _, err := store.Install(writeTempExe(t, "v1"), "core-v0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(store.CoresDir(), ".incoming-live.exe")
+	writeFile(t, live, "x")
+	old := time.Now().Add(-stagedCoreGrace - time.Hour)
+	if err := os.Chtimes(live, old, old); err != nil {
+		t.Fatal(err)
+	}
+	markLiveStaged(live)
+	t.Cleanup(func() { unmarkLiveStaged(live) })
+
+	store.Prune()
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("registered live stage must survive Prune regardless of mtime: %v", err)
+	}
+	store.GC()
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("registered live stage must survive GC regardless of mtime: %v", err)
+	}
+
+	// Cancel 注销登记并删文件；成功 Commit 也走 Cancel，所以必须释放登记。
+	st := &stagedUpdate{executablePath: live}
+	st.Cancel()
+	if isLiveStaged(live) {
+		t.Fatal("Cancel must release the live-stage registration")
+	}
+	if _, err := os.Stat(live); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Cancel must remove the staged file: %v", err)
+	}
+
+	// 未登记的旧残骸仍按年龄由 Prune 回收。
+	abandoned := filepath.Join(store.CoresDir(), ".incoming-abandoned.exe")
+	writeFile(t, abandoned, "x")
+	if err := os.Chtimes(abandoned, old, old); err != nil {
+		t.Fatal(err)
+	}
+	store.Prune()
+	if _, err := os.Stat(abandoned); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unregistered old stage must be reclaimed: %v", err)
 	}
 }
 

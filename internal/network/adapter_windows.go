@@ -15,10 +15,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// tunRoutePrefixes 是 TUN 抢默认路由用的"半段前缀"：Windows 没有"替换默认
-// 路由"的接口，实现上把 0.0.0.0/0 拆成两半盖在物理网卡前面。清残留也按这
-// 几个前缀删，并且只删 TUN 那张网卡 ifIndex 上的条目，不碰别的接口。
-var tunRoutePrefixes = []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}
+// tunRoutePrefixes 是 TUN 抢占/残留的默认路由前缀：当前内核（v0.3 实测）
+// 在 TUN 上装的是直接的 0.0.0.0/0 与 ::/0（metric 0）；旧版本/其它栈用
+// 0.0.0.0/1 + 128.0.0.0/1、::/1 + 8000::/1 两个半段覆盖默认路由。清理
+// 残留和就绪判定都要同时认两种形状，且只动 TUN 那张网卡 ifIndex 上的条目。
+var tunRoutePrefixes = []string{
+	"0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1",
+	"::/0", "::/1", "8000::/1",
+}
 
 // adapterIndex 返回名字与 name 匹配的适配器 ifIndex。重名适配器（Windows 会
 // 加 " 2" 或 " (2)" 后缀）也算——幽灵 FreeV6TUN 存在时新内核的适配器会被
@@ -44,9 +48,9 @@ func adapterIndex(name string) (int, bool) {
 // 什么都连不上"，而且不会自愈。只有把这几条路由删掉，物理网卡的默认路由
 // 才会重新生效。命令失败只影响计数，不返回错误：残留清理不该成为新的失败面。
 //
-// 适配器还在不代表路由还在：wintun 的适配器会跨进程保留，干净的停止之后
-// 它照样在列表里。先读一次路由表，只有确实存在那几条半段路由才 spawn netsh，
-// 否则每次启动都要等四条必然失败的 netsh。
+// 适配器还在不代表路由还在：wintun 的适配器可能跨进程保留，干净的停止之后
+// 它仍可能出现在设备列表里。先读一次路由表，只有确实存在这些路由才 spawn
+// netsh，否则每次启动都要等必然失败的 netsh。
 func ClearTunRoutes(ctx context.Context, name string) int {
 	index, ok := adapterIndex(name)
 	if !ok {
@@ -129,6 +133,40 @@ func ipPrefixString(prefix windows.IpAddressPrefix) string {
 	default:
 		return ""
 	}
+}
+
+// tunRoutesReady 判定 TUN 是否已经装上覆盖默认路由的 IPv4 路由：当前内核
+// 装的是整条 0.0.0.0/0（2026-12-26 活体实测），旧栈/兼容形状是 0.0.0.0/1 +
+// 128.0.0.0/1 两半；两种都算就绪，只有一半不算。读不到路由表（known=false）
+// 时不算就绪：调用方在启动预算内重试，宁可延迟确认也不把残留下注当成活跃隧道。
+func tunRoutesReady(present map[string]bool, known bool) bool {
+	if !known {
+		return false
+	}
+	return present["0.0.0.0/0"] || (present["0.0.0.0/1"] && present["128.0.0.0/1"])
+}
+
+// TunActive 报告命名的 TUN 适配器处于 Up 且本内核的 auto-route 路由已经挂在
+// 它上面。单看适配器存在不够：Wintun 适配器可能来自上次崩溃/强杀残留的幽灵
+// 对象，此时新内核若 Wintun bind 失败（如端口被系统保留），只查适配器会把
+// 「旧适配器还在」误判成启动就绪。
+func TunActive(name string) bool {
+	adapters, err := getAdaptersAddresses()
+	if err != nil {
+		return false
+	}
+	for adapter := adapters; adapter != nil; adapter = adapter.Next {
+		if adapter.OperStatus != windows.IfOperStatusUp {
+			continue
+		}
+		if !matchesAdapterName(windows.UTF16PtrToString(adapter.FriendlyName), name) {
+			continue
+		}
+		if present, known := tunRoutesOnAdapter(int(adapter.IfIndex)); tunRoutesReady(present, known) {
+			return true
+		}
+	}
+	return false
 }
 
 // AdapterPresent 报告我们那张（或它的重名副本）网络适配器是否还在系统里。

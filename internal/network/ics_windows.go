@@ -11,7 +11,11 @@ import (
 
 // runPowerShell 执行一段 PowerShell 脚本并返回合并输出。
 // 脚本以非零退出码或异常结束时错误里带上输出，便于日志直接展示。
-func runPowerShell(ctx context.Context, script string) ([]byte, error) {
+//
+// 生产路径固定为下面的真实实现；声明成变量只为单测能替换它，验证
+// RestoreWinRT / RecoverWinRT 对脚本结果（如 indeterminate）的判定，不必
+// 碰真实 tethering。测试不得并行调用会改写它的用例。
+var runPowerShell = func(ctx context.Context, script string) ([]byte, error) {
 	command := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	output, err := command.CombinedOutput()
 	if err != nil {
@@ -107,7 +111,10 @@ func RestoreICSSharing(ctx context.Context, snapshot Snapshot) error {
 }
 
 // RestoreWinRT 停掉绑在 TUN 上的 tethering，并按记录的原上游重新拉起热点。
-// reason == "not-running" 表示热点本就关闭，不算错误。
+// 只有 reason == "not-running"（脚本已等到热点落定在关闭状态）或
+// restarted == true 才算成功。等待后仍是 InTransition/Unknown 时脚本返回
+// reason == "indeterminate (...)"，这里按失败返回错误：调用方（cleanup）据此
+// 保留恢复快照，留待下次启动自愈，绝不能当成「热点本就关着」删掉。
 func RestoreWinRT(ctx context.Context, originalProfile string) error {
 	output, err := runPowerShell(ctx, BuildWinRTRestoreScript(originalProfile))
 	if err != nil {

@@ -1,0 +1,22 @@
+# OSV-Scanner ignore list for the Cargo.lock next to this file.
+# The remaining RustSec advisories are "unmaintained" notices (no fixed
+# version) for Linux-only transitive crates pulled by tauri-plugin-opener ->
+# zbus 5; none of them are compiled or shipped in the Windows build, and the
+# fixed crates from RUSTSEC-2026-0486/0649/0650/0659/0386/0592/0724 are
+# upgraded in Cargo.lock. Revisit when zbus 6 / a newer tauri-plugin-opener
+# becomes available.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+effectiveUntil = 2027-06-30
+reason = "zvariant 5.x is only a Linux-only transitive dependency (tauri-plugin-opener -> zbus 5); unmaintained notice without a fixed release."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+effectiveUntil = 2027-06-30
+reason = "zbus_names 4.x is only pulled by zbus 5 on Linux; unmaintained notice without a fixed release."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+effectiveUntil = 2027-06-30
+reason = "zvariant_derive 5.x is only pulled by zbus 5 on Linux; unmaintained notice without a fixed release."

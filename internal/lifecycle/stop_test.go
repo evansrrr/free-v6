@@ -274,3 +274,79 @@ func TestStopSessionReturnsLockError(t *testing.T) {
 		t.Fatalf("nothing may run without the lock: %v", f.rec.steps)
 	}
 }
+
+// 阶段耗时要能各自归因：慢在等锁、慢在还原、慢在清路由，日志里必须分得开。
+func TestStopSessionReportsStageTimings(t *testing.T) {
+	const (
+		restoreDelay = 15 * time.Millisecond
+		lockDelay    = 20 * time.Millisecond
+		cleanupDelay = 12 * time.Millisecond
+	)
+	f := &fake{adapterGone: true, coreRunningBeforeStop: true}
+	opt := f.options()
+	baseRestore := opt.RestoreHotspot
+	baseClear := opt.ClearRoutes
+	opt.RestoreHotspot = func(ctx context.Context, snap network.Snapshot) error {
+		time.Sleep(restoreDelay)
+		return baseRestore(ctx, snap)
+	}
+	baseLock := opt.Lock
+	opt.Lock = func(fn func() error) error {
+		// 模拟"锁被另一实例占着"：进入临界区之前等一段时间。
+		time.Sleep(lockDelay)
+		return baseLock(fn)
+	}
+	opt.ClearRoutes = func(ctx context.Context, running bool, err error) int {
+		time.Sleep(cleanupDelay)
+		return baseClear(ctx, running, err)
+	}
+
+	// fake 的 LoadSnapshot 返回零值快照（nil error），所以还原步骤一定会执行。
+	result, err := StopSession(context.Background(), opt)
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if result.RestoreStage < restoreDelay {
+		t.Fatalf("restore stage %v must cover snapshot load + restore (%v)", result.RestoreStage, restoreDelay)
+	}
+	if result.LockWait < lockDelay {
+		t.Fatalf("lock wait %v must cover the time spent waiting for the lock (%v)", result.LockWait, lockDelay)
+	}
+	// TunStage 在假适配器立刻消失时可以小于 1ms（真实路径是 PATCH 与等适配器
+	// 并发的耗时），这里只要求核心等待被量到。
+	if result.CoreWait <= 0 {
+		t.Fatalf("core wait %v must be measured", result.CoreWait)
+	}
+	if result.CleanupStage < cleanupDelay {
+		t.Fatalf("cleanup stage %v must cover route cleanup (%v)", result.CleanupStage, cleanupDelay)
+	}
+	// 阶段窗口是顺序打点的：总耗时至少覆盖到清理阶段结束（CoreWait 是假
+	// 实现注入的合成耗时，不能拿它核对墙钟）。
+	if result.Elapsed < result.RestoreStage+result.LockWait+result.CleanupStage {
+		t.Fatalf("elapsed %v is shorter than the measured stages (%v)", result.Elapsed, result.RestoreStage+result.LockWait+result.CleanupStage)
+	}
+}
+
+// 等锁失败时各阶段都没有执行：LockWait 记下实际等待，其余阶段耗时为 0。
+func TestStopSessionReportsLockWaitWhenLockFails(t *testing.T) {
+	f := &fake{adapterGone: true, coreRunningBeforeStop: true}
+	opt := f.options()
+	const lockWait = 10 * time.Millisecond
+	opt.Lock = func(func() error) error {
+		time.Sleep(lockWait)
+		return errors.New("session lock busy")
+	}
+	result, err := StopSession(context.Background(), opt)
+	if err == nil {
+		t.Fatal("lock failure must be returned")
+	}
+	if result.LockWait < lockWait {
+		t.Fatalf("lock wait %v must cover the failed acquisition (%v)", result.LockWait, lockWait)
+	}
+	if result.TunStage != 0 || result.CoreWait != 0 || result.CleanupStage != 0 {
+		t.Fatalf("no stage ran after a lock failure: %+v", result)
+	}
+	if result.Elapsed < result.LockWait {
+		t.Fatalf("elapsed %v must include the lock wait %v", result.Elapsed, result.LockWait)
+	}
+}
